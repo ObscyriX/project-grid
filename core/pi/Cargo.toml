@@ -1,0 +1,15 @@
+[package]
+name = "aic-pi"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aic-agent = { version = "0.1.0", path = "../agent" }
+async-trait = "0.1.92"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time"] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"

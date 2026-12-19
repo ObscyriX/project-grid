@@ -1,0 +1,18 @@
+[package]
+name = "aic-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "aic"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+
+[dev-dependencies]
+aic-server = { path = "../server" }
+aic-store = { path = "../store" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

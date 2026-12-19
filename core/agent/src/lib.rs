@@ -1,0 +1,138 @@
+//! The tool's own agent interface. Nothing here knows about any engine.
+//! An engine (Pi today) implements `Engine` and `Agent` in its own package.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+/// Everything an engine needs to start one agent session for one card.
+#[derive(Debug, Clone, Default)]
+pub struct AgentSpec {
+    /// Program and leading arguments that start the engine, for example `["pi"]`.
+    pub engine_command: Vec<String>,
+    pub working_dir: PathBuf,
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub model: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub system_prompt_file: Option<PathBuf>,
+    /// When true the prompt file replaces the engine's built-in prompt instead of adding to it.
+    pub replace_system_prompt: bool,
+    pub skill_dirs: Vec<PathBuf>,
+    pub env: Vec<(String, String)>,
+    /// Set when the card runs on another device. The engine builds its command as usual, then
+    /// starts whatever this returns instead.
+    pub wrapper: Option<Arc<dyn CommandWrapper>>,
+    /// Set in debug mode. The engine shows it the command it starts and every record that
+    /// passes between the tool and the engine.
+    pub tap: Option<Arc<dyn AgentTap>>,
+}
+
+/// What an `AgentTap` is being shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapKind {
+    /// The command really started, once: `{"program", "args", "cwd", "env_names"}` as JSON.
+    Launch,
+    /// One command sent to the engine, in the engine's own format.
+    ToEngine,
+    /// One record received from the engine, in the engine's own format.
+    FromEngine,
+    /// How the process ended, once: `{"code", "stderr"}` as JSON.
+    Exit,
+}
+
+/// Watches what passes between the tool and one engine process, for the debug log.
+/// It is shown a record before the events made from that record are passed on.
+pub trait AgentTap: Send + Sync + std::fmt::Debug {
+    fn record(&self, kind: TapKind, text: &str);
+}
+
+/// Rewrites an engine's start command so that it runs on the card's device.
+pub trait CommandWrapper: Send + Sync + std::fmt::Debug {
+    /// Returns the program and arguments to start on this device. The working folder and the
+    /// environment variables are for the card's device, so the result must carry them itself.
+    fn wrap(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &str,
+        env: &[(String, String)],
+    ) -> Result<(String, Vec<String>), String>;
+}
+
+/// What an agent session reports, in the tool's own terms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    RunStarted,
+    UserMessage { text: String },
+    TextDelta { text: String },
+    ThinkingDelta { text: String },
+    /// A finished assistant reply. `text` is the whole reply.
+    AssistantMessage { text: String },
+    ToolStarted { call_id: String, name: String, args: Value },
+    ToolOutput { call_id: String, text: String },
+    ToolFinished { call_id: String, is_error: bool, text: String, duration_ms: Option<u64> },
+    /// Tokens and cost of one finished assistant reply. Add these up for a session total.
+    Usage { input_tokens: u64, output_tokens: u64, cost: f64 },
+    /// The model call of this run failed. `text` is what the provider said, word for word.
+    /// The agent itself is fine: the run still settles, and the next message starts a new one.
+    ModelError { text: String },
+    /// The agent will do nothing more until it is sent another message.
+    RunSettled { aborted: bool },
+    Notice { text: String },
+    /// The engine process ended. Always the last event.
+    Exited { code: Option<i32>, detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AgentError {
+    #[error("invalid agent spec: {0}")]
+    Invalid(String),
+    #[error("could not start the agent: {0}")]
+    StartFailed(String),
+    #[error("the agent refused: {0}")]
+    Rejected(String),
+    #[error("the agent did not answer in time")]
+    Timeout,
+    #[error("the agent session has ended")]
+    Ended,
+    #[error("{0}")]
+    Other(String),
+}
+
+/// One running agent session.
+#[async_trait]
+pub trait Agent: Send + Sync {
+    /// Gives the agent a message. Starts a run when idle; when a run is in
+    /// progress the message is queued and handled after it.
+    async fn send(&self, text: &str) -> Result<(), AgentError>;
+    /// Stops the run in progress, if any.
+    async fn abort(&self) -> Result<(), AgentError>;
+    async fn models(&self) -> Result<Vec<ModelInfo>, AgentError>;
+    async fn set_model(&self, provider: &str, id: &str) -> Result<(), AgentError>;
+    /// Ends the session. Returns the exit code, or none if it had to be killed.
+    async fn stop(self: Box<Self>, grace: Duration) -> Option<i32>;
+}
+
+/// A kind of agent that can be started. One implementation per engine.
+#[async_trait]
+pub trait Engine: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn start(
+        &self,
+        spec: AgentSpec,
+    ) -> Result<(Box<dyn Agent>, UnboundedReceiver<AgentEvent>), AgentError>;
+}

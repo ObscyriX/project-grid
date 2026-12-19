@@ -1,0 +1,761 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+#[derive(Debug)]
+struct Parsed {
+    json: bool,
+    server: Option<String>,
+    token: Option<String>,
+    wait: bool,
+    timeout: u64,
+    since: Option<u64>,
+    args: Vec<String>,
+}
+
+#[derive(Debug)]
+struct AppError {
+    code: i32,
+    message: String,
+}
+
+impl AppError {
+    fn usage(message: &str) -> AppError {
+        AppError {
+            code: 2,
+            message: format!("usage: {message}"),
+        }
+    }
+
+    fn server(message: impl Into<String>) -> AppError {
+        AppError {
+            code: 1,
+            message: message.into(),
+        }
+    }
+
+    fn connection(message: impl Into<String>) -> AppError {
+        AppError {
+            code: 3,
+            message: message.into(),
+        }
+    }
+}
+
+fn fail(error: AppError) -> ! {
+    eprintln!("{}", error.message);
+    if error.code == 2 {
+        eprintln!("Try 'aic --help' for help.");
+    }
+    std::process::exit(error.code);
+}
+
+fn print_help() {
+    print!(
+        "aic - client for the AI card server\n\
+\n\
+Commands:\n\
+  aic projects                         List projects and card counts\n\
+  aic cards <project>                  List cards and their states\n\
+  aic send <project> <card> <message>  Send a message to a card\n\
+  aic status <project> <card>          Show card status, costs, tools, and plan\n\
+  aic read <project> <card>            Read the card's last reply\n\
+  aic read <project> <card> --since N  Read logged events after sequence N\n\
+  aic stop <project> <card>            Abort the card's run and keep the agent running\n\
+\n\
+Options:\n\
+  --help, -h             Print this help\n\
+  --json                 Print exactly one JSON value\n\
+  --wait                 Wait for send to settle (default timeout: 600 seconds)\n\
+  --timeout SECONDS      Set the wait timeout\n\
+  --since N              Read events after sequence N\n\
+  --server URL           Use this server address\n\
+  --token TOKEN          Use this access token\n\
+\n\
+Server:\n\
+  1. --server and --token options\n\
+  2. AIC_SERVER and AIC_TOKEN environment variables\n\
+  3. server.json in AIC_HOME or .aic in the home folder\n\
+\n\
+Exit codes:\n\
+  0  Success\n\
+  1  Server refused the request\n\
+  2  Usage error\n\
+  3  Server could not be reached or no server was found\n\
+  4  Wait timed out\n\
+  5  The card's model call failed during a wait\n"
+    );
+}
+
+fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
+    let mut json = false;
+    let mut server = None;
+    let mut token = None;
+    let mut wait = false;
+    let mut timeout = 600u64;
+    let mut since = None;
+    let mut args = Vec::new();
+
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--json" => json = true,
+            "--wait" => wait = true,
+            "--server" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic [--server URL] [--token TOKEN] <command>",
+                    ));
+                }
+                server = Some(raw[i].clone());
+            }
+            "--token" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic [--server URL] [--token TOKEN] <command>",
+                    ));
+                }
+                token = Some(raw[i].clone());
+            }
+            "--timeout" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic send <project> <card> <message> --wait [--timeout SECONDS]",
+                    ));
+                }
+                timeout = raw[i].parse::<u64>().map_err(|_| {
+                    AppError::usage(
+                        "aic send <project> <card> <message> --wait [--timeout SECONDS]",
+                    )
+                })?;
+            }
+            "--since" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic read <project> <card> [--since N]"));
+                }
+                since = Some(
+                    raw[i]
+                        .parse::<u64>()
+                        .map_err(|_| AppError::usage("aic read <project> <card> [--since N]"))?,
+                );
+            }
+            value if value.starts_with("--") => {
+                return Err(AppError::usage(
+                    "aic <projects|cards|send|status|read|stop>",
+                ));
+            }
+            value => args.push(value.to_string()),
+        }
+        i += 1;
+    }
+
+    if args.is_empty() {
+        return Err(AppError::usage(
+            "aic <projects|cards|send|status|read|stop>",
+        ));
+    }
+
+    match args[0].as_str() {
+        "projects" => {
+            if args.len() != 1 {
+                return Err(AppError::usage("aic projects"));
+            }
+            if wait || since.is_some() || timeout != 600 {
+                return Err(AppError::usage("aic projects"));
+            }
+        }
+        "cards" => {
+            if args.len() != 2 {
+                return Err(AppError::usage("aic cards <project>"));
+            }
+            if wait || since.is_some() || timeout != 600 {
+                return Err(AppError::usage("aic cards <project>"));
+            }
+        }
+        "send" => {
+            if args.len() < 4 {
+                return Err(AppError::usage(
+                    "aic send <project> <card> <message> [--wait] [--timeout SECONDS]",
+                ));
+            }
+            if since.is_some() {
+                return Err(AppError::usage(
+                    "aic send <project> <card> <message> [--wait] [--timeout SECONDS]",
+                ));
+            }
+        }
+        "status" => {
+            if args.len() != 3 {
+                return Err(AppError::usage("aic status <project> <card>"));
+            }
+            if wait || since.is_some() || timeout != 600 {
+                return Err(AppError::usage("aic status <project> <card>"));
+            }
+        }
+        "read" => {
+            if args.len() != 3 {
+                return Err(AppError::usage("aic read <project> <card> [--since N]"));
+            }
+            if wait || timeout != 600 {
+                return Err(AppError::usage("aic read <project> <card> [--since N]"));
+            }
+        }
+        "stop" => {
+            if args.len() != 3 {
+                return Err(AppError::usage("aic stop <project> <card>"));
+            }
+            if wait || since.is_some() || timeout != 600 {
+                return Err(AppError::usage("aic stop <project> <card>"));
+            }
+        }
+        _ => {
+            return Err(AppError::usage(
+                "aic <projects|cards|send|status|read|stop>",
+            ))
+        }
+    }
+
+    Ok(Parsed {
+        json,
+        server,
+        token,
+        wait,
+        timeout,
+        since,
+        args,
+    })
+}
+
+fn read_server_file(path: &PathBuf) -> Option<(String, String)> {
+    let text = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let url = value.get("url")?.as_str()?.to_string();
+    let token = value.get("token")?.as_str()?.to_string();
+    Some((url, token))
+}
+
+fn find_server(parsed: &Parsed) -> Result<(String, String), AppError> {
+    let mut file = None;
+
+    if let Some(home) = env::var_os("AIC_HOME") {
+        let path = PathBuf::from(home).join("server.json");
+        file = read_server_file(&path);
+    }
+
+    if file.is_none() {
+        let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
+        if let Some(home) = home {
+            let path = PathBuf::from(home).join(".aic").join("server.json");
+            file = read_server_file(&path);
+        }
+    }
+
+    let env_server = env::var("AIC_SERVER").ok();
+    let env_token = env::var("AIC_TOKEN").ok();
+    let url = parsed
+        .server
+        .clone()
+        .or_else(|| env_server)
+        .or_else(|| file.as_ref().map(|(url, _)| url.clone()));
+    let token = parsed
+        .token
+        .clone()
+        .or_else(|| env_token)
+        .or_else(|| file.as_ref().map(|(_, token)| token.clone()));
+
+    match (url, token) {
+        (Some(url), Some(token)) if !url.is_empty() && !token.is_empty() => Ok((url, token)),
+        _ => Err(AppError::connection("no server was found")),
+    }
+}
+
+fn url_path_component(value: &str) -> String {
+    let mut output = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                output.push(byte as char);
+            }
+            _ => output.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    output
+}
+
+fn http_json(
+    method: &str,
+    url: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<Value, AppError> {
+    let authorization = format!("Bearer {}", token);
+    let request = match method {
+        "GET" => ureq::get(url).set("Authorization", &authorization),
+        "POST" => ureq::post(url).set("Authorization", &authorization),
+        _ => {
+            return Err(AppError::connection(format!(
+                "unsupported HTTP method: {method}"
+            )));
+        }
+    };
+
+    let result = match body {
+        Some(body) => request.send_json(body),
+        None => request.call(),
+    };
+
+    match result {
+        Ok(response) => {
+            if response.status() == 204 {
+                return Ok(Value::Null);
+            }
+            let text = response.into_string().map_err(|error| {
+                AppError::connection(format!("failed to read server response: {error}"))
+            })?;
+            if text.trim().is_empty() {
+                return Ok(Value::Null);
+            }
+            match serde_json::from_str::<Value>(&text) {
+                Ok(value) => Ok(value),
+                Err(error) => Err(AppError::connection(format!(
+                    "server returned invalid JSON: {error}"
+                ))),
+            }
+        }
+        Err(ureq::Error::Status(status, response)) => {
+            let text = response.into_string().unwrap_or_else(|_| String::new());
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| {
+                    if text.trim().is_empty() {
+                        format!("HTTP {status}")
+                    } else {
+                        text.trim().to_string()
+                    }
+                });
+            Err(AppError::server(message))
+        }
+        Err(error) => Err(AppError::connection(format!(
+            "failed to connect to server: {error}"
+        ))),
+    }
+}
+
+fn print_json(value: &Value) {
+    print!(
+        "{}",
+        serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+    );
+}
+
+fn project_group(project: &Value) -> &str {
+    project.get("group").and_then(Value::as_str).unwrap_or("-")
+}
+
+fn state_string(value: &Value) -> &str {
+    value
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+}
+
+fn command_projects(url: &str, token: &str, parsed: &Parsed) -> Result<(), AppError> {
+    let endpoint = format!("{}/api/projects", url.trim_end_matches('/'));
+    let value = http_json("GET", &endpoint, token, None)?;
+    if parsed.json {
+        print_json(&value);
+        println!();
+    } else if let Some(projects) = value.as_array() {
+        for project in projects {
+            let id = project.get("id").and_then(Value::as_str).unwrap_or("-");
+            let name = project.get("name").and_then(Value::as_str).unwrap_or("-");
+            let group = project_group(project);
+            let count = project
+                .get("cards")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            println!("{id} {name} {group} {count}");
+        }
+    }
+    Ok(())
+}
+
+fn command_cards(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+) -> Result<(), AppError> {
+    let project_id = url_path_component(project_id);
+    let endpoint = format!("{}/api/projects/{}", url.trim_end_matches('/'), project_id);
+    let value = http_json("GET", &endpoint, token, None)?;
+    let mut cards = Vec::new();
+
+    if let Some(project_cards) = value
+        .get("project")
+        .and_then(|project| project.get("cards"))
+        .and_then(Value::as_array)
+    {
+        let statuses = value.get("status").and_then(Value::as_object);
+        for card in project_cards {
+            let id = card.get("id").and_then(Value::as_str).unwrap_or("-");
+            let name = card.get("name").and_then(Value::as_str).unwrap_or("-");
+            let parent = card.get("parent").cloned().unwrap_or(Value::Null);
+            let model = card.get("model").cloned().unwrap_or(Value::Null);
+            let status = statuses.and_then(|items| items.get(id));
+            let state = status
+                .and_then(|item| item.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let action = status
+                .and_then(|item| item.get("action"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            cards.push(json!({
+                "id": id,
+                "name": name,
+                "parent": parent,
+                "model": model,
+                "state": state,
+                "action": action
+            }));
+        }
+    }
+
+    if parsed.json {
+        print_json(&Value::Array(cards));
+        println!();
+    } else {
+        for card in &cards {
+            let id = card.get("id").and_then(Value::as_str).unwrap_or("-");
+            let name = card.get("name").and_then(Value::as_str).unwrap_or("-");
+            let state = card.get("state").and_then(Value::as_str).unwrap_or("-");
+            let action = card.get("action").and_then(Value::as_str).unwrap_or("-");
+            println!("{id} {name} {state} {action}");
+        }
+    }
+    Ok(())
+}
+
+fn card_status(url: &str, token: &str, project_id: &str, card_id: &str) -> Result<Value, AppError> {
+    let project_id = url_path_component(project_id);
+    let card_id = url_path_component(card_id);
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/status",
+        url.trim_end_matches('/'),
+        project_id,
+        card_id
+    );
+    http_json("GET", &endpoint, token, None)
+}
+
+fn card_events(
+    url: &str,
+    token: &str,
+    project_id: &str,
+    card_id: &str,
+    since: u64,
+) -> Result<Value, AppError> {
+    let project_id = url_path_component(project_id);
+    let card_id = url_path_component(card_id);
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/events?since={}",
+        url.trim_end_matches('/'),
+        project_id,
+        card_id,
+        since
+    );
+    http_json("GET", &endpoint, token, None)
+}
+
+fn command_send(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    card_id: &str,
+    message: &str,
+) -> Result<(), AppError> {
+    let baseline = card_status(url, token, project_id, card_id)?;
+    let baseline_seq = baseline
+        .get("last_seq")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let project_id_encoded = url_path_component(project_id);
+    let card_id_encoded = url_path_component(card_id);
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/message",
+        url.trim_end_matches('/'),
+        project_id_encoded,
+        card_id_encoded
+    );
+    http_json("POST", &endpoint, token, Some(&json!({"text": message})))?;
+
+    if !parsed.wait {
+        if parsed.json {
+            print_json(&json!({"ok": true}));
+            println!();
+        } else {
+            println!();
+        }
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(parsed.timeout);
+    let mut last_reply: Option<String> = None;
+    let mut model_error: Option<String> = None;
+    loop {
+        thread::sleep(Duration::from_millis(200));
+
+        let events = card_events(url, token, project_id, card_id, baseline_seq)?;
+        let event_array = events.as_array();
+        let mut settling_seq = None;
+        if let Some(events) = event_array {
+            for envelope in events {
+                let event = envelope.get("event").unwrap_or(&Value::Null);
+                let seq = envelope.get("seq").and_then(Value::as_u64);
+                if event.get("type").and_then(Value::as_str) == Some("assistant_message") {
+                    if let Some(text) = event.get("text").and_then(Value::as_str) {
+                        last_reply = Some(text.to_string());
+                    }
+                }
+                if event.get("type").and_then(Value::as_str) == Some("model_error") {
+                    if let Some(text) = event.get("text").and_then(Value::as_str) {
+                        model_error = Some(text.to_string());
+                    }
+                }
+                if event.get("type").and_then(Value::as_str) == Some("run_settled") {
+                    settling_seq = seq;
+                }
+            }
+        }
+
+        let status = card_status(url, token, project_id, card_id)?;
+        let state = state_string(&status).to_string();
+
+        if settling_seq.is_some() || state == "stopped" || state == "failed" {
+            let seq = settling_seq
+                .or_else(|| status.get("last_seq").and_then(Value::as_u64))
+                .unwrap_or(baseline_seq);
+            if parsed.json {
+                let reply = last_reply.clone().map(Value::String).unwrap_or(Value::Null);
+                let error = model_error
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                print_json(&json!({"reply": reply, "state": state, "seq": seq, "error": error}));
+                println!();
+            } else {
+                if let Some(reply) = &last_reply {
+                    println!("{}", reply);
+                }
+            }
+            if let Some(error) = model_error {
+                return Err(AppError {
+                    code: 5,
+                    message: format!("aic: the model call failed: {error}"),
+                });
+            }
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            return Err(AppError {
+                code: 4,
+                message: "wait timed out".to_string(),
+            });
+        }
+    }
+}
+
+fn command_status(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    card_id: &str,
+) -> Result<(), AppError> {
+    let mut status = card_status(url, token, project_id, card_id)?;
+    let project_id = url_path_component(project_id);
+    let card_id = url_path_component(card_id);
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/plan",
+        url.trim_end_matches('/'),
+        project_id,
+        card_id
+    );
+    let plan = http_json("GET", &endpoint, token, None)?;
+    let plan_items = plan
+        .get("items")
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+
+    if let Some(object) = status.as_object_mut() {
+        object.insert("plan".to_string(), plan_items.clone());
+    }
+
+    if parsed.json {
+        print_json(&status);
+        println!();
+    } else {
+        let state = state_string(&status);
+        let action = status.get("action").and_then(Value::as_str).unwrap_or("-");
+        let cost = status.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+        let input = status
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = status
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let tools = status
+            .get("running_tools")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|| "-".to_string());
+        print!(
+            "{} action={} cost={} input_tokens={} output_tokens={} running_tools={}",
+            state, action, cost, input, output, tools
+        );
+        if let Some(items) = plan_items.as_array() {
+            for item in items {
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                let item_state = item.get("state").and_then(Value::as_str).unwrap_or("");
+                print!(" {} {}", item_state, text);
+            }
+        }
+        println!();
+        if let Some(error) = status.get("last_error").and_then(Value::as_str) {
+            println!("error: {}", error);
+        }
+    }
+    Ok(())
+}
+
+fn command_read(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    card_id: &str,
+) -> Result<(), AppError> {
+    if let Some(since) = parsed.since {
+        let events = card_events(url, token, project_id, card_id, since)?;
+        if parsed.json {
+            print_json(&events);
+            println!();
+        } else if let Some(events) = events.as_array() {
+            for envelope in events {
+                if let Some(event) = envelope.get("event") {
+                    if let Ok(line) = serde_json::to_string(event) {
+                        println!("{}", line);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let status = card_status(url, token, project_id, card_id)?;
+    let reply = status.get("last_reply").cloned().unwrap_or(Value::Null);
+    if parsed.json {
+        print_json(&json!({"reply": reply}));
+        println!();
+    } else {
+        if let Some(reply) = reply.as_str() {
+            println!("{}", reply);
+        } else {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn command_stop(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    card_id: &str,
+) -> Result<(), AppError> {
+    let project_id = url_path_component(project_id);
+    let card_id = url_path_component(card_id);
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/abort",
+        url.trim_end_matches('/'),
+        project_id,
+        card_id
+    );
+    let status = http_json("POST", &endpoint, token, None)?;
+    if parsed.json {
+        print_json(&status);
+        println!();
+    } else {
+        let state = state_string(&status);
+        let action = status.get("action").and_then(Value::as_str).unwrap_or("-");
+        println!("{state} {action}");
+    }
+    Ok(())
+}
+
+fn run(parsed: Parsed) -> Result<(), AppError> {
+    let (url, token) = find_server(&parsed)?;
+    match parsed.args[0].as_str() {
+        "projects" => command_projects(&url, &token, &parsed),
+        "cards" => command_cards(&url, &token, &parsed, &parsed.args[1]),
+        "send" => {
+            let message = parsed.args[3..].join(" ");
+            command_send(
+                &url,
+                &token,
+                &parsed,
+                &parsed.args[1],
+                &parsed.args[2],
+                &message,
+            )
+        }
+        "status" => command_status(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
+        "read" => command_read(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
+        "stop" => command_stop(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
+        _ => Err(AppError::usage(
+            "aic <projects|cards|send|status|read|stop>",
+        )),
+    }
+}
+
+fn main() {
+    let raw: Vec<String> = env::args().skip(1).collect();
+    if raw.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print_help();
+        std::process::exit(0);
+    }
+    let parsed = match parse_args(&raw) {
+        Ok(parsed) => parsed,
+        Err(error) => fail(error),
+    };
+    if let Err(error) = run(parsed) {
+        fail(error);
+    }
+}

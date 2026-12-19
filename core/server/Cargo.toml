@@ -1,0 +1,32 @@
+[package]
+name = "aic-server"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "aic-server"
+path = "src/main.rs"
+
+[dependencies]
+aic-agent = { path = "../agent" }
+aic-coord = { path = "../coord" }
+aic-debug = { path = "../debug" }
+aic-host = { path = "../host" }
+aic-pi = { path = "../pi" }
+aic-store = { path = "../store" }
+aic-vcs = { path = "../vcs" }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+getrandom = "0.4.4"
+if-addrs = "0.16.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal", "process", "io-util"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tempfile = "3"
+tokio-tungstenite = "0.26"

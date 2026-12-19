@@ -1,0 +1,289 @@
+import type {
+  Card,
+  CardFileName,
+  CardStatus,
+  DeviceCheck,
+  Envelope,
+  FolderListing,
+  GitStatus,
+  Limits,
+  ModelInfo,
+  Plan,
+  Project,
+  ProjectDetail,
+  ProjectSummary,
+  Script,
+  ServerInfo,
+  StoredEvent,
+} from './types'
+
+/** A call the server refused. `status` is the HTTP status; `message` is the server's `error` text. */
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+export type NewProject = { name: string; group?: string; working_dir?: string; git?: boolean; remote?: string }
+export type ImportProject = { path: string } | { url: string; dest?: string }
+export type ProjectPatch = Partial<
+  Pick<Project, 'name' | 'group' | 'working_dir' | 'remote' | 'lead_can_add_cards' | 'limits'>
+>
+export type NewCard = { name: string; model?: string; tools?: string[]; parent?: string; device?: string }
+export type DeviceBody = { host: string; os: 'linux' | 'windows'; engine_command?: string[] | null }
+export type CardPatch = Partial<
+  Pick<Card, 'name' | 'model' | 'tools' | 'parent' | 'working_dir' | 'device' | 'replace_system_prompt'>
+>
+export type GitAction = 'init' | 'push' | 'fetch' | 'pull'
+
+/** Everything the page can ask of the server. The only code that calls it. */
+export interface Api {
+  health(): Promise<void>
+  serverInfo(): Promise<ServerInfo>
+  /** Switches access from other devices on the network on or off. */
+  setLan(lan: boolean): Promise<ServerInfo>
+  recommendedLimits(): Promise<Limits>
+  listFolders(path?: string): Promise<FolderListing>
+
+  projects(): Promise<ProjectSummary[]>
+  createProject(body: NewProject): Promise<Project>
+  importProject(body: ImportProject): Promise<Project>
+  project(id: string): Promise<ProjectDetail>
+  updateProject(id: string, patch: ProjectPatch): Promise<Project>
+
+  /** Adds a device to a project, or replaces the one with the same ID. */
+  setDevice(project: string, id: string, body: DeviceBody): Promise<Project>
+  removeDevice(project: string, id: string): Promise<void>
+  /** Checks that the engine answers on a device. `id` may be 'local'. */
+  checkDevice(project: string, id: string): Promise<DeviceCheck>
+
+  addCard(project: string, body: NewCard): Promise<Card>
+  updateCard(project: string, card: string, patch: CardPatch): Promise<Card>
+  removeCard(project: string, card: string): Promise<void>
+  startCard(project: string, card: string): Promise<CardStatus>
+  stopCard(project: string, card: string): Promise<CardStatus>
+  abortCard(project: string, card: string): Promise<CardStatus>
+  sendMessage(project: string, card: string, text: string): Promise<void>
+  status(project: string, card: string): Promise<CardStatus>
+  events(project: string, card: string, since: number): Promise<StoredEvent[]>
+
+  cardFile(project: string, card: string, name: CardFileName): Promise<string>
+  setPrompt(project: string, card: string, text: string): Promise<void>
+  systemPrompt(project: string, card: string): Promise<string>
+  plan(project: string, card: string): Promise<Plan>
+  scripts(project: string, card: string): Promise<Script[]>
+  models(project: string, card: string): Promise<ModelInfo[]>
+  setModel(project: string, card: string, provider: string, id: string): Promise<void>
+
+  git(project: string): Promise<GitStatus>
+  gitAction(project: string, action: GitAction): Promise<GitStatus>
+  /** Returns the new commit's short hash. */
+  gitCommit(project: string, message: string): Promise<string>
+
+  /**
+   * Opens the live event stream. `onStatus` is called with true each time it connects and false
+   * each time it drops; it reconnects every two seconds. Returns a function that closes it for good.
+   */
+  connect(onEvent: (event: Envelope) => void, onStatus: (connected: boolean) => void): () => void
+}
+
+export interface ApiOptions {
+  /** The server's address without a trailing slash, or '' for the page's own address. */
+  base: string
+  token: string
+  /** Stand-ins for tests. */
+  fetch?: typeof fetch
+  WebSocket?: typeof WebSocket
+}
+
+export function createApi(_options: ApiOptions): Api {
+  const fetchImpl = _options.fetch ?? globalThis.fetch
+  const base = _options.base.replace(/\/+$/, '')
+
+  function httpBase(): string {
+    if (base) return base
+    if (typeof window !== 'undefined' && window.location) {
+      return window.location.origin
+    }
+    return ''
+  }
+
+  function wsBase(): string {
+    if (base) {
+      return base.replace(/^http:/, 'ws:').replace(/^https:/, 'wss:')
+    }
+    if (typeof window !== 'undefined' && window.location) {
+      return `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`
+    }
+    return 'ws://127.0.0.1:8790'
+  }
+
+  function part(value: string): string {
+    return encodeURIComponent(value)
+  }
+
+  function cardPath(project: string, card: string): string {
+    return `/api/projects/${part(project)}/cards/${part(card)}`
+  }
+
+  function errorMessage(status: number, body: string): string {
+    if (body) {
+      try {
+        const parsed = JSON.parse(body) as unknown
+        if (typeof parsed === 'object' && parsed !== null && 'error' in parsed) {
+          const text = (parsed as { error?: unknown }).error
+          if (typeof text === 'string' && text) return text
+        }
+      } catch {
+        // A non-JSON 500 response still needs a useful error.
+      }
+    }
+    if (status) return `Request failed with status ${status}`
+    return body || 'Request failed'
+  }
+
+  async function request<T>(path: string, init?: RequestInit): Promise<T> {
+    const headers = new Headers(init?.headers)
+    headers.set('Authorization', `Bearer ${_options.token}`)
+    if (init?.body !== undefined) headers.set('Content-Type', 'application/json')
+
+    let response: Response
+    try {
+      response = await fetchImpl(`${httpBase()}${path}`, { ...init, headers })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new ApiError(0, message || 'Request failed')
+    }
+
+    if (response.status === 202 || response.status === 204) return undefined as T
+
+    const text = await response.text()
+    if (!response.ok) {
+      throw new ApiError(response.status, errorMessage(response.status, text))
+    }
+    if (!text.trim()) return undefined as T
+    return JSON.parse(text) as T
+  }
+
+  function get<T>(path: string): Promise<T> {
+    return request<T>(path)
+  }
+
+  function send<T>(path: string, method: 'POST' | 'PATCH' | 'PUT' | 'DELETE', body?: unknown): Promise<T> {
+    const init: RequestInit = { method }
+    if (body !== undefined) init.body = JSON.stringify(body)
+    return request<T>(path, init)
+  }
+
+  const api: Api = {
+    health: () => get<void>('/api/health'),
+    serverInfo: () => get<ServerInfo>('/api/server'),
+    setLan: (lan) => send<ServerInfo>('/api/server', 'PUT', { lan }),
+    recommendedLimits: () => get<Limits>('/api/limits/recommended'),
+    listFolders: (path) => get<FolderListing>(path === undefined ? '/api/fs' : `/api/fs?path=${encodeURIComponent(path)}`),
+
+    projects: () => get<ProjectSummary[]>('/api/projects'),
+    createProject: (body) => send<Project>('/api/projects', 'POST', body),
+    importProject: (body) => send<Project>('/api/projects/import', 'POST', body),
+    project: (id) => get<ProjectDetail>(`/api/projects/${part(id)}`),
+    updateProject: (id, patch) => send<Project>(`/api/projects/${part(id)}`, 'PATCH', patch),
+    setDevice: (project, id, body) =>
+      send<Project>(`/api/projects/${part(project)}/devices/${part(id)}`, 'PUT', body),
+    removeDevice: (project, id) =>
+      send<void>(`/api/projects/${part(project)}/devices/${part(id)}`, 'DELETE'),
+    checkDevice: (project, id) =>
+      send<DeviceCheck>(`/api/projects/${part(project)}/devices/${part(id)}/check`, 'POST'),
+
+    addCard: (project, body) => send<Card>(`/api/projects/${part(project)}/cards`, 'POST', body),
+    updateCard: (project, card, patch) => send<Card>(`${cardPath(project, card)}`, 'PATCH', patch),
+    removeCard: (project, card) => send<void>(cardPath(project, card), 'DELETE'),
+    startCard: (project, card) => send<CardStatus>(`${cardPath(project, card)}/start`, 'POST'),
+    stopCard: (project, card) => send<CardStatus>(`${cardPath(project, card)}/stop`, 'POST'),
+    abortCard: (project, card) => send<CardStatus>(`${cardPath(project, card)}/abort`, 'POST'),
+    sendMessage: (project, card, text) => send<void>(`${cardPath(project, card)}/message`, 'POST', { text }),
+    status: (project, card) => get<CardStatus>(`${cardPath(project, card)}/status`),
+    events: (project, card, since) =>
+      get<StoredEvent[]>(`${cardPath(project, card)}/events?since=${encodeURIComponent(String(since))}`),
+
+    cardFile: (project, card, name) => {
+      return get<{ text: string }>(`${cardPath(project, card)}/files/${part(name)}`).then((answer) => answer.text)
+    },
+    setPrompt: (project, card, text) =>
+      send<void>(`${cardPath(project, card)}/files/prompt`, 'PUT', { text }),
+    systemPrompt: (project, card) =>
+      get<{ text: string }>(`${cardPath(project, card)}/system-prompt`).then((answer) => answer.text),
+    plan: (project, card) => get<Plan>(`${cardPath(project, card)}/plan`),
+    scripts: (project, card) => get<Script[]>(`${cardPath(project, card)}/scripts`),
+    models: (project, card) => get<ModelInfo[]>(`${cardPath(project, card)}/models`),
+    setModel: (project, card, provider, id) =>
+      send<void>(`${cardPath(project, card)}/model`, 'PUT', { provider, id }),
+
+    git: (project) => get<GitStatus>(`/api/projects/${part(project)}/git`),
+    gitAction: (project, action) =>
+      send<GitStatus>(`/api/projects/${part(project)}/git/${part(action)}`, 'POST'),
+    gitCommit: (project, message) =>
+      send<{ hash: string }>(`/api/projects/${part(project)}/git/commit`, 'POST', { message }).then(
+        (answer) => answer.hash,
+      ),
+
+    connect: (onEvent, onStatus) => {
+      const Socket = _options.WebSocket ?? (typeof WebSocket !== 'undefined' ? WebSocket : undefined)
+      if (!Socket) return () => {}
+
+      let stopped = false
+      let socket: WebSocket | null = null
+      let reconnect: ReturnType<typeof setTimeout> | null = null
+
+      const scheduleReconnect = () => {
+        if (stopped || reconnect !== null) return
+        reconnect = setTimeout(() => {
+          reconnect = null
+          openSocket()
+        }, 2000)
+      }
+
+      const openSocket = () => {
+        if (stopped) return
+        const url = `${wsBase()}/api/ws?token=${encodeURIComponent(_options.token)}`
+        socket = new Socket(url)
+        socket.onopen = () => {
+          if (!stopped) onStatus(true)
+        }
+        socket.onmessage = (message) => {
+          try {
+            onEvent(JSON.parse(String(message.data)) as Envelope)
+          } catch {
+            // Ignore malformed live messages.
+          }
+        }
+        socket.onclose = () => {
+          if (stopped) return
+          onStatus(false)
+          scheduleReconnect()
+        }
+        socket.onerror = () => {
+          if (stopped) return
+          onStatus(false)
+          scheduleReconnect()
+        }
+      }
+
+      openSocket()
+      return () => {
+        if (stopped) return
+        stopped = true
+        if (reconnect !== null) {
+          clearTimeout(reconnect)
+          reconnect = null
+        }
+        socket?.close()
+      }
+    },
+  }
+
+  return api
+}

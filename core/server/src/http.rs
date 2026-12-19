@@ -1,0 +1,1756 @@
+use aic_debug::{Entry, Level};
+use aic_store::{
+    recommended_limits, Card, CardFile, Device, Limits, NewCard, NewProject, Project, StoreError,
+};
+use aic_vcs::{Git, VcsError};
+use axum::body::{to_bytes, Body, Bytes};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, patch, post, put};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, watch, Mutex};
+use tokio::task::JoinHandle;
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::runtime::RuntimeError;
+use crate::Runtime;
+
+pub struct ServeOptions {
+    /// The address to listen on. Use port 0 to let the system pick one.
+    pub addr: SocketAddr,
+    /// The access token every API call must carry. None makes a random one.
+    pub token: Option<String>,
+    /// The folder holding the built UI, served for every path outside `/api`.
+    pub ui_dir: Option<PathBuf>,
+    /// When set, the address and token are written to `server.json` in this folder.
+    pub info_dir: Option<PathBuf>,
+    /// Whether other devices on the network may reach the server. None uses the choice saved in
+    /// `server-settings.json` in the store's root, which is off in a new install.
+    pub lan: Option<bool>,
+    /// The addresses to listen on when network access is on. None uses the device's own
+    /// IPv4 addresses. Tests set it, so that they need no real network.
+    pub lan_addrs: Option<Vec<std::net::IpAddr>>,
+}
+
+pub struct ServerHandle {
+    pub addr: SocketAddr,
+    pub token: String,
+    runtime: Arc<Runtime>,
+    shutdown: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<Result<(), std::io::Error>>>,
+    network: Arc<NetworkAccess>,
+    _private: (),
+}
+
+impl ServerHandle {
+    pub async fn lan_urls(&self) -> Vec<String> {
+        self.network.info().await.lan_urls
+    }
+
+    /// Stops accepting connections and stops every card.
+    pub async fn shutdown(mut self) {
+        self.runtime
+            .debug()
+            .log(Entry::new(Level::Info, "server.stop", "server is stopping"));
+        self.network.shutdown().await;
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+        self.runtime.shutdown().await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    runtime: Arc<Runtime>,
+    token: Arc<String>,
+    shutdown: watch::Receiver<bool>,
+    network: Arc<NetworkAccess>,
+}
+
+struct NetworkAccess {
+    port: u16,
+    local_url: String,
+    lan_addrs: Option<Vec<IpAddr>>,
+    settings: PathBuf,
+    app: OnceLock<Router>,
+    active: Mutex<NetworkListeners>,
+}
+
+#[derive(Default)]
+struct NetworkListeners {
+    lan: bool,
+    urls: Vec<String>,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl NetworkAccess {
+    async fn set_lan(&self, enabled: bool) -> Result<ServerInfo, Response> {
+        let mut active = self.active.lock().await;
+        if enabled && active.lan {
+            return Ok(self.info_locked(&active));
+        }
+        if enabled {
+            let addresses = self
+                .addresses()
+                .map_err(|message| error(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+            let app = self
+                .app
+                .get()
+                .ok_or_else(|| {
+                    error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server router is not ready",
+                    )
+                })?
+                .clone();
+            let mut tasks = Vec::new();
+            let mut urls = Vec::new();
+            for address in addresses {
+                let listen = SocketAddr::new(address, self.port);
+                match TcpListener::bind(listen).await {
+                    Ok(listener) => {
+                        let app = app.clone();
+                        tasks.push(tokio::spawn(async move {
+                            let _ = axum::serve(listener, app).await;
+                        }));
+                        urls.push(format!("http://{listen}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if tasks.is_empty() {
+                return Err(error(
+                    StatusCode::CONFLICT,
+                    "network access could not be enabled on any address",
+                ));
+            }
+            active.tasks = tasks;
+            active.urls = urls;
+            active.lan = true;
+        } else {
+            stop_network_tasks(&mut active);
+        }
+        save_lan_setting(&self.settings, enabled)
+            .await
+            .map_err(|message| {
+                if enabled {
+                    stop_network_tasks(&mut active);
+                }
+                error(StatusCode::INTERNAL_SERVER_ERROR, message)
+            })?;
+        Ok(self.info_locked(&active))
+    }
+
+    async fn info(&self) -> ServerInfo {
+        let active = self.active.lock().await;
+        self.info_locked(&active)
+    }
+
+    fn info_locked(&self, active: &NetworkListeners) -> ServerInfo {
+        ServerInfo {
+            lan: active.lan,
+            port: self.port,
+            local_url: self.local_url.clone(),
+            lan_urls: active.urls.clone(),
+        }
+    }
+
+    async fn shutdown(&self) {
+        let mut active = self.active.lock().await;
+        stop_network_tasks(&mut active);
+    }
+
+    fn addresses(&self) -> Result<Vec<IpAddr>, String> {
+        if let Some(addresses) = &self.lan_addrs {
+            return Ok(addresses.clone());
+        }
+        let interfaces = if_addrs::get_if_addrs().map_err(|error| error.to_string())?;
+        Ok(interfaces
+            .into_iter()
+            .filter(|interface| !interface.is_loopback())
+            .map(|interface| interface.ip())
+            .filter(|address| {
+                matches!(
+                    address,
+                    IpAddr::V4(ip) if !ip.is_link_local()
+                )
+            })
+            .collect())
+    }
+}
+
+fn stop_network_tasks(active: &mut NetworkListeners) {
+    for task in active.tasks.drain(..) {
+        task.abort();
+    }
+    active.urls.clear();
+    active.lan = false;
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ServerInfo {
+    lan: bool,
+    port: u16,
+    local_url: String,
+    lan_urls: Vec<String>,
+}
+
+/// Starts the HTTP and WebSocket server and returns once it is listening.
+pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<ServerHandle, String> {
+    let listener = TcpListener::bind(options.addr)
+        .await
+        .map_err(|error| error.to_string())?;
+    let addr = listener.local_addr().map_err(|error| error.to_string())?;
+    let token = match options.token {
+        Some(token) => token,
+        None => random_token()?,
+    };
+    runtime.debug().hide(&token);
+    let ui_dir = options
+        .ui_dir
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let settings = runtime.store().root().join("server-settings.json");
+    let desired_lan = match options.lan {
+        Some(value) => value,
+        None => read_lan_setting(&settings).await?.unwrap_or(false),
+    };
+    let network = Arc::new(NetworkAccess {
+        port: addr.port(),
+        local_url: format!("http://127.0.0.1:{}", addr.port()),
+        lan_addrs: options.lan_addrs,
+        settings,
+        app: OnceLock::new(),
+        active: Mutex::new(NetworkListeners::default()),
+    });
+    let state = AppState {
+        runtime: runtime.clone(),
+        token: Arc::new(token.clone()),
+        shutdown: shutdown_rx,
+        network: network.clone(),
+    };
+
+    if let Some(info_dir) = options.info_dir {
+        tokio::fs::create_dir_all(&info_dir)
+            .await
+            .map_err(|error| error.to_string())?;
+        let info = json!({
+            "url": format!("http://{addr}"),
+            "token": token,
+        });
+        write_server_info(
+            &info_dir.join("server.json"),
+            &serde_json::to_vec(&info).map_err(|error| error.to_string())?,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+
+    let api = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/server", get(server_info).put(set_server_lan))
+        .route("/api/limits/recommended", get(recommended))
+        .route("/api/fs", get(fs_listing))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/import", post(import_project))
+        .route(
+            "/api/projects/{p}",
+            get(project_detail).patch(update_project),
+        )
+        .route(
+            "/api/projects/{p}/devices/{d}",
+            put(put_device).delete(delete_device),
+        )
+        .route("/api/projects/{p}/devices/{d}/check", post(check_device))
+        .route("/api/projects/{p}/cards", post(create_card))
+        .route(
+            "/api/projects/{p}/cards/{c}",
+            patch(update_card).delete(remove_card),
+        )
+        .route("/api/projects/{p}/cards/{c}/start", post(start_card))
+        .route("/api/projects/{p}/cards/{c}/stop", post(stop_card))
+        .route("/api/projects/{p}/cards/{c}/abort", post(abort_card))
+        .route("/api/projects/{p}/cards/{c}/message", post(send_message))
+        .route("/api/projects/{p}/cards/{c}/status", get(card_status))
+        .route("/api/projects/{p}/cards/{c}/events", get(card_events))
+        .route(
+            "/api/projects/{p}/cards/{c}/files/{name}",
+            get(card_file).put(write_card_file),
+        )
+        .route(
+            "/api/projects/{p}/cards/{c}/system-prompt",
+            get(system_prompt),
+        )
+        .route("/api/projects/{p}/cards/{c}/plan", get(card_plan))
+        .route("/api/projects/{p}/cards/{c}/scripts", get(card_scripts))
+        .route("/api/projects/{p}/cards/{c}/models", get(card_models))
+        .route("/api/projects/{p}/cards/{c}/model", put(set_card_model))
+        .route("/api/projects/{p}/git", get(git_status))
+        .route("/api/projects/{p}/git/{action}", post(git_action))
+        .route("/api/ws", get(websocket))
+        .route("/api", any(api_not_found))
+        .route("/api/", any(api_not_found))
+        .route("/api/{*rest}", any(api_not_found))
+        .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+        .layer(middleware::from_fn_with_state(state.clone(), log_request))
+        .with_state(state.clone());
+
+    let app = if let Some(ui_dir) = options.ui_dir {
+        let index = ui_dir.join("index.html");
+        api.fallback_service(ServeDir::new(ui_dir).fallback(ServeFile::new(index)))
+    } else {
+        api.fallback(not_found_page)
+    };
+    network
+        .app
+        .set(app.clone())
+        .map_err(|_| "could not initialize network router".to_string())?;
+    if desired_lan {
+        if network.set_lan(true).await.is_err() {
+            save_lan_setting(&network.settings, false).await?;
+        }
+    } else {
+        save_lan_setting(&network.settings, false).await?;
+    }
+
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*shutdown_rx.borrow_and_update() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+    let started = network.info().await;
+    runtime.debug().log(
+        Entry::new(Level::Info, "server.start", "server is listening").data(json!({
+            "addr": addr.to_string(),
+            "lan": started.lan,
+            "lan_urls": started.lan_urls,
+            "ui_dir": ui_dir,
+        })),
+    );
+
+    Ok(ServerHandle {
+        addr,
+        token,
+        runtime,
+        shutdown: Some(shutdown_tx),
+        task: Some(task),
+        network,
+        _private: (),
+    })
+}
+
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(token)
+}
+
+#[derive(Deserialize, Default)]
+struct LanSetting {
+    lan: Option<bool>,
+}
+
+async fn read_lan_setting(path: &Path) -> Result<Option<bool>, String> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice::<LanSetting>(&bytes)
+            .map(|setting| setting.lan)
+            .map_err(|error| format!("could not read {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn save_lan_setting(path: &Path, lan: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    tokio::fs::write(path, json!({"lan": lan}).to_string())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+async fn write_server_info(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .await?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .await?;
+    file.write_all(contents).await
+}
+
+#[cfg(not(unix))]
+async fn write_server_info(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    tokio::fs::write(path, contents).await
+}
+
+async fn authenticate(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let header_token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let query_token = request.uri().query().and_then(|query| {
+        query.split('&').find_map(|part| {
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            (name == "token").then(|| percent_decode(value))
+        })
+    });
+    let valid = header_token
+        .as_deref()
+        .is_some_and(|candidate| constant_time_eq(candidate, &state.token))
+        || query_token
+            .as_deref()
+            .is_some_and(|candidate| constant_time_eq(candidate, &state.token));
+    if !valid {
+        return error(StatusCode::UNAUTHORIZED, "a valid access token is required");
+    }
+    next.run(request).await
+}
+
+async fn log_request(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if !state.runtime.debug().enabled() {
+        return next.run(request).await;
+    }
+    if !request.uri().path().starts_with("/api") {
+        return next.run(request).await;
+    }
+    let started = Instant::now();
+    let method = request.method().to_string();
+    let path = percent_decode(request.uri().path());
+    let response = next.run(request).await;
+    let status = response.status();
+    let level = if status.as_u16() >= 500 {
+        Level::Error
+    } else if status.as_u16() >= 400 {
+        Level::Warn
+    } else if method == "GET" {
+        Level::Debug
+    } else {
+        Level::Info
+    };
+    let (response, error_text) = if status.as_u16() >= 400 {
+        response_with_error(response).await
+    } else {
+        (response, None)
+    };
+    let mut data = json!({
+        "method": method,
+        "path": path,
+        "status": status.as_u16(),
+        "ms": started.elapsed().as_millis() as u64,
+    });
+    if let Some(text) = error_text {
+        data["error"] = Value::String(text);
+    }
+    let (project, card) = request_ids(&path);
+    let mut entry = Entry::new(
+        level,
+        "http.request",
+        format!("{method} {path} answered {}", status.as_u16()),
+    )
+    .data(data);
+    if let (Some(project), Some(card)) = (&project, &card) {
+        entry = entry.card(project, card);
+    } else if let Some(project) = &project {
+        entry = entry.project(project);
+    }
+    state.runtime.debug().log(entry);
+    response
+}
+
+async fn response_with_error(response: Response) -> (Response, Option<String>) {
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = to_bytes(body, usize::MAX).await else {
+        return (Response::from_parts(parts, Body::empty()), None);
+    };
+    let error_text = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| value.get("error")?.as_str().map(str::to_string));
+    (Response::from_parts(parts, Body::from(bytes)), error_text)
+}
+
+fn request_ids(path: &str) -> (Option<String>, Option<String>) {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if parts.get(0) != Some(&"api")
+        || parts.get(1) != Some(&"projects")
+        || parts.get(2) == Some(&"import")
+    {
+        return (None, None);
+    }
+    let project = parts.get(2).map(|value| value.to_string());
+    let card = if parts.get(3) == Some(&"cards") {
+        parts.get(4).map(|value| value.to_string())
+    } else {
+        None
+    };
+    (project, card)
+}
+
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut difference = (left.len() ^ right.len()) as u8;
+    for index in 0..left.len().max(right.len()) {
+        difference |=
+            left.get(index).copied().unwrap_or(0) ^ right.get(index).copied().unwrap_or(0);
+    }
+    difference == 0
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                decoded.push(high << 4 | low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"ok": true}))
+}
+
+async fn server_info(State(state): State<AppState>) -> Json<ServerInfo> {
+    Json(state.network.info().await)
+}
+
+#[derive(Deserialize, Default)]
+struct SetLanBody {
+    lan: Option<bool>,
+}
+
+async fn set_server_lan(
+    State(state): State<AppState>,
+    body: Result<Json<SetLanBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<ServerInfo>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let lan = body
+        .lan
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "lan is required"))?;
+    let info = state.network.set_lan(lan).await?;
+    state.runtime.debug().log(
+        Entry::new(Level::Info, "server.lan", "network access changed").data(json!({
+            "lan": info.lan,
+            "lan_urls": info.lan_urls,
+        })),
+    );
+    Ok(Json(info))
+}
+
+async fn recommended() -> Json<Value> {
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    Json(serde_json::to_value(recommended_limits(cpus)).expect("limits serialize"))
+}
+
+#[derive(Deserialize)]
+struct FsQuery {
+    path: Option<String>,
+}
+
+async fn fs_listing(Query(query): Query<FsQuery>) -> Result<Json<Value>, Response> {
+    let path = match query.path {
+        Some(path) => PathBuf::from(path),
+        None => home_dir().map_err(|text| error(StatusCode::INTERNAL_SERVER_ERROR, text))?,
+    };
+    let metadata = std::fs::metadata(&path).map_err(|io_error| io_response(io_error, &path))?;
+    if !metadata.is_dir() {
+        return Err(error(StatusCode::BAD_REQUEST, "path is not a folder"));
+    }
+    let entries = std::fs::read_dir(&path).map_err(|io_error| io_response(io_error, &path))?;
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|io_error| io_response(io_error, &path))?;
+        let metadata = entry
+            .file_type()
+            .map_err(|io_error| io_response(io_error, &entry.path()))?;
+        if metadata.is_dir() {
+            dirs.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    dirs.sort_by_key(|name| (name.to_lowercase(), name.clone()));
+    let parent = path.parent().map(|parent| parent.to_path_buf());
+    Ok(Json(json!({
+        "path": path,
+        "parent": parent,
+        "dirs": dirs,
+    })))
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.map(PathBuf::from)
+        .ok_or_else(|| "home folder is not set".to_string())
+}
+
+async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, Response> {
+    let projects = state.runtime.store().list_projects().map_err(map_store)?;
+    let mut summaries = Vec::new();
+    for project in projects {
+        let cards = project
+            .cards
+            .iter()
+            .map(|card| {
+                let status = state.runtime.status(&project.id, &card.id)?;
+                Ok(json!({
+                    "id": card.id,
+                    "name": card.name,
+                    "parent": card.parent,
+                    "model": card.model,
+                    "state": status.state,
+                }))
+            })
+            .collect::<Result<Vec<_>, RuntimeError>>()
+            .map_err(map_runtime)?;
+        summaries.push(json!({
+            "id": project.id,
+            "name": project.name,
+            "group": project.group,
+            "running": state.runtime.any_running(&project.id),
+            "cards": cards,
+        }));
+    }
+    Ok(Json(Value::Array(summaries)))
+}
+
+#[derive(Default, Deserialize)]
+struct CreateProjectBody {
+    #[serde(default)]
+    name: String,
+    group: Option<String>,
+    working_dir: Option<PathBuf>,
+    git: Option<bool>,
+    remote: Option<String>,
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    body: Result<Json<CreateProjectBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Project>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    if body.name.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "name is required"));
+    }
+    let mut project = state
+        .runtime
+        .store()
+        .create_project(NewProject {
+            name: body.name,
+            group: body.group,
+            working_dir: body.working_dir,
+        })
+        .map_err(map_store)?;
+    let project_dir = state.runtime.store().project_dir(&project.id);
+    if body.git.unwrap_or(true) && Git::available() {
+        run_git(project_dir.clone(), move |path| Git::new(path).init()).await?;
+    }
+    if let Some(remote) = body.remote {
+        if Git::new(&project_dir).is_repo() {
+            let remote_for_git = remote.clone();
+            run_git(project_dir, move |path| {
+                Git::new(path).set_remote(&remote_for_git)
+            })
+            .await?;
+        }
+        project.remote = Some(remote);
+        state
+            .runtime
+            .store()
+            .save_project(&project)
+            .map_err(map_store)?;
+    }
+    Ok(Json(project))
+}
+
+async fn project_detail(
+    State(state): State<AppState>,
+    AxumPath(project): AxumPath<String>,
+) -> Result<Json<Value>, Response> {
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project)
+        .map_err(map_store)?;
+    let status = project
+        .cards
+        .iter()
+        .map(|card| {
+            state
+                .runtime
+                .status(&project.id, &card.id)
+                .map(|status| (card.id.clone(), status))
+        })
+        .collect::<Result<HashMap<_, _>, _>>()
+        .map_err(map_runtime)?;
+    Ok(Json(json!({
+        "project": project,
+        "status": status,
+        "assignments": state.runtime.assignments(&project.id),
+    })))
+}
+
+#[derive(Default)]
+enum PatchField<T> {
+    #[default]
+    Missing,
+    Present(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        T::deserialize(deserializer).map(PatchField::Present)
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateProjectBody {
+    #[serde(default)]
+    name: PatchField<String>,
+    #[serde(default)]
+    group: PatchField<Option<String>>,
+    #[serde(default)]
+    working_dir: PatchField<Option<PathBuf>>,
+    #[serde(default)]
+    remote: PatchField<Option<String>>,
+    #[serde(default)]
+    lead_can_add_cards: PatchField<bool>,
+    #[serde(default)]
+    limits: PatchField<Limits>,
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<UpdateProjectBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Project>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let mut project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    if let PatchField::Present(value) = body.name {
+        if value.trim().is_empty() {
+            return Err(error(StatusCode::BAD_REQUEST, "name is required"));
+        }
+        project.name = value;
+    }
+    if let PatchField::Present(value) = body.group {
+        project.group = value;
+    }
+    if let PatchField::Present(value) = body.working_dir {
+        project.working_dir = value;
+    }
+    if let PatchField::Present(value) = body.lead_can_add_cards {
+        project.lead_can_add_cards = value;
+    }
+    if let PatchField::Present(value) = body.limits {
+        project.limits = value;
+    }
+    if let PatchField::Present(remote) = body.remote {
+        if let Some(remote_value) = &remote {
+            let dir = state.runtime.store().project_dir(&project_id);
+            if Git::new(&dir).is_repo() {
+                let remote_value = remote_value.clone();
+                run_git(dir, move |path| Git::new(path).set_remote(&remote_value)).await?;
+            }
+        }
+        project.remote = remote;
+    }
+    state
+        .runtime
+        .store()
+        .save_project(&project)
+        .map_err(map_store)?;
+    Ok(Json(project))
+}
+
+#[derive(Deserialize, Default)]
+struct DeviceBody {
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    os: String,
+    engine_command: Option<Vec<String>>,
+}
+
+async fn put_device(
+    State(state): State<AppState>,
+    AxumPath((project_id, device_id)): AxumPath<(String, String)>,
+    body: Result<Json<DeviceBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Project>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    if device_id.is_empty()
+        || device_id == "local"
+        || !device_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+    {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "a device name may use only letters, digits, - and _, and cannot be local",
+        ));
+    }
+    if body.host.is_empty() || body.host.starts_with('-') {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "the SSH host cannot be empty or start with -",
+        ));
+    }
+    if body.os != "linux" && body.os != "windows" {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "the system must be linux or windows",
+        ));
+    }
+    let mut project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let device = Device {
+        id: device_id.clone(),
+        host: body.host,
+        os: body.os,
+        engine_command: body.engine_command,
+    };
+    if let Some(saved) = project
+        .devices
+        .iter_mut()
+        .find(|saved| saved.id == device_id)
+    {
+        *saved = device;
+    } else {
+        project.devices.push(device);
+    }
+    state
+        .runtime
+        .store()
+        .save_project(&project)
+        .map_err(map_store)?;
+    Ok(Json(project))
+}
+
+async fn delete_device(
+    State(state): State<AppState>,
+    AxumPath((project_id, device_id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, Response> {
+    let mut project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let Some(index) = project
+        .devices
+        .iter()
+        .position(|device| device.id == device_id)
+    else {
+        return Err(not_found(&device_id));
+    };
+    if project.cards.iter().any(|card| card.device == device_id) {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "the device is still used by a card",
+        ));
+    }
+    project.devices.remove(index);
+    state
+        .runtime
+        .store()
+        .save_project(&project)
+        .map_err(map_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn check_device(
+    State(state): State<AppState>,
+    AxumPath((project, device)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let check = state
+        .runtime
+        .check_device(&project, &device)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(
+        serde_json::to_value(check).expect("device check serializes"),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateCardBody {
+    #[serde(default)]
+    name: String,
+    model: Option<String>,
+    tools: Option<Vec<String>>,
+    parent: Option<String>,
+    device: Option<String>,
+}
+
+async fn create_card(
+    State(state): State<AppState>,
+    AxumPath(project): AxumPath<String>,
+    body: Result<Json<CreateCardBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Card>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    if body.name.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "name is required"));
+    }
+    if let Some(device) = &body.device {
+        require_device(&state, &project, device)?;
+    }
+    let card = state
+        .runtime
+        .store()
+        .add_card(
+            &project,
+            NewCard {
+                name: body.name,
+                model: body.model,
+                tools: body.tools,
+                parent: body.parent,
+                created_by: "human".to_string(),
+            },
+        )
+        .map_err(map_store)?;
+    let mut card = card;
+    if let Some(device) = body.device {
+        card.device = device;
+        state
+            .runtime
+            .store()
+            .update_card(&project, card.clone())
+            .map_err(map_store)?;
+    }
+    Ok(Json(card))
+}
+
+#[derive(Default, Deserialize)]
+struct UpdateCardBody {
+    #[serde(default)]
+    name: PatchField<String>,
+    #[serde(default)]
+    model: PatchField<Option<String>>,
+    #[serde(default)]
+    tools: PatchField<Option<Vec<String>>>,
+    #[serde(default)]
+    parent: PatchField<Option<String>>,
+    #[serde(default)]
+    working_dir: PatchField<Option<PathBuf>>,
+    #[serde(default)]
+    device: PatchField<String>,
+    #[serde(default)]
+    replace_system_prompt: PatchField<bool>,
+}
+
+async fn update_card(
+    State(state): State<AppState>,
+    AxumPath((project, card_id)): AxumPath<(String, String)>,
+    body: Result<Json<UpdateCardBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Card>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let saved = state
+        .runtime
+        .store()
+        .load_project(&project)
+        .map_err(map_store)?;
+    let mut card = saved
+        .cards
+        .into_iter()
+        .find(|card| card.id == card_id)
+        .ok_or_else(|| not_found(&card_id))?;
+    if let PatchField::Present(value) = body.name {
+        if value.trim().is_empty() {
+            return Err(error(StatusCode::BAD_REQUEST, "name is required"));
+        }
+        card.name = value;
+    }
+    if let PatchField::Present(value) = body.model {
+        card.model = value;
+    }
+    if let PatchField::Present(value) = body.tools {
+        card.tools = value;
+    }
+    if let PatchField::Present(value) = body.parent {
+        if let Some(parent) = &value {
+            if !state
+                .runtime
+                .store()
+                .load_project(&project)
+                .map_err(map_store)?
+                .cards
+                .iter()
+                .any(|candidate| candidate.id == *parent)
+            {
+                return Err(not_found(parent));
+            }
+        }
+        card.parent = value;
+    }
+    if let PatchField::Present(value) = body.working_dir {
+        card.working_dir = value;
+    }
+    if let PatchField::Present(value) = body.device {
+        require_device(&state, &project, &value)?;
+        if card.device != value {
+            state
+                .runtime
+                .stop_card(&project, &card.id)
+                .await
+                .map_err(map_runtime)?;
+        }
+        card.device = value;
+    }
+    if let PatchField::Present(value) = body.replace_system_prompt {
+        card.replace_system_prompt = value;
+    }
+    state
+        .runtime
+        .store()
+        .update_card(&project, card.clone())
+        .map_err(map_store)?;
+    Ok(Json(card))
+}
+
+fn require_device(state: &AppState, project: &str, device: &str) -> Result<(), Response> {
+    if device == "local" {
+        return Ok(());
+    }
+    let saved = state
+        .runtime
+        .store()
+        .load_project(project)
+        .map_err(map_store)?;
+    if saved.devices.iter().any(|saved| saved.id == device) {
+        Ok(())
+    } else {
+        Err(not_found(device))
+    }
+}
+
+async fn remove_card(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<StatusCode, Response> {
+    state
+        .runtime
+        .stop_card(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    state
+        .runtime
+        .store()
+        .remove_card(&project, &card)
+        .map_err(map_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn start_card(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    state
+        .runtime
+        .start_card(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    status_json(state, project, card).await
+}
+
+async fn stop_card(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    state
+        .runtime
+        .stop_card(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    status_json(state, project, card).await
+}
+
+async fn abort_card(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    state
+        .runtime
+        .abort(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    status_json(state, project, card).await
+}
+
+async fn status_json(
+    state: AppState,
+    project: String,
+    card: String,
+) -> Result<Json<Value>, Response> {
+    let status = state.runtime.status(&project, &card).map_err(map_runtime)?;
+    Ok(Json(
+        serde_json::to_value(status).expect("status serializes"),
+    ))
+}
+
+#[derive(Deserialize)]
+struct TextBody {
+    #[serde(default)]
+    text: String,
+}
+
+async fn send_message(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+    body: Result<Json<TextBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<StatusCode, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    if body.text.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "text is required"));
+    }
+    state
+        .runtime
+        .send(&project, &card, &body.text)
+        .await
+        .map_err(map_runtime)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn card_status(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    status_json(state, project, card).await
+}
+
+#[derive(Deserialize, Default)]
+struct EventsQuery {
+    since: Option<u64>,
+}
+
+async fn card_events(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Json<Value>, Response> {
+    let events = state
+        .runtime
+        .store()
+        .read_events(&project, &card, query.since.unwrap_or(0))
+        .map_err(map_store)?;
+    Ok(Json(
+        serde_json::to_value(events).expect("events serialize"),
+    ))
+}
+
+fn card_file_kind(name: &str) -> Option<CardFile> {
+    match name {
+        "prompt" => Some(CardFile::Prompt),
+        "notes" => Some(CardFile::Notes),
+        "notes-detail" => Some(CardFile::NotesDetail),
+        "plan" => Some(CardFile::Plan),
+        _ => None,
+    }
+}
+
+async fn card_file(
+    State(state): State<AppState>,
+    AxumPath((project, card, name)): AxumPath<(String, String, String)>,
+) -> Result<Json<Value>, Response> {
+    let file = card_file_kind(&name).ok_or_else(|| not_found(&name))?;
+    let text = state
+        .runtime
+        .card_file(&project, &card, file)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(json!({"text": text})))
+}
+
+async fn write_card_file(
+    State(state): State<AppState>,
+    AxumPath((project, card, name)): AxumPath<(String, String, String)>,
+    body: Result<Json<TextBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    if name != "prompt" {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "only the prompt can be written",
+        ));
+    }
+    let Json(body) = body.map_err(bad_json)?;
+    state
+        .runtime
+        .set_prompt(&project, &card, &body.text)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(json!({"text": body.text})))
+}
+
+async fn system_prompt(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let text = state
+        .runtime
+        .system_prompt(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(json!({"text": text})))
+}
+
+async fn card_plan(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let text = state
+        .runtime
+        .card_file(&project, &card, CardFile::Plan)
+        .await
+        .map_err(map_runtime)?;
+    let items = aic_store::parse_plan(&text);
+    Ok(Json(json!({"text": text, "items": items})))
+}
+
+async fn card_scripts(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let scripts = state
+        .runtime
+        .scripts(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(
+        serde_json::to_value(scripts).expect("scripts serialize"),
+    ))
+}
+
+async fn card_models(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let models = state
+        .runtime
+        .models(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(
+        serde_json::to_value(models).expect("models serialize"),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+struct ModelBody {
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    id: String,
+}
+
+async fn set_card_model(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+    body: Result<Json<ModelBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    if body.provider.is_empty() || body.id.is_empty() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "provider and id are required",
+        ));
+    }
+    state
+        .runtime
+        .set_model(&project, &card, &body.provider, &body.id)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+fn status_value(status: aic_vcs::GitStatus) -> Value {
+    let changed = status
+        .changed
+        .into_iter()
+        .map(|file| json!({"path": file.path, "state": file.state}))
+        .collect::<Vec<_>>();
+    json!({
+        "available": Git::available(),
+        "is_repo": status.is_repo,
+        "branch": status.branch,
+        "remote": status.remote,
+        "changed": changed,
+        "ahead": status.ahead,
+        "behind": status.behind,
+    })
+}
+
+async fn git_status(
+    State(state): State<AppState>,
+    AxumPath(project): AxumPath<String>,
+) -> Result<Json<Value>, Response> {
+    state
+        .runtime
+        .store()
+        .load_project(&project)
+        .map_err(map_store)?;
+    let dir = state.runtime.store().project_dir(&project);
+    let status = run_git(dir, move |path| Git::new(path).status()).await?;
+    Ok(Json(status_value(status)))
+}
+
+#[derive(Deserialize, Default)]
+struct CommitBody {
+    #[serde(default)]
+    message: String,
+}
+
+async fn git_action(
+    State(state): State<AppState>,
+    AxumPath((project, action)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Result<Json<Value>, Response> {
+    let outcome = git_action_inner(state.clone(), project.clone(), action.clone(), body).await;
+    if state.runtime.debug().enabled() {
+        match outcome {
+            Ok(value) => {
+                state.runtime.debug().log(
+                    Entry::new(Level::Info, "git.action", "git action completed")
+                        .project(&project)
+                        .data(json!({"action": action})),
+                );
+                Ok(value)
+            }
+            Err(response) => {
+                let (response, error) = response_with_error(response).await;
+                state.runtime.debug().log(
+                    Entry::new(Level::Warn, "git.action", "git action failed")
+                        .project(&project)
+                        .data(json!({"action": action, "error": error.unwrap_or_else(|| "git action failed".to_string())})),
+                );
+                Err(response)
+            }
+        }
+    } else {
+        outcome
+    }
+}
+
+async fn git_action_inner(
+    state: AppState,
+    project: String,
+    action: String,
+    body: Bytes,
+) -> Result<Json<Value>, Response> {
+    state
+        .runtime
+        .store()
+        .load_project(&project)
+        .map_err(map_store)?;
+    let dir = state.runtime.store().project_dir(&project);
+    match action.as_str() {
+        "init" => {
+            run_git(dir.clone(), move |path| Git::new(path).init()).await?;
+        }
+        "commit" => {
+            let body: CommitBody = serde_json::from_slice(&body)
+                .map_err(|message| error(StatusCode::BAD_REQUEST, message.to_string()))?;
+            if body.message.trim().is_empty() {
+                return Err(error(StatusCode::BAD_REQUEST, "commit message is required"));
+            }
+            let warnings = match state.runtime.sync_remote_files(&project).await {
+                Ok(_) => Vec::new(),
+                Err(runtime_error) => vec![runtime_error.to_string()],
+            };
+            let message = body.message;
+            let hash = run_git(dir.clone(), move |path| Git::new(path).commit(&message)).await?;
+            return Ok(Json(json!({"hash": hash, "warnings": warnings})));
+        }
+        "push" => {
+            run_git(dir.clone(), move |path| Git::new(path).push()).await?;
+        }
+        "fetch" => {
+            run_git(dir.clone(), move |path| Git::new(path).fetch()).await?;
+        }
+        "pull" => {
+            if state.runtime.any_running(&project) {
+                return Err(error(
+                    StatusCode::CONFLICT,
+                    "cannot pull while a project card is running",
+                ));
+            }
+            run_git(dir.clone(), move |path| Git::new(path).pull()).await?;
+        }
+        _ => return Err(not_found(&action)),
+    }
+    let status = run_git(dir, move |path| Git::new(path).status()).await?;
+    Ok(Json(status_value(status)))
+}
+
+async fn run_git<T, F>(dir: PathBuf, operation: F) -> Result<T, Response>
+where
+    T: Send + 'static,
+    F: FnOnce(PathBuf) -> Result<T, VcsError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || operation(dir))
+        .await
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "git task failed"))?
+        .map_err(map_vcs)
+}
+
+#[derive(Deserialize, Default)]
+struct ImportBody {
+    path: Option<PathBuf>,
+    url: Option<String>,
+    dest: Option<PathBuf>,
+}
+
+async fn import_project(
+    State(state): State<AppState>,
+    body: Result<Json<ImportBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Project>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    match (body.path, body.url) {
+        (Some(path), None) => import_local(state, path).await,
+        (None, Some(url)) => import_url(state, url, body.dest).await,
+        _ => Err(error(
+            StatusCode::BAD_REQUEST,
+            "provide exactly one of path or url",
+        )),
+    }
+}
+
+async fn import_local(state: AppState, source: PathBuf) -> Result<Json<Project>, Response> {
+    if !source.exists() {
+        return Err(error(StatusCode::NOT_FOUND, "path does not exist"));
+    }
+    if !source.is_dir() {
+        return Err(error(StatusCode::BAD_REQUEST, "path is not a folder"));
+    }
+    if source.join("project.json").is_file() {
+        let runtime = state.runtime.clone();
+        let imported = tokio::task::spawn_blocking(move || runtime.store().import_project(&source))
+            .await
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "import task failed"))?
+            .map_err(map_store)?;
+        return Ok(Json(imported));
+    }
+    let name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "folder has no name"))?;
+    let project = state
+        .runtime
+        .store()
+        .create_project(NewProject {
+            name: name.clone(),
+            group: Some(name),
+            working_dir: Some(source),
+        })
+        .map_err(map_store)?;
+    Ok(Json(project))
+}
+
+async fn import_url(
+    state: AppState,
+    url: String,
+    requested_dest: Option<PathBuf>,
+) -> Result<Json<Project>, Response> {
+    static NEXT_IMPORT: AtomicU64 = AtomicU64::new(1);
+    let name = repository_name(&url).ok_or_else(|| {
+        error(
+            StatusCode::BAD_REQUEST,
+            "the git address has no project name",
+        )
+    })?;
+    let root = state.runtime.store().root().to_path_buf();
+    let temp = root.join(format!(
+        ".import-{}-{}",
+        std::process::id(),
+        NEXT_IMPORT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::create_dir_all(&root);
+    if temp.exists() {
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+    let temp_for_clone = temp.clone();
+    let url_for_clone = url.clone();
+    if let Err(response) = run_git(temp_for_clone, move |path| {
+        Git::clone_into(&url_for_clone, &path).map(|_| ())
+    })
+    .await
+    {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(response);
+    }
+
+    if temp.join("project.json").is_file() {
+        let bytes = std::fs::read(temp.join("project.json"))
+            .map_err(|io_error| io_response(io_error, &temp.join("project.json")))?;
+        let mut project: Project = serde_json::from_slice(&bytes)
+            .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid project.json"))?;
+        project.remote = Some(url.clone());
+        std::fs::write(
+            temp.join("project.json"),
+            serde_json::to_vec_pretty(&project)
+                .map_err(|error| error.to_string())
+                .map_err(|message| error(StatusCode::INTERNAL_SERVER_ERROR, message))?,
+        )
+        .map_err(|io_error| io_response(io_error, &temp.join("project.json")))?;
+        let destination = state.runtime.store().project_dir(&project.id);
+        if destination.exists() {
+            let _ = std::fs::remove_dir_all(&temp);
+            return Err(error(
+                StatusCode::CONFLICT,
+                "the project name is already taken",
+            ));
+        }
+        std::fs::create_dir_all(destination.parent().unwrap_or(&root))
+            .map_err(|io_error| io_response(io_error, &destination))?;
+        std::fs::rename(&temp, &destination)
+            .map_err(|io_error| io_response(io_error, &destination))?;
+        return Ok(Json(project));
+    }
+
+    let destination = requested_dest.unwrap_or_else(|| root.join("repos").join(&name));
+    if destination.exists() {
+        let _ = std::fs::remove_dir_all(&temp);
+        return Err(error(
+            StatusCode::CONFLICT,
+            "the destination already exists",
+        ));
+    }
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|io_error| io_response(io_error, parent))?;
+    }
+    std::fs::rename(&temp, &destination).map_err(|io_error| io_response(io_error, &destination))?;
+    let project = match state.runtime.store().create_project(NewProject {
+        name: name.clone(),
+        group: Some(name),
+        working_dir: Some(destination.clone()),
+    }) {
+        Ok(mut project) => {
+            project.remote = Some(url);
+            match state.runtime.store().save_project(&project) {
+                Ok(()) => project,
+                Err(store_error) => {
+                    let _ = std::fs::remove_dir_all(&destination);
+                    return Err(map_store(store_error));
+                }
+            }
+        }
+        Err(store_error) => {
+            let _ = std::fs::remove_dir_all(&destination);
+            return Err(map_store(store_error));
+        }
+    };
+    Ok(Json(project))
+}
+
+fn repository_name(url: &str) -> Option<String> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let normalized = without_query.trim_end_matches(['/', '\\']);
+    let last = normalized
+        .rsplit(['/', '\\', ':'])
+        .next()?
+        .trim_end_matches(".git");
+    (!last.is_empty()).then(|| last.to_string())
+}
+
+async fn websocket(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
+    let receiver = state.runtime.subscribe();
+    let shutdown = state.shutdown.clone();
+    let debug = state.runtime.debug().clone();
+    ws.on_upgrade(move |socket| send_events(socket, receiver, shutdown, debug))
+        .into_response()
+}
+
+async fn send_events(
+    mut socket: WebSocket,
+    mut receiver: broadcast::Receiver<crate::Envelope>,
+    mut shutdown: watch::Receiver<bool>,
+    debug: aic_debug::DebugLog,
+) {
+    debug.log(Entry::new(
+        Level::Debug,
+        "http.ws_open",
+        "live event connection opened",
+    ));
+    send_event_stream(&mut socket, &mut receiver, &mut shutdown).await;
+    debug.log(Entry::new(
+        Level::Debug,
+        "http.ws_close",
+        "live event connection closed",
+    ));
+}
+
+async fn send_event_stream(
+    socket: &mut WebSocket,
+    receiver: &mut broadcast::Receiver<crate::Envelope>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
+    loop {
+        let result = tokio::select! {
+            event = receiver.recv() => event.map(Some),
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+                continue;
+            }
+            incoming = socket.next() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => return,
+                    Some(Ok(_)) => continue,
+                    Some(Err(_)) => return,
+                }
+            }
+        };
+        match result {
+            Ok(Some(envelope)) => {
+                let Ok(text) = serde_json::to_string(&envelope) else {
+                    continue;
+                };
+                if socket.send(Message::Text(text.into())).await.is_err() {
+                    return;
+                }
+            }
+            Ok(None) => return,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+async fn api_not_found() -> Response {
+    not_found("route")
+}
+
+async fn not_found_page() -> Response {
+    not_found("page")
+}
+
+fn bad_json(rejection: axum::extract::rejection::JsonRejection) -> Response {
+    error(StatusCode::BAD_REQUEST, rejection.body_text())
+}
+
+fn map_store(store_error: StoreError) -> Response {
+    match store_error {
+        StoreError::NotFound(_) | StoreError::NotAProject(_) => {
+            error(StatusCode::NOT_FOUND, store_error.to_string())
+        }
+        StoreError::NameTaken(_) | StoreError::LimitReached(_) | StoreError::InUse(_) => {
+            error(StatusCode::CONFLICT, store_error.to_string())
+        }
+        StoreError::Invalid(_) => error(StatusCode::BAD_REQUEST, store_error.to_string()),
+        StoreError::Io(_) => error(StatusCode::INTERNAL_SERVER_ERROR, store_error.to_string()),
+    }
+}
+
+fn map_runtime(runtime_error: RuntimeError) -> Response {
+    match runtime_error {
+        RuntimeError::NotFound(_) => error(StatusCode::NOT_FOUND, runtime_error.to_string()),
+        RuntimeError::Invalid(_) => error(StatusCode::BAD_REQUEST, runtime_error.to_string()),
+        RuntimeError::Limit(_) | RuntimeError::Agent(_) => {
+            error(StatusCode::CONFLICT, runtime_error.to_string())
+        }
+        RuntimeError::Store(_) => {
+            error(StatusCode::INTERNAL_SERVER_ERROR, runtime_error.to_string())
+        }
+    }
+}
+
+fn map_vcs(vcs_error: VcsError) -> Response {
+    match vcs_error {
+        VcsError::NotARepo | VcsError::NothingToCommit | VcsError::NoRemote => {
+            error(StatusCode::CONFLICT, vcs_error.to_string())
+        }
+        VcsError::Failed(_) => error(StatusCode::BAD_REQUEST, vcs_error.to_string()),
+        VcsError::NotAvailable => error(StatusCode::INTERNAL_SERVER_ERROR, vcs_error.to_string()),
+    }
+}
+
+fn io_response(io_error: std::io::Error, path: &Path) -> Response {
+    if io_error.kind() == std::io::ErrorKind::NotFound {
+        not_found(&path.display().to_string())
+    } else {
+        error(StatusCode::INTERNAL_SERVER_ERROR, io_error.to_string())
+    }
+}
+
+fn not_found(item: &str) -> Response {
+    error(StatusCode::NOT_FOUND, format!("not found: {item}"))
+}
+
+fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({"error": message.into()}))).into_response()
+}

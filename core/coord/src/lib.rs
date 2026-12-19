@@ -1,0 +1,308 @@
+//! How a lead card hands work to other cards: the blocks it writes in a reply,
+//! and the messages the tool sends back. Pure text handling; no processes, no files.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    /// Give `task` to the card named `to`.
+    Assign { to: String, task: String },
+    /// Create a new worker card.
+    NewCard {
+        name: String,
+        model: Option<String>,
+        tools: Option<Vec<String>>,
+        prompt: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockError {
+    /// "aic-assign" or "aic-new-card".
+    pub block: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerInfo {
+    pub name: String,
+    pub about: String,
+}
+
+/// Every `aic-assign` and `aic-new-card` block in `text`, in order.
+pub fn parse_blocks(text: &str) -> Vec<Result<Block, BlockError>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks = Vec::new();
+    let mut index = 0;
+
+    while index < lines.len() {
+        if let Some(kind) = block_opening(lines[index]) {
+            let body_start = index + 1;
+            index = body_start;
+            while index < lines.len() && !closing_fence(lines[index]) {
+                index += 1;
+            }
+
+            if index == lines.len() {
+                blocks.push(Err(block_error(
+                    kind,
+                    format!("{kind} block was never closed"),
+                )));
+                break;
+            }
+
+            blocks.push(parse_block(kind, &lines[body_start..index]));
+            index += 1;
+            continue;
+        }
+
+        if is_fence(lines[index]) && !closing_fence(lines[index]) {
+            index += 1;
+            while index < lines.len() && !closing_fence(lines[index]) {
+                index += 1;
+            }
+            if index < lines.len() {
+                index += 1;
+            }
+        } else {
+            index += 1;
+        }
+    }
+
+    blocks
+}
+
+/// The message a lead receives when a worker finishes.
+pub fn report_message(worker: &str, report: &str, still_running: usize) -> String {
+    let report = if report.trim().is_empty() {
+        "(no reply text)"
+    } else {
+        report
+    };
+    let running = match still_running {
+        0 => "No workers still running".to_string(),
+        1 => "1 worker still running".to_string(),
+        count => format!("{count} workers still running"),
+    };
+
+    break_fences(&format!("Report from {worker}:\n\n{report}\n\n{running}."))
+}
+
+/// The message a lead receives when one of its blocks could not be carried out.
+pub fn problem_message(problem: &str) -> String {
+    break_fences(&format!("Could not carry out a block:\n\n{problem}"))
+}
+
+/// The part of a lead's system prompt that explains how to hand out work.
+pub fn lead_rules(workers: &[WorkerInfo], can_add_cards: bool) -> String {
+    if workers.is_empty() && !can_add_cards {
+        return String::new();
+    }
+
+    let mut rules = String::new();
+    if let Some(first) = workers.first() {
+        rules.push_str("## Workers\n");
+        for worker in workers {
+            rules.push_str(&format!("- {}", worker.name));
+            if !worker.about.trim().is_empty() {
+                rules.push_str(&format!(": {}", worker.about));
+            }
+            rules.push('\n');
+        }
+        rules.push_str(
+            "\nGive one task in one block. Put the three backticks at the start of a line:\n\n",
+        );
+        rules.push_str(&format!(
+            "```aic-assign\nto: {}\ntask: Say what to do, where to do it, and what to report back; the worker has not seen this conversation.\n```\n",
+            first.name
+        ));
+        rules.push_str(
+            "Use one block per task. Several blocks in one reply start their workers at the same time.\n\
+             When steps must happen in order, give one task, wait for its report, then give the next.\n\
+             Each worker's report arrives as a message. After handing out work, end the reply and wait.\n\
+             Use workers only when the task needs them.\n",
+        );
+    }
+
+    if can_add_cards {
+        rules.push_str(
+            "\nAdd a worker only when the work needs a new specialist or reusable role:\n\n\
+             ```aic-new-card\nname: worker name\nmodel: optional model\ntools: optional, comma-separated tools\nprompt: the complete prompt\n```\n",
+        );
+    }
+
+    rules
+}
+
+/// The part of every card's system prompt about its notes, plan and scripts.
+pub fn card_rules(notes: &str, notes_detail: &str, plan: &str, scripts_dir: &str) -> String {
+    format!(
+        "- `{notes}`: Read this before you start a task. Keep it short: what the card is for, \
+         where things stand, decisions and why, and what comes next. Rewrite it as things change.\n\
+         - `{notes_detail}`: Add what you did and found to the end of it, with dates. \
+         Read it only when the short notes are not enough.\n\
+         - `{plan}`: Before work with more than one step, write the steps as a checklist: \
+         `- [ ]` to do, `- [~]` doing, and `- [x]` done. Rewrite the whole file each time a \
+         step changes; the human watches it.\n\
+         - `{scripts_dir}`: Save a command or script you will need again as \
+         `{scripts_dir}/<name>/`, containing the script and a `SKILL.md` that starts with this \
+         header, then explains how to run it:\n\n    ---\n    name: script-name\n    description: what it does\n    ---\n\
+         Look in this folder before writing something from scratch.\n"
+    )
+}
+
+fn block_opening(line: &str) -> Option<&str> {
+    let info = line.strip_prefix("```")?.trim();
+    match info {
+        "aic-assign" => Some("aic-assign"),
+        "aic-new-card" => Some("aic-new-card"),
+        _ => None,
+    }
+}
+
+fn is_fence(line: &str) -> bool {
+    line.starts_with("```")
+}
+
+fn closing_fence(line: &str) -> bool {
+    line.strip_prefix("```")
+        .map(|rest| rest.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
+    let final_key = if kind == "aic-assign" {
+        "task"
+    } else {
+        "prompt"
+    };
+    let final_index = lines.iter().position(|line| {
+        key_and_value(line)
+            .map(|(key, _)| key.eq_ignore_ascii_case(final_key))
+            .unwrap_or(false)
+    });
+
+    let Some(final_index) = final_index else {
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Some((key, value)) = key_and_value(line) else {
+                return Err(block_error(kind, format!("unknown line '{}'", line.trim())));
+            };
+            if !allowed_key(kind, key) {
+                return Err(block_error(kind, format!("unknown key '{key}'")));
+            }
+            if value.trim().is_empty() {
+                return Err(block_error(kind, format!("key '{key}' is empty")));
+            }
+        }
+        return Err(block_error(kind, format!("missing key '{final_key}'")));
+    };
+
+    let mut to = None;
+    let mut name = None;
+    let mut model = None;
+    let mut tools = None;
+
+    for line in &lines[..final_index] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((key, value)) = key_and_value(line) else {
+            return Err(block_error(kind, format!("unknown line '{}'", line.trim())));
+        };
+        if !allowed_key(kind, key) {
+            return Err(block_error(kind, format!("unknown key '{key}'")));
+        }
+
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(block_error(kind, format!("key '{key}' is empty")));
+        }
+
+        if key.eq_ignore_ascii_case("to") {
+            to = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("name") {
+            name = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("model") {
+            model = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("tools") {
+            let parsed: Vec<String> = value
+                .split(',')
+                .map(str::trim)
+                .map(str::to_string)
+                .collect();
+            if parsed.iter().any(String::is_empty) {
+                return Err(block_error(kind, "key 'tools' has an empty item"));
+            }
+            tools = Some(parsed);
+        }
+    }
+
+    let (_, initial_value) = key_and_value(lines[final_index]).expect("final key was found");
+    let mut final_lines = vec![initial_value.trim()];
+    final_lines.extend(lines[final_index + 1..].iter().copied());
+    let final_value = final_lines.join("\n").trim().to_string();
+    if final_value.is_empty() {
+        return Err(block_error(kind, format!("key '{final_key}' is empty")));
+    }
+
+    match kind {
+        "aic-assign" => {
+            let Some(to) = to else {
+                return Err(block_error(kind, "missing key 'to'"));
+            };
+            Ok(Block::Assign {
+                to,
+                task: final_value,
+            })
+        }
+        "aic-new-card" => {
+            let Some(name) = name else {
+                return Err(block_error(kind, "missing key 'name'"));
+            };
+            Ok(Block::NewCard {
+                name,
+                model,
+                tools,
+                prompt: final_value,
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn key_and_value(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once(':')?;
+    Some((key.trim(), value))
+}
+
+fn allowed_key(kind: &str, key: &str) -> bool {
+    match kind {
+        "aic-assign" => key.eq_ignore_ascii_case("to") || key.eq_ignore_ascii_case("task"),
+        "aic-new-card" => {
+            key.eq_ignore_ascii_case("name")
+                || key.eq_ignore_ascii_case("model")
+                || key.eq_ignore_ascii_case("tools")
+                || key.eq_ignore_ascii_case("prompt")
+        }
+        _ => false,
+    }
+}
+
+fn block_error(kind: &str, message: impl Into<String>) -> BlockError {
+    BlockError {
+        block: kind.to_string(),
+        message: message.into(),
+    }
+}
+
+fn break_fences(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("```") {
+            safe.push(' ');
+        }
+        safe.push_str(line);
+    }
+    safe
+}

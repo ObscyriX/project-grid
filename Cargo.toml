@@ -1,0 +1,3 @@
+[workspace]
+members = ["core/agent", "core/pi", "core/store", "core/vcs", "core/coord", "core/host", "core/debug", "core/server", "core/cli"]
+resolver = "2"

@@ -1,0 +1,821 @@
+//! Projects, cards and their files on disk. The only package that knows the folder layout.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub remote: Option<String>,
+    #[serde(default)]
+    pub lead_can_add_cards: bool,
+    pub limits: Limits,
+    #[serde(default)]
+    pub devices: Vec<Device>,
+    pub cards: Vec<Card>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    pub max_cards: u32,
+    pub max_running: u32,
+}
+
+/// Another machine that cards can run on, reached over SSH.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub host: String,
+    /// "linux" or "windows".
+    pub os: String,
+    #[serde(default)]
+    pub engine_command: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: String,
+    pub name: String,
+    pub engine: String,
+    /// "local", or the id of a device in the project.
+    pub device: String,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// The card that manages this one, if any.
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub replace_system_prompt: bool,
+    /// "human" or "lead".
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewProject {
+    pub name: String,
+    pub group: Option<String>,
+    pub working_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewCard {
+    pub name: String,
+    pub model: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub parent: Option<String>,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardFile {
+    Prompt,
+    Notes,
+    NotesDetail,
+    Plan,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Script {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+    /// True for a script shared by every card of the project.
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    pub seq: u64,
+    pub at_ms: u64,
+    pub event: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanState {
+    Todo,
+    Doing,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub text: String,
+    pub state: PlanState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("the name is already taken: {0}")]
+    NameTaken(String),
+    #[error("invalid: {0}")]
+    Invalid(String),
+    #[error("limit reached: {0}")]
+    LimitReached(String),
+    #[error("not a project folder: {0}")]
+    NotAProject(String),
+    #[error("in use: {0}")]
+    InUse(String),
+    #[error("i/o error: {0}")]
+    Io(String),
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub struct Store {
+    root: PathBuf,
+    projects_lock: Mutex<()>,
+    events_lock: Mutex<()>,
+    next_event: Mutex<HashMap<(String, String), u64>>,
+}
+
+impl Store {
+    pub fn new(root: impl Into<PathBuf>) -> Store {
+        Store {
+            root: root.into(),
+            projects_lock: Mutex::new(()),
+            events_lock: Mutex::new(()),
+            next_event: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `AIC_HOME` when set, otherwise `.aic` in the user's home folder.
+    pub fn default_root() -> PathBuf {
+        if let Some(path) = env::var_os("AIC_HOME") {
+            return PathBuf::from(path);
+        }
+
+        #[cfg(windows)]
+        let home = env::var_os("USERPROFILE");
+        #[cfg(not(windows))]
+        let home = env::var_os("HOME");
+
+        match home {
+            Some(path) => PathBuf::from(path).join(".aic"),
+            None => PathBuf::from(".aic"),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn project_dir(&self, project: &str) -> PathBuf {
+        self.root.join("projects").join(project)
+    }
+
+    pub fn card_dir(&self, project: &str, card: &str) -> PathBuf {
+        self.project_dir(project).join("cards").join(card)
+    }
+
+    pub fn chat_dir(&self, project: &str, card: &str) -> PathBuf {
+        self.project_dir(project).join("chats").join(card)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
+        let projects_dir = self.root.join("projects");
+        let entries = match fs::read_dir(&projects_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(StoreError::Io(error.to_string())),
+        };
+
+        let mut projects = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let file = entry.path().join("project.json");
+            let Ok(bytes) = fs::read(file) else {
+                continue;
+            };
+            if let Ok(project) = serde_json::from_slice::<Project>(&bytes) {
+                projects.push(project);
+            }
+        }
+        projects.sort_by(|a, b| {
+            let a_name = a.name.to_lowercase();
+            let b_name = b.name.to_lowercase();
+            a_name.cmp(&b_name).then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(projects)
+    }
+
+    pub fn create_project(&self, new: NewProject) -> Result<Project, StoreError> {
+        let _guard = self
+            .projects_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let id = slug(&new.name);
+        if id.is_empty() {
+            return Err(StoreError::Invalid(new.name));
+        }
+
+        let dir = self.project_dir(&id);
+        if dir.exists() {
+            return Err(StoreError::NameTaken(id));
+        }
+
+        let cpus = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        let project = Project {
+            id: id.clone(),
+            name: new.name,
+            group: new.group,
+            working_dir: new.working_dir,
+            remote: None,
+            lead_can_add_cards: false,
+            limits: recommended_limits(cpus),
+            devices: Vec::new(),
+            cards: vec![Card {
+                id: "main".to_string(),
+                name: "Main".to_string(),
+                engine: "pi".to_string(),
+                device: "local".to_string(),
+                working_dir: None,
+                model: None,
+                tools: None,
+                parent: None,
+                replace_system_prompt: false,
+                created_by: "human".to_string(),
+            }],
+        };
+
+        fs::create_dir_all(dir.join("cards").join("main"))
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        fs::create_dir_all(dir.join("chats")).map_err(|error| StoreError::Io(error.to_string()))?;
+        fs::create_dir_all(dir.join("scripts"))
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        fs::create_dir_all(dir.join("work")).map_err(|error| StoreError::Io(error.to_string()))?;
+        fs::write(
+            dir.join(".gitignore"),
+            "chats/\nwork/\ncards/*/system-prompt.md\n",
+        )
+        .map_err(|error| StoreError::Io(error.to_string()))?;
+        write_project_json(&dir.join("project.json"), &project)?;
+
+        Ok(project)
+    }
+
+    pub fn import_project(&self, source: &Path) -> Result<Project, StoreError> {
+        let _guard = self
+            .projects_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let source_project = source.join("project.json");
+        if !source_project.is_file() {
+            return Err(StoreError::NotAProject(source.display().to_string()));
+        }
+        let bytes = fs::read(&source_project)
+            .map_err(|error| StoreError::NotAProject(error.to_string()))?;
+        let project: Project = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::NotAProject(source.display().to_string()))?;
+
+        let destination = self.project_dir(&project.id);
+        if destination.exists() {
+            return Err(StoreError::NameTaken(project.id));
+        }
+        fs::create_dir_all(&destination).map_err(|error| StoreError::Io(error.to_string()))?;
+
+        if let Err(error) = copy_project_contents(source, &destination) {
+            return Err(error);
+        }
+        fs::create_dir_all(destination.join("chats"))
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        fs::create_dir_all(destination.join("work"))
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+
+        Ok(project)
+    }
+
+    pub fn load_project(&self, project: &str) -> Result<Project, StoreError> {
+        let file = self.project_dir(project).join("project.json");
+        let bytes = fs::read(&file).map_err(|_| StoreError::NotFound(project.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|_| StoreError::NotFound(project.to_string()))
+    }
+
+    pub fn save_project(&self, project: &Project) -> Result<(), StoreError> {
+        let _guard = self
+            .projects_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = self.project_dir(&project.id);
+        if !dir.is_dir() {
+            return Err(StoreError::NotFound(project.id.clone()));
+        }
+        let file = dir.join("project.json");
+        if !file.is_file() {
+            return Err(StoreError::NotFound(project.id.clone()));
+        }
+        write_project_json(&file, project)
+    }
+
+    pub fn add_card(&self, project: &str, new: NewCard) -> Result<Card, StoreError> {
+        let _guard = self
+            .projects_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let mut saved = self.load_project(project)?;
+        let id = slug(&new.name);
+        if id.is_empty() {
+            return Err(StoreError::Invalid(new.name));
+        }
+        if saved.cards.iter().any(|card| card.id == id) {
+            return Err(StoreError::NameTaken(id));
+        }
+        if let Some(parent) = &new.parent {
+            if !saved.cards.iter().any(|card| &card.id == parent) {
+                return Err(StoreError::NotFound(parent.clone()));
+            }
+        }
+        if saved.cards.len() as u32 >= saved.limits.max_cards {
+            return Err(StoreError::LimitReached(project.to_string()));
+        }
+
+        let card = Card {
+            id,
+            name: new.name,
+            engine: "pi".to_string(),
+            device: "local".to_string(),
+            working_dir: None,
+            model: new.model,
+            tools: new.tools,
+            parent: new.parent,
+            replace_system_prompt: false,
+            created_by: new.created_by,
+        };
+        fs::create_dir_all(self.card_dir(project, &card.id))
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        saved.cards.push(card.clone());
+        write_project_json(&self.project_dir(project).join("project.json"), &saved)?;
+        Ok(card)
+    }
+
+    pub fn update_card(&self, project: &str, card: Card) -> Result<(), StoreError> {
+        let _guard = self
+            .projects_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let mut saved = self.load_project(project)?;
+        let Some(index) = saved
+            .cards
+            .iter()
+            .position(|existing| existing.id == card.id)
+        else {
+            return Err(StoreError::NotFound(card.id));
+        };
+        saved.cards[index] = card;
+        write_project_json(&self.project_dir(project).join("project.json"), &saved)
+    }
+
+    pub fn remove_card(&self, project: &str, card: &str) -> Result<(), StoreError> {
+        let _guard = self
+            .projects_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let mut saved = self.load_project(project)?;
+        let Some(index) = saved.cards.iter().position(|existing| existing.id == card) else {
+            return Err(StoreError::NotFound(card.to_string()));
+        };
+        if saved.cards.len() == 1 {
+            return Err(StoreError::InUse(card.to_string()));
+        }
+        if saved
+            .cards
+            .iter()
+            .any(|existing| existing.parent.as_deref() == Some(card))
+        {
+            return Err(StoreError::InUse(card.to_string()));
+        }
+        saved.cards.remove(index);
+        write_project_json(&self.project_dir(project).join("project.json"), &saved)
+    }
+
+    pub fn card_file_path(&self, project: &str, card: &str, file: CardFile) -> PathBuf {
+        self.card_dir(project, card).join(card_file_name(file))
+    }
+
+    pub fn read_card_file(
+        &self,
+        project: &str,
+        card: &str,
+        file: CardFile,
+    ) -> Result<String, StoreError> {
+        let saved = self.load_project(project)?;
+        if !saved.cards.iter().any(|existing| existing.id == card) {
+            return Err(StoreError::NotFound(card.to_string()));
+        }
+        let path = self.card_file_path(project, card, file);
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(StoreError::Io(error.to_string())),
+        }
+    }
+
+    pub fn write_card_file(
+        &self,
+        project: &str,
+        card: &str,
+        file: CardFile,
+        text: &str,
+    ) -> Result<(), StoreError> {
+        let saved = self.load_project(project)?;
+        if !saved.cards.iter().any(|existing| existing.id == card) {
+            return Err(StoreError::NotFound(card.to_string()));
+        }
+        let dir = self.card_dir(project, card);
+        fs::create_dir_all(&dir).map_err(|error| StoreError::Io(error.to_string()))?;
+        fs::write(dir.join(card_file_name(file)), text)
+            .map_err(|error| StoreError::Io(error.to_string()))
+    }
+
+    pub fn script_dirs(&self, project: &str, card: &str) -> Vec<PathBuf> {
+        vec![
+            self.project_dir(project).join("scripts"),
+            self.card_dir(project, card).join("scripts"),
+        ]
+    }
+
+    pub fn list_scripts(&self, project: &str, card: &str) -> Result<Vec<Script>, StoreError> {
+        let saved = self.load_project(project)?;
+        if !saved.cards.iter().any(|existing| existing.id == card) {
+            return Err(StoreError::NotFound(card.to_string()));
+        }
+
+        let shared_dir = self.project_dir(project).join("scripts");
+        let private_dir = self.card_dir(project, card).join("scripts");
+        let mut scripts = Vec::new();
+        scripts.extend(read_script_dir(&shared_dir, true)?);
+        scripts.extend(read_script_dir(&private_dir, false)?);
+        Ok(scripts)
+    }
+
+    pub fn append_event(
+        &self,
+        project: &str,
+        card: &str,
+        event: &Value,
+    ) -> Result<StoredEvent, StoreError> {
+        let saved = self.load_project(project)?;
+        if !saved.cards.iter().any(|existing| existing.id == card) {
+            return Err(StoreError::NotFound(card.to_string()));
+        }
+
+        let _guard = self
+            .events_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (project.to_string(), card.to_string());
+        if !self
+            .next_event
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(&key)
+        {
+            let file = self.chat_dir(project, card).join("events.jsonl");
+            let max = read_event_max(&file);
+            self.next_event
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(key.clone(), max + 1);
+        }
+
+        let mut next = self
+            .next_event
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let seq = *next.get(&key).unwrap_or(&1);
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let stored = StoredEvent {
+            seq,
+            at_ms,
+            event: event.clone(),
+        };
+
+        let dir = self.chat_dir(project, card);
+        fs::create_dir_all(&dir).map_err(|error| StoreError::Io(error.to_string()))?;
+        let file = dir.join("events.jsonl");
+        let line =
+            serde_json::to_string(&stored).map_err(|error| StoreError::Io(error.to_string()))?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        let mut handle = options
+            .open(&file)
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        handle
+            .write_all(format!("{line}\n").as_bytes())
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        handle
+            .flush()
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+
+        next.insert(key, seq + 1);
+        Ok(stored)
+    }
+
+    pub fn read_events(
+        &self,
+        project: &str,
+        card: &str,
+        since: u64,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        let saved = self.load_project(project)?;
+        if !saved.cards.iter().any(|existing| existing.id == card) {
+            return Err(StoreError::NotFound(card.to_string()));
+        }
+
+        let _guard = self
+            .events_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let file = self.chat_dir(project, card).join("events.jsonl");
+        let text = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(StoreError::Io(error.to_string())),
+        };
+        let mut events = Vec::new();
+        for line in text.lines() {
+            if let Ok(event) = serde_json::from_str::<StoredEvent>(line) {
+                if event.seq > since {
+                    events.push(event);
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+pub fn slug(name: &str) -> String {
+    let mut result = String::new();
+    let mut pending_dash = false;
+
+    for ch in name.chars() {
+        if ch.is_alphanumeric() {
+            if pending_dash && !result.is_empty() {
+                result.push('-');
+            }
+            pending_dash = false;
+            result.extend(ch.to_lowercase());
+        } else {
+            pending_dash = !result.is_empty();
+        }
+    }
+    result
+}
+
+pub fn recommended_limits(cpus: usize) -> Limits {
+    let max_running = cpus.clamp(2, 8) as u32;
+    Limits {
+        max_cards: max_running * 2,
+        max_running,
+    }
+}
+
+pub fn parse_plan(text: &str) -> Vec<PlanItem> {
+    let mut items = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let rest = if let Some(rest) = trimmed.strip_prefix("- ") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix("* ") {
+            rest
+        } else {
+            continue;
+        };
+
+        let (state, rest) = if let Some(rest) = rest.strip_prefix("[ ]") {
+            (PlanState::Todo, rest)
+        } else if let Some(rest) = rest.strip_prefix("[~]") {
+            (PlanState::Doing, rest)
+        } else if let Some(rest) = rest.strip_prefix("[x]") {
+            (PlanState::Done, rest)
+        } else if let Some(rest) = rest.strip_prefix("[X]") {
+            (PlanState::Done, rest)
+        } else {
+            continue;
+        };
+        let item_text = rest.trim();
+        if !item_text.is_empty() {
+            items.push(PlanItem {
+                text: item_text.to_string(),
+                state,
+            });
+        }
+    }
+    items
+}
+
+fn card_file_name(file: CardFile) -> &'static str {
+    match file {
+        CardFile::Prompt => "prompt.md",
+        CardFile::Notes => "notes.md",
+        CardFile::NotesDetail => "notes-detail.md",
+        CardFile::Plan => "plan.md",
+    }
+}
+
+fn write_project_json(path: &Path, project: &Project) -> Result<(), StoreError> {
+    let Some(parent) = path.parent() else {
+        return Err(StoreError::Io("project path has no parent".to_string()));
+    };
+    fs::create_dir_all(parent).map_err(|error| StoreError::Io(error.to_string()))?;
+    let bytes =
+        serde_json::to_vec_pretty(project).map_err(|error| StoreError::Io(error.to_string()))?;
+    let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".project.json.tmp-{}-{}",
+        std::process::id(),
+        serial
+    ));
+    fs::write(&temp, bytes).map_err(|error| StoreError::Io(error.to_string()))?;
+    match fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if path.is_file() {
+                fs::remove_file(path)
+                    .map_err(|remove_error| StoreError::Io(format!("{error}; {remove_error}")))?;
+                if fs::rename(&temp, path).is_ok() {
+                    Ok(())
+                } else {
+                    let _ = fs::remove_file(&temp);
+                    Err(StoreError::Io(error.to_string()))
+                }
+            } else {
+                let _ = fs::remove_file(&temp);
+                Err(StoreError::Io(error.to_string()))
+            }
+        }
+    }
+}
+
+fn read_event_max(file: &Path) -> u64 {
+    let Ok(text) = fs::read_to_string(file) else {
+        return 0;
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<StoredEvent>(line).ok())
+        .map(|event| event.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+fn read_script_dir(dir: &Path, shared: bool) -> Result<Vec<Script>, StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(StoreError::Io(error.to_string())),
+    };
+
+    let mut folders = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && path.join("SKILL.md").is_file() {
+            folders.push(path);
+        }
+    }
+    folders.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let b_name = b
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        a_name.cmp(&b_name).then_with(|| {
+            a.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .cmp(&b.file_name().unwrap_or_default().to_string_lossy())
+        })
+    });
+
+    let mut scripts = Vec::new();
+    for path in folders {
+        let folder_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let skill_path = path.join("SKILL.md");
+        let text =
+            fs::read_to_string(&skill_path).map_err(|error| StoreError::Io(error.to_string()))?;
+        scripts.push(script_from_skill(&folder_name, path, &text, shared));
+    }
+    Ok(scripts)
+}
+
+fn trim_script_value(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        if (bytes[0] == b'"' && bytes[value.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[value.len() - 1] == b'\'')
+        {
+            return value[1..value.len() - 1].trim().to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn copy_project_contents(source: &Path, destination: &Path) -> Result<(), StoreError> {
+    for entry in fs::read_dir(source).map_err(|error| StoreError::Io(error.to_string()))? {
+        let entry = entry.map_err(|error| StoreError::Io(error.to_string()))?;
+        let name = entry.file_name();
+        if name == "chats" || name == "work" || name == ".git" {
+            continue;
+        }
+        let source_path = entry.path();
+        let destination_path = destination.join(&name);
+        if source_path.is_dir() {
+            copy_dir_recursive(&source_path, &destination_path)?;
+        } else if source_path.is_file() {
+            if let Some(parent) = destination_path.parent() {
+                fs::create_dir_all(parent).map_err(|error| StoreError::Io(error.to_string()))?;
+            }
+            fs::copy(&source_path, &destination_path)
+                .map_err(|error| StoreError::Io(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(destination).map_err(|error| StoreError::Io(error.to_string()))?;
+    for entry in fs::read_dir(source).map_err(|error| StoreError::Io(error.to_string()))? {
+        let entry = entry.map_err(|error| StoreError::Io(error.to_string()))?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_dir_recursive(&source_path, &destination_path)?;
+        } else if source_path.is_file() {
+            fs::copy(&source_path, &destination_path)
+                .map_err(|error| StoreError::Io(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Describes one script from its folder name and the text of its `SKILL.md`.
+pub fn script_from_skill(folder: &str, path: PathBuf, skill_text: &str, shared: bool) -> Script {
+    let mut name = None;
+    let mut description = None;
+    let mut lines = skill_text.lines();
+
+    if lines.next().map(|line| line.trim()) == Some("---") {
+        for line in lines {
+            let line = line.trim();
+            if line == "---" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("name:") {
+                name = Some(trim_script_value(value));
+            } else if let Some(value) = line.strip_prefix("description:") {
+                description = Some(trim_script_value(value));
+            }
+        }
+    }
+
+    Script {
+        name: name
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| folder.to_string()),
+        description: description.unwrap_or_default(),
+        path,
+        shared,
+    }
+}

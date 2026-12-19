@@ -1,0 +1,125 @@
+use std::path::PathBuf;
+
+use aic_pi::{build_command, PiError, SessionSpec};
+
+fn minimal() -> SessionSpec {
+    SessionSpec {
+        pi_command: vec!["pi".to_string()],
+        working_dir: PathBuf::from("work"),
+        session_id: "card-1".to_string(),
+        session_dir: PathBuf::from("chats"),
+        model: None,
+        tools: None,
+        system_prompt_file: None,
+        replace_system_prompt: false,
+        skill_dirs: Vec::new(),
+        env: Vec::new(),
+    }
+}
+
+#[test]
+fn replace_mode_uses_system_prompt_instead_of_append() {
+    let mut spec = minimal();
+    spec.system_prompt_file = Some(PathBuf::from("prompt.md"));
+    spec.replace_system_prompt = true;
+    let cmd = build_command(&spec).unwrap();
+    assert!(cmd.args.ends_with(&["--system-prompt".to_string(), "prompt.md".to_string()]));
+    assert!(!cmd.args.contains(&"--append-system-prompt".to_string()));
+}
+
+fn is_invalid(spec: &SessionSpec) -> bool {
+    matches!(build_command(spec), Err(PiError::InvalidSpec(_)))
+}
+
+#[test]
+fn minimal_spec_gives_only_the_required_arguments() {
+    let cmd = build_command(&minimal()).unwrap();
+    assert_eq!(cmd.program, "pi");
+    assert_eq!(
+        cmd.args,
+        [
+            "--mode",
+            "rpc",
+            "--session-id",
+            "card-1",
+            "--session-dir",
+            "chats"
+        ]
+    );
+    assert_eq!(cmd.cwd, PathBuf::from("work"));
+    assert!(cmd.env.is_empty());
+}
+
+#[test]
+fn full_spec_adds_each_option_in_order() {
+    let mut spec = minimal();
+    spec.pi_command = vec!["cmd".into(), "/c".into(), "pi".into()];
+    spec.model = Some("gateway/model-x".into());
+    spec.tools = Some(vec!["read".into(), "bash".into()]);
+    spec.system_prompt_file = Some(PathBuf::from("prompt.md"));
+    spec.skill_dirs = vec![PathBuf::from("scripts-a"), PathBuf::from("scripts-b")];
+    spec.env = vec![("KEY".into(), "value".into())];
+
+    let cmd = build_command(&spec).unwrap();
+    assert_eq!(cmd.program, "cmd");
+    assert_eq!(
+        cmd.args,
+        [
+            "/c",
+            "pi",
+            "--mode",
+            "rpc",
+            "--session-id",
+            "card-1",
+            "--session-dir",
+            "chats",
+            "--model",
+            "gateway/model-x",
+            "--tools",
+            "read,bash",
+            "--append-system-prompt",
+            "prompt.md",
+            "--skill",
+            "scripts-a",
+            "--skill",
+            "scripts-b",
+        ]
+    );
+    assert_eq!(cmd.env, [("KEY".to_string(), "value".to_string())]);
+}
+
+#[test]
+fn empty_pi_command_is_invalid() {
+    let mut spec = minimal();
+    spec.pi_command = Vec::new();
+    assert!(is_invalid(&spec));
+}
+
+#[test]
+fn bad_session_ids_are_invalid() {
+    for id in [
+        "",
+        "has space",
+        "a/b",
+        "-lead",
+        "trail-",
+        ".dot",
+        "semi;colon",
+    ] {
+        let mut spec = minimal();
+        spec.session_id = id.to_string();
+        assert!(is_invalid(&spec), "session id {id:?} should be refused");
+    }
+}
+
+#[test]
+fn good_session_ids_are_accepted() {
+    for id in ["a", "7", "A1", "card.1_x-2"] {
+        let mut spec = minimal();
+        spec.session_id = id.to_string();
+        assert!(
+            build_command(&spec).is_ok(),
+            "session id {id:?} should be accepted"
+        );
+    }
+}

@@ -1,0 +1,341 @@
+import { useEffect, useMemo, useState } from 'react'
+import { Check, ChevronDown, Loader2, Star } from 'lucide-react'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ScrollArea } from '@/components/ui/scroll-area'
+import { Switch } from '@/components/ui/switch'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import type { Card, ModelInfo } from '../api/types'
+import {
+  describeModel,
+  filterModels,
+  findModel,
+  groupModels,
+  type ModelEntry,
+} from '../state/models'
+import { useApp } from '../state/store'
+
+type Props = {
+  card: Card
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}
+
+type RowProps = {
+  entry: ModelEntry
+  selected: string
+  favorite: boolean
+  failure: string | null
+  onSelect: (key: string) => void
+  onFavorite: (key: string) => void
+}
+
+function ModelRow({
+  entry,
+  selected,
+  favorite,
+  failure,
+  onSelect,
+  onFavorite,
+}: RowProps) {
+  return (
+    <div
+      className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 hover:bg-muted"
+      onClick={() => onSelect(entry.key)}
+    >
+      <button
+        type="button"
+        className="mt-0.5 text-muted-foreground"
+        aria-label={favorite ? 'Remove favourite' : 'Add favourite'}
+        onClick={(event) => {
+          event.stopPropagation()
+          onFavorite(entry.key)
+        }}
+      >
+        <Star className={favorite ? 'size-4 fill-current text-amber-400' : 'size-4'} />
+      </button>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate font-medium">
+                {entry.name}
+              </span>
+              <Badge variant="outline">
+                {entry.upstream}
+              </Badge>
+              {entry.free && (
+                <Badge variant="secondary">
+                  free
+                </Badge>
+              )}
+              {selected === entry.key && <Check className="ml-auto size-4" />}
+            </div>
+            {failure && (
+              <p className="mt-1 text-xs text-destructive">
+                {failure}
+              </p>
+            )}
+          </div>
+        </TooltipTrigger>
+        <TooltipContent>
+          {entry.key}
+        </TooltipContent>
+      </Tooltip>
+    </div>
+  )
+}
+
+export function ModelDialog({ card, open, onOpenChange }: Props) {
+  const api = useApp((state) => state.api)
+  const projectId = useApp((state) => state.detail?.project.id)
+  const modelPrefs = useApp((state) => state.modelPrefs)
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [selected, setSelected] = useState('')
+  const [query, setQuery] = useState('')
+  const [freeOnly, setFreeOnly] = useState(false)
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [, refreshPrefs] = useState(0)
+
+  useEffect(() => {
+    if (!open || !api || !projectId) return
+    setLoading(true)
+    setError('')
+    setSelected('')
+    setQuery('')
+    setFreeOnly(false)
+    void api
+      .models(projectId, card.id)
+      .then((next) => {
+        setModels(next)
+        const current = findModel(next, card.model)
+        const entry = current
+          ? describeModel(current.provider, current.id)
+          : null
+        setOpenGroups(entry ? { [entry.group]: true } : {})
+      })
+      .catch((caught: unknown) => {
+        setError(
+          caught instanceof Error ? caught.message : 'Could not load models',
+        )
+      })
+      .finally(() => setLoading(false))
+  }, [api, card.id, card.model, open, projectId])
+
+  const filtered = useMemo(
+    () => filterModels(models, query, freeOnly),
+    [freeOnly, models, query],
+  )
+  const groups = useMemo(() => groupModels(filtered), [filtered])
+  const entries = useMemo(
+    () => filtered.map((model) => describeModel(model.provider, model.id)),
+    [filtered],
+  )
+  const byKey = useMemo(
+    () => new Map(entries.map((entry) => [entry.key, entry])),
+    [entries],
+  )
+  const favorites = modelPrefs.favorites()
+    .map((key) => byKey.get(key))
+    .filter((entry): entry is ModelEntry => !!entry)
+  const recent = modelPrefs.recent()
+    .map((key) => byKey.get(key))
+    .filter((entry): entry is ModelEntry => !!entry)
+  const failures = modelPrefs.failures()
+  const favoriteKeys = new Set(modelPrefs.favorites())
+  const missing = card.model !== null && findModel(models, card.model) === null
+
+  const select = (key: string) => setSelected(key)
+  const toggleFavorite = (key: string) => {
+    modelPrefs.toggleFavorite(key)
+    refreshPrefs((value) => value + 1)
+  }
+
+  const save = async () => {
+    if (!api || !projectId) return
+    const model = models.find(
+      (item) => `${item.provider}/${item.id}` === selected,
+    )
+    if (!model) return
+    setBusy(true)
+    setError('')
+    try {
+      await api.setModel(projectId, card.id, model.provider, model.id)
+      modelPrefs.noteUsed(selected)
+      await useApp.getState().refreshDetail()
+      onOpenChange(false)
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'The request failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const rows = (rowEntries: ModelEntry[]) =>
+    rowEntries.map((entry) => (
+      <ModelRow
+        key={entry.key}
+        entry={entry}
+        selected={selected}
+        favorite={favoriteKeys.has(entry.key)}
+        failure={failures[entry.key]?.text ?? null}
+        onSelect={select}
+        onFavorite={toggleFavorite}
+      />
+    ))
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) onOpenChange(next)
+      }}
+    >
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>
+            Choose a model
+          </DialogTitle>
+          <DialogDescription>
+            Listing models starts this card's agent. Switching during a chat can
+            increase cost.
+          </DialogDescription>
+        </DialogHeader>
+        {missing && !loading && (
+          <Alert>
+            <AlertDescription>
+              This card's model is no longer in the list: {card.model}
+            </AlertDescription>
+          </Alert>
+        )}
+        <div className="flex items-center gap-3">
+          <Input
+            value={query}
+            placeholder="Search models…"
+            aria-label="Search models"
+            onChange={(event) => setQuery(event.target.value)}
+          />
+          <div className="flex shrink-0 items-center gap-2">
+            <Label htmlFor="free-models">
+              Free only
+            </Label>
+            <Switch
+              id="free-models"
+              checked={freeOnly}
+              onCheckedChange={setFreeOnly}
+            />
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {filtered.length} of {models.length} models
+        </p>
+        <ScrollArea className="h-[28rem] rounded-lg border p-2">
+          {loading ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">
+              Loading models…
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {favorites.length > 0 && (
+                <section>
+                  <h3 className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                    Favourites ({favorites.length})
+                  </h3>
+                  {rows(favorites)}
+                </section>
+              )}
+              {recent.length > 0 && (
+                <section>
+                  <h3 className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                    Recent ({recent.length})
+                  </h3>
+                  {rows(recent)}
+                </section>
+              )}
+              {groups.map((group) => {
+                const isOpen = !!query || !!openGroups[group.label]
+                return (
+                  <Collapsible
+                    key={group.label}
+                    open={isOpen}
+                    onOpenChange={(next) => {
+                      setOpenGroups((current) => ({
+                        ...current,
+                        [group.label]: next,
+                      }))
+                    }}
+                  >
+                    <CollapsibleTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        className="w-full justify-between px-2"
+                      >
+                        <span>
+                          {group.label}
+                          <span className="ml-2 text-xs text-muted-foreground">
+                            {group.entries.length}
+                          </span>
+                        </span>
+                        <ChevronDown className={isOpen ? 'rotate-180' : ''} />
+                      </Button>
+                    </CollapsibleTrigger>
+                    <CollapsibleContent>
+                      {isOpen ? rows(group.entries) : null}
+                    </CollapsibleContent>
+                  </Collapsible>
+                )
+              })}
+              {filtered.length === 0 && (
+                <p className="py-8 text-center text-sm text-muted-foreground">
+                  No models found
+                </p>
+              )}
+            </div>
+          )}
+        </ScrollArea>
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {error}
+            </AlertDescription>
+          </Alert>
+        )}
+        <DialogFooter>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() => onOpenChange(false)}
+          >
+            Cancel
+          </Button>
+          <Button
+            disabled={busy || loading || !selected || !byKey.has(selected)}
+            onClick={() => void save()}
+          >
+            {busy && <Loader2 className="animate-spin" />}
+            Use model
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
