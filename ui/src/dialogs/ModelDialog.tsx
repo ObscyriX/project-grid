@@ -48,6 +48,7 @@ type Props = {
 type RowProps = {
   entry: ModelEntry
   selected: string
+  current: string
   favorite: boolean
   failure: string | null
   onSelect: (key: string) => void
@@ -57,14 +58,16 @@ type RowProps = {
 function ModelRow({
   entry,
   selected,
+  current,
   favorite,
   failure,
   onSelect,
   onFavorite,
 }: RowProps) {
+  const isCurrent = current === entry.key
   return (
     <div
-      className="flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 hover:bg-muted"
+      className={`flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 hover:bg-muted${isCurrent ? ' bg-muted/60' : ''}`}
       onClick={() => onSelect(entry.key)}
     >
       <button
@@ -93,7 +96,14 @@ function ModelRow({
                   free
                 </Badge>
               )}
-              {selected === entry.key && <Check className="ml-auto size-4" />}
+              {isCurrent && (
+                <Badge variant="default" className="ml-auto">
+                  Current
+                </Badge>
+              )}
+              {selected === entry.key && (
+                <Check className={isCurrent ? 'size-4' : 'ml-auto size-4'} />
+              )}
             </div>
             {failure && (
               <p className="mt-1 text-xs text-destructive">
@@ -141,6 +151,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
         const entry = current
           ? describeModel(current.provider, current.id)
           : null
+        setSelected(entry?.key ?? '')
         setOpenGroups(entry ? { [entry.group]: true } : {})
       })
       .catch((caught: unknown) => {
@@ -172,8 +183,15 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
     .filter((entry): entry is ModelEntry => !!entry)
   const failures = modelPrefs.failures()
   const favoriteKeys = new Set(modelPrefs.favorites())
-  const missing = card.model !== null && findModel(models, card.model) === null
-  const modelChosen = Boolean(selected && byKey.has(selected))
+  const currentModel = findModel(models, card.model)
+  const currentEntry = currentModel
+    ? describeModel(currentModel.provider, currentModel.id)
+    : null
+  const currentKey = currentEntry?.key ?? ''
+  const missing = card.model !== null && currentModel === null
+  const modelChanged = Boolean(
+    selected && selected !== currentKey && byKey.has(selected),
+  )
   const effortChanged = (effort ?? null) !== (card.thinking ?? null)
 
   const select = (key: string) => setSelected(key)
@@ -184,7 +202,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
 
   const save = async () => {
     if (!api || !projectId) return
-    const model = modelChosen
+    const model = modelChanged
       ? models.find((item) => `${item.provider}/${item.id}` === selected)
       : undefined
     if (!model && !effortChanged) return
@@ -213,6 +231,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
         key={entry.key}
         entry={entry}
         selected={selected}
+        current={currentKey}
         favorite={favoriteKeys.has(entry.key)}
         failure={failures[entry.key]?.text ?? null}
         onSelect={select}
@@ -370,7 +389,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
             Cancel
           </Button>
           <Button
-            disabled={busy || loading || (!modelChosen && !effortChanged)}
+            disabled={busy || loading || (!modelChanged && !effortChanged)}
             onClick={() => void save()}
           >
             {busy && <Loader2 className="animate-spin" />}
