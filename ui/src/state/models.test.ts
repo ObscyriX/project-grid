@@ -118,6 +118,11 @@ describe('findModel', () => {
     expect(findModel(catalog, 'solo-model')).toBe(catalog[5])
   })
 
+  it('finds a saved model given as a bare multi-part ID', () => {
+    expect(findModel(catalog, 'contact/tokenrouter/deepseek-v4.1-flash-1214-free')).toBe(catalog[0])
+    expect(findModel(catalog, 'groq/llama-4-8b:free')).toBe(catalog[4])
+  })
+
   it('gives null for a model that has left the list, and for none', () => {
     expect(findModel(catalog, 'gateway-by-key/contact/tokenrouter/deepseek-v4.1-flash-1017-free')).toBeNull()
     expect(findModel(catalog, null)).toBeNull()

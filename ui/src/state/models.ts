@@ -119,5 +119,9 @@ export function findModel(_models: ModelInfo[], _saved: string | null): ModelInf
 
   const provider = _saved.slice(0, slash)
   const id = _saved.slice(slash + 1)
-  return _models.find((model) => model.provider === provider && model.id === id) ?? null
+  return (
+    _models.find((model) => model.provider === provider && model.id === id) ??
+    _models.find((model) => model.id === _saved) ??
+    null
+  )
 }

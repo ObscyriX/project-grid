@@ -287,6 +287,19 @@ fn handle_command(
                 return Action::Play(message);
             }
         }
+        "clear_queue" => {
+            let follow_up: Vec<String> = queue
+                .drain(..)
+                .map(|queued| queued.message)
+                .collect();
+            let _ = write_response(
+                out,
+                id_ref,
+                "clear_queue",
+                true,
+                Some(json!({"data": {"followUp": follow_up}})),
+            );
+        }
         "abort" => {
             if *streaming {
                 return Action::Abort(id);
@@ -331,21 +344,24 @@ fn pause_slow(
     queue: &mut VecDeque<QueuedPrompt>,
     duration: Duration,
 ) -> PauseResult {
-    match receiver.recv_timeout(duration) {
-        Ok(Input::Closed) => PauseResult::Closed,
-        Ok(Input::Line(line)) => match handle_command(out, &line, streaming, queue) {
-            Action::Abort(id) => {
-                queue.clear();
-                let assistant = text_assistant("");
-                let _ = abort_run(out, &assistant);
-                *streaming = false;
-                let _ = write_abort_response(out, id);
-                PauseResult::Aborted
-            }
-            Action::Continue | Action::Play(_) => PauseResult::Continue,
-        },
-        Err(RecvTimeoutError::Timeout) => PauseResult::Continue,
-        Err(RecvTimeoutError::Disconnected) => PauseResult::Closed,
+    loop {
+        match receiver.recv_timeout(duration) {
+            Ok(Input::Closed) => return PauseResult::Closed,
+            Ok(Input::Line(line)) => match handle_command(out, &line, streaming, queue) {
+                Action::Abort(id) => {
+                    queue.clear();
+                    let assistant = text_assistant("");
+                    let _ = abort_run(out, &assistant);
+                    *streaming = false;
+                    let _ = write_abort_response(out, id);
+                    return PauseResult::Aborted;
+                }
+                Action::Continue => continue,
+                Action::Play(_) => return PauseResult::Continue,
+            },
+            Err(RecvTimeoutError::Timeout) => return PauseResult::Continue,
+            Err(RecvTimeoutError::Disconnected) => return PauseResult::Closed,
+        }
     }
 }
 

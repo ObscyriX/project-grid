@@ -132,12 +132,16 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState(false)
   const [, refreshPrefs] = useState(0)
 
   useEffect(() => {
     if (!open || !api || !projectId) return
+    let active = true
     setLoading(true)
+    setLoaded(false)
+    setModels([])
     setError('')
     setSelected('')
     setEffort(card.thinking ?? null)
@@ -146,7 +150,9 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
     void api
       .models(projectId, card.id)
       .then((next) => {
+        if (!active) return
         setModels(next)
+        setLoaded(true)
         const current = findModel(next, card.model)
         const entry = current
           ? describeModel(current.provider, current.id)
@@ -155,11 +161,17 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
         setOpenGroups(entry ? { [entry.group]: true } : {})
       })
       .catch((caught: unknown) => {
+        if (!active) return
         setError(
           caught instanceof Error ? caught.message : 'Could not load models',
         )
       })
-      .finally(() => setLoading(false))
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
   }, [api, card.id, card.model, card.thinking, open, projectId])
 
   const filtered = useMemo(
@@ -188,7 +200,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
     ? describeModel(currentModel.provider, currentModel.id)
     : null
   const currentKey = currentEntry?.key ?? ''
-  const missing = card.model !== null && currentModel === null
+  const missing = loaded && card.model !== null && currentModel === null
   const modelChanged = Boolean(
     selected && selected !== currentKey && byKey.has(selected),
   )
@@ -211,12 +223,12 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
     try {
       if (model) {
         await api.setModel(projectId, card.id, model.provider, model.id)
-        modelPrefs.noteUsed(selected)
       }
       if (effortChanged) {
         await api.setThinking(projectId, card.id, effort ?? null)
       }
       await useApp.getState().refreshDetail()
+      if (model) modelPrefs.noteUsed(selected)
       onOpenChange(false)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'The request failed')
@@ -256,7 +268,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
             increase cost.
           </DialogDescription>
         </DialogHeader>
-        {missing && !loading && (
+        {missing && loaded && !loading && (
           <Alert>
             <AlertDescription>
               This card's model is no longer in the list: {card.model}

@@ -55,7 +55,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 8. **Sub-cards** — `ui/src/cards/PlanPanel.tsx`, `ui/src/cards/ActivityPanel.tsx`, `ui/src/cards/ScriptsPanel.tsx`
    - Model: mai-code-2
-   - Does: three panels attached to a card's big view (step 18), each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status. Activity: the tool calls, newest first, running ones marked with their output so far, and a stop button that aborts the run. Scripts: each script's name and description, shared ones marked.
+   - Does: three panels attached to a card's big view (step 18), each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status. Activity: the tool calls, newest first, each showing its tool name and status; running ones are marked with their output so far and have a stop button that aborts the run. Each tool's arguments and output stay in their own bounded, scrollable box, with long lines wrapped, so a large edit or command output cannot overlap or freeze the panel. Scripts: each script's name and description, shared ones marked.
 
 9. **Popups** — `ui/src/dialogs/PromptDialog.tsx`, `ui/src/dialogs/ModelDialog.tsx`, `ui/src/state/thinking.ts` (`THINKING_LEVELS`, `thinkingLabel`)
    - Model: mai-code-2
@@ -98,7 +98,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
     - Models are grouped, each group collapsible. A gateway model's ID is a path such as `contact/tokenrouter/deepseek-v4.1-flash-1214-free`: its group is the first two parts (`contact/tokenrouter`), or the first part when there are only two; the row shows the rest. A model whose ID has no `/` is grouped by its provider. Each row shows the name once, a badge with the upstream (the last part of the group), and a `free` badge when the ID ends in `-free` or `:free`.
     - Above the groups: a search box (every word typed must appear in the ID), a "Free only" switch, and how many models are shown out of how many. Two sections come first when they have entries: Favourites (a star on each row toggles it) and Recent (the last eight models chosen in this browser).
     - A model whose last call failed in this browser is marked with the error text, until a call with it succeeds.
-    - When the card's saved model is not in the list, a banner says so and shows the raw ID. "Use model" stays disabled until a model from the list is chosen, so it can never do nothing silently.
+    - When the card's saved model is not in the list, a banner says so and shows the raw ID; this banner appears only after a successful load, and a reload starts with a fresh list. The saved value may be a full `provider/id` or an ID alone, including a multi-part ID with slashes. "Use model" stays disabled until a model from the list is chosen, so it can never do nothing silently.
     - Favourites, recent and failed models are kept in the browser's local storage under `aic.models`; they are not sent to the server.
 
 18. **Big card view** — `ui/src/cards/CardModal.tsx`, `ui/src/cards/Card.tsx`, `ui/src/state/store.ts`
@@ -118,7 +118,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 - `ui/src/state/events.test.ts`: every event type, streaming replies, tool calls, duplicate events, a failed model call, waiting for the first word, notice levels, and that the given view is not changed.
 - `ui/src/state/groups.test.ts`: grouping and order.
-- `ui/src/state/models.test.ts`: groups, relative names, the upstream, free models, search, the card's label, and a saved model that is no longer listed.
+- `ui/src/state/models.test.ts`: groups, relative names, the upstream, free models, search, the card's label, bare multi-part saved IDs, and a saved model that is no longer listed.
 - `ui/src/state/modelPrefs.test.ts`: recent, favourites and failed models, kept across reloads and safe with broken storage.
 - `ui/src/state/elapsed.test.ts`: how a wait is written.
 - `ui/src/state/viewport.test.ts`: zoom around a point, the scale limits, panning, fitting the view and resetting it.

@@ -618,6 +618,37 @@ fn abort_drops_queued_prompts() {
 }
 
 #[test]
+fn clear_queue_removes_queued_prompts_and_returns_them() {
+    let mut fake = Fake::start("slow");
+    fake.send(prompt("p1"));
+    fake.records_until(|r| kind(r) == "message_update");
+    fake.send(json!({"id": "p2", "type": "prompt", "message": "later",
+                     "streamingBehavior": "followUp"}));
+    let queued_records = fake.records_until(|r| r["id"] == "p2");
+    let queued = queued_records.last().unwrap();
+    assert_eq!(queued["id"], "p2");
+    assert_eq!(queued["data"]["disposition"], "queued");
+
+    fake.send(json!({"id": "c1", "type": "clear_queue"}));
+    let cleared_records = fake.records_until(|r| r["id"] == "c1");
+    let cleared = cleared_records.last().unwrap();
+    assert_eq!(cleared["id"], "c1");
+    assert_eq!(cleared["command"], "clear_queue");
+    assert_eq!(cleared["success"], true);
+    assert_eq!(cleared["data"]["followUp"], json!(["later"]));
+
+    fake.send(json!({"id": "c2", "type": "clear_queue"}));
+    let emptied_records = fake.records_until(|r| r["id"] == "c2");
+    let emptied = emptied_records.last().unwrap();
+    assert_eq!(emptied["success"], true);
+    assert_eq!(emptied["data"]["followUp"], json!([]));
+
+    fake.send(json!({"id": "a1", "type": "abort"}));
+    let rest = fake.records_until(|r| r["id"] == "a1");
+    assert_eq!(rest.last().unwrap()["success"], true);
+}
+
+#[test]
 fn version_is_printed_without_starting_a_session() {
     let out = Command::new(env!("CARGO_BIN_EXE_fake-pi")).arg("--version").output().unwrap();
     assert_eq!(out.status.code(), Some(0));

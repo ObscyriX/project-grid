@@ -31,7 +31,7 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 
 3. **Act on the agent** — `core/pi/src/engine.rs` (`impl Agent`)
    - In: calls from the card runtime.
-   - Does: `send` sends `prompt` with `streamingBehavior: "followUp"`, so a message sent during a run is queued by Pi and handled after it. `abort` sends `abort`. `models` sends `get_available_models` and reads `provider`, `id` and `name` (falling back to `id`) from each entry. `set_model` sends `set_model` with `provider` and `modelId`. `set_thinking` sends `set_thinking_level` with `level`. `stop` stops the session.
+   - Does: `send` sends `prompt` with `streamingBehavior: "followUp"`, so a message sent during a run is queued by Pi and handled after it. `abort` first sends `clear_queue` so queued follow-ups are dropped, then sends `abort`. `models` sends `get_available_models` and reads `provider`, `id` and `name` (falling back to `id`) from each entry. `set_model` sends `set_model` with `provider` and `modelId`. `set_thinking` sends `set_thinking_level` with `level`. `stop` stops the session.
    - Launch: `build_command` adds `--thinking <level>` when the spec carries a reasoning effort. Without one it is left out, so Pi uses its own default.
    - Out: `Ok`, or the model list, or the exit code.
    - Fails: `PiError` maps to `AgentError`: `CommandRejected` to `Rejected`, `Timeout` to `Timeout`, `SessionEnded` to `Ended`, `InvalidSpec` to `Invalid`, `StartFailed` to `StartFailed`, `Io` to `Other`.
@@ -40,7 +40,7 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
    - In: the optional `tap` of the `AgentSpec`. The card runtime sets it in debug mode.
    - Does: shows the tap four kinds of thing, each as one text:
      - `Launch`, once, before the program is started: `{"program", "args", "cwd", "env_names"}` as JSON, being the command really started (after the wrapper, when there is one). Variable names only, never their values.
-     - `ToEngine`, for each command sent to Pi (`prompt`, `abort`, `get_available_models`, `set_model`, `set_thinking_level`), before it is sent: the command as JSON, without the `id` the session adds.
+     - `ToEngine`, for each command sent to Pi (`prompt`, `abort`, `clear_queue`, `get_available_models`, `set_model`, `set_thinking_level`), before it is sent: the command as JSON, without the `id` the session adds.
      - `FromEngine`, for each record Pi sends: the record as JSON, or the raw line when it was not JSON.
      - `Exit`, once, when the process ends: `{"code", "stderr"}` as JSON, `stderr` being the last lines Pi wrote there.
    - The tap is shown a record before the events made from it are passed on, so whoever sees an event can rely on the tap having seen its record.
@@ -49,7 +49,7 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 ## Tests
 
 - `core/pi/tests/translate.rs`: each mapping in step 2, usage sent once, a failed reply with and without text or a message, the retry notice with its wait and try, and records that give nothing.
-- `core/pi/tests/pi_engine.rs`, against the [fake Pi](./fake-pi.md): the exact event list for a basic run; a tool run; listing and setting models; setting and rejecting a thinking level; abort; a message sent during a run; a model call that fails; crash; bad specs; and a tap that sees the command, the records both ways and the exit, without the values of variables.
+- `core/pi/tests/pi_engine.rs`, against the [fake Pi](./fake-pi.md): the exact event list for a basic run; a tool run; listing and setting models; setting and rejecting a thinking level; abort; aborting with a queued follow-up clears the queue first; a message sent during a run; a model call that fails; crash; bad specs; and a tap that sees the command, the records both ways and the exit, without the values of variables.
 - `core/pi/tests/launch.rs`: `replace_system_prompt` gives `--system-prompt` in place of `--append-system-prompt`, and `thinking` adds `--thinking <level>`.
 
 ## Decisions

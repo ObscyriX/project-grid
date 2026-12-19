@@ -34,7 +34,7 @@ Besides the agent's own events, the runtime writes three of its own into a card'
    - Fails: as step 1; `Agent` when the agent refuses.
 
 4. **Abort, stop, restart** — (`Runtime::abort`, `stop_card`, `restart_card`, `shutdown`)
-   - Does: abort ends the run in progress and leaves the agent running. Stop ends the agent's process and is not a failure. Restart is stop then start, on the same session. Shutdown stops every card.
+   - Does: abort ends the run in progress, drops its queued follow-ups, and leaves the agent running. Stop ends the agent's process and is not a failure. Restart is stop then start, on the same session. Shutdown stops every card.
 
 5. **Refresh the plan** — (`refresh_plan`)
    - In: a tool call finishing, or a run settling.

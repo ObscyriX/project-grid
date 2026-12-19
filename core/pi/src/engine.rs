@@ -144,6 +144,7 @@ impl Agent for PiAgent {
     }
 
     async fn abort(&self) -> Result<(), AgentError> {
+        let _ = self.send_command(json!({"type": "clear_queue"})).await;
         self.send_command(json!({"type": "abort"})).await
     }
 

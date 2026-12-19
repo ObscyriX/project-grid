@@ -9,7 +9,6 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { useApp } from '../state/store'
 
 export function ActivityPanel({ cardId }: { cardId: string }) {
@@ -69,16 +68,18 @@ export function ActivityPanel({ cardId }: { cardId: string }) {
                     )}
                   </Badge>
                 </div>
-                <ScrollArea className="max-h-28">
-                  <pre className="whitespace-pre-wrap font-mono text-xs text-muted-foreground">
+                <div className="min-w-0 max-h-40 overflow-auto rounded-md border bg-muted/30 p-2">
+                  <pre className="whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
                     {JSON.stringify(tool.args, null, 2)}
                   </pre>
-                  {tool.output && (
-                    <pre className="mt-2 whitespace-pre-wrap border-t pt-2 font-mono text-xs">
+                </div>
+                {tool.output && (
+                  <div className="min-w-0 max-h-48 overflow-auto rounded-md border p-2">
+                    <pre className="whitespace-pre-wrap break-words font-mono text-xs">
                       {tool.output}
                     </pre>
-                  )}
-                </ScrollArea>
+                  </div>
+                )}
                 {tool.status === 'running' && (
                   <Button
                     size="xs"

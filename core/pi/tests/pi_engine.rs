@@ -130,6 +130,43 @@ async fn abort_settles_the_run_as_aborted() {
 }
 
 #[tokio::test]
+async fn aborting_clears_a_queued_follow_up_before_aborting() {
+    let tap = Arc::new(Tap::default());
+    let mut s = spec("slow");
+    s.tap = Some(tap.clone());
+    let (agent, mut events) = PiEngine.start(s).await.expect("fake-pi should start");
+    agent.send("first").await.unwrap();
+    until(&mut events, |e| matches!(e, AgentEvent::TextDelta { .. })).await;
+    agent.send("second").await.expect("queued, not refused");
+    agent.abort().await.expect("abort accepted");
+    let rest = until(&mut events, settled).await;
+    assert_eq!(rest.last(), Some(&AgentEvent::RunSettled { aborted: true }));
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, AgentEvent::UserMessage { text } if text == "second")),
+        "the queued follow-up should not run: {rest:?}"
+    );
+
+    let seen = tap.0.lock().unwrap().clone();
+    let sent: Vec<serde_json::Value> = seen
+        .iter()
+        .filter(|(kind, _)| *kind == TapKind::ToEngine)
+        .map(|(_, text)| serde_json::from_str(text).expect("a command is JSON"))
+        .collect();
+    let clear = sent
+        .iter()
+        .position(|r| r["type"] == "clear_queue")
+        .expect("clear_queue is sent");
+    let abort = sent
+        .iter()
+        .position(|r| r["type"] == "abort")
+        .expect("abort is sent");
+    assert!(clear < abort, "clear_queue comes before abort: {sent:?}");
+    agent.stop(WAIT).await;
+}
+
+#[tokio::test]
 async fn a_message_sent_during_a_run_is_handled_after_it() {
     let (agent, mut events) = start("echo").await;
     agent.send("first").await.unwrap();
