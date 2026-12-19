@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Bot,
   Cpu,
   FileText,
+  Loader2,
   Maximize2,
   Play,
   Settings,
@@ -43,12 +44,14 @@ import {
 
 import type { Card as CardData } from '../api/types'
 import { useApp } from '../state/store'
+import { formatElapsed } from '../state/elapsed'
 import { modelLabel } from '../state/models'
 import { thinkingLabel } from '../state/thinking'
 import { CardSettingsDialog } from '../dialogs/CardSettingsDialog'
 import { ModelDialog } from '../dialogs/ModelDialog'
 import { PromptDialog } from '../dialogs/PromptDialog'
 import { CardModal } from './CardModal'
+import { toolSummary } from './ActivityPanel'
 
 export function Card({ card }: { card: CardData }) {
   const api = useApp((state) => state.api)
@@ -63,11 +66,42 @@ export function Card({ card }: { card: CardData }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [confirm, setConfirm] = useState<'stop' | 'remove' | null>(null)
   const [busy, setBusy] = useState(false)
+  const [now, setNow] = useState(() => Date.now())
   const state = view?.state ?? status?.state ?? 'stopped'
   const canStart = state === 'stopped' || state === 'failed'
   const lastError = view?.last_error ?? status?.last_error ?? null
+  const runStartedMs = state === 'running' ? view?.run_started_ms ?? null : null
   const collapsedLine = status?.action ?? lastError ??
     status?.last_reply?.split('\n')[0] ?? 'Ready'
+
+  // While a run is in progress the elapsed time counts up each second.
+  useEffect(() => {
+    if (runStartedMs === null) return
+    setNow(Date.now())
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [runStartedMs])
+
+  // The tool the card is working on now, or its most recent one, for the live snippet.
+  const items = view?.items ?? []
+  let liveTool: { name: string; args: unknown } | null = null
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]
+    if (item.kind === 'tool' && item.status === 'running') {
+      liveTool = item
+      break
+    }
+  }
+  if (!liveTool) {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i]
+      if (item.kind === 'tool') {
+        liveTool = item
+        break
+      }
+    }
+  }
+  const liveSummary = liveTool ? toolSummary(liveTool.args) : ''
   const planTotal = view?.plan?.items.length ?? 0
   const planDone = view?.plan?.items.filter((item) => item.state === 'done').length ?? 0
   const workers = (detail?.project.cards ?? []).filter((item) => item.parent === card.id)
@@ -146,6 +180,12 @@ export function Card({ card }: { card: CardData }) {
             >
               {state}
             </Badge>
+            {state === 'running' && (
+              <span className="flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
+                <Loader2 className="size-3 animate-spin text-primary" />
+                {runStartedMs !== null && formatElapsed(now - runStartedMs)}
+              </span>
+            )}
             {state === 'idle' && lastError && (
               <Badge variant="destructive">
                 model error
@@ -159,20 +199,36 @@ export function Card({ card }: { card: CardData }) {
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
-          <p
-            className={
-              !status?.action && lastError
-                ? 'truncate text-sm text-destructive'
-                : 'truncate text-sm text-muted-foreground'
-            }
-          >
-            {collapsedLine}
-          </p>
+          {state === 'running' && liveTool ? (
+            <p className="truncate text-sm text-muted-foreground">
+              <span className="font-mono">{liveTool.name}</span>
+              {liveSummary && ` · ${liveSummary}`}
+            </p>
+          ) : (
+            <p
+              className={
+                !status?.action && lastError
+                  ? 'truncate text-sm text-destructive'
+                  : 'truncate text-sm text-muted-foreground'
+              }
+            >
+              {collapsedLine}
+            </p>
+          )}
           {(planTotal > 0 || workers.length > 0) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               {planTotal > 0 && (
-                <span>
+                <span className="flex items-center gap-1.5">
                   {planDone}/{planTotal} steps
+                  <span
+                    className="h-1 w-12 overflow-hidden rounded-full bg-muted"
+                    aria-hidden="true"
+                  >
+                    <span
+                      className="block h-full rounded-full bg-primary transition-all"
+                      style={{ width: `${Math.round((planDone / planTotal) * 100)}%` }}
+                    />
+                  </span>
                 </span>
               )}
               {workers.length > 0 && (

@@ -3,8 +3,13 @@
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    /// Give `task` to the card named `to`.
-    Assign { to: String, task: String },
+    /// Give `task` to the card named `to`, in a `session` of `fresh` or `continue`.
+    Assign {
+        to: String,
+        /// "fresh" (the default) or "continue".
+        session: String,
+        task: String,
+    },
     /// Create a new worker card.
     NewCard {
         name: String,
@@ -117,6 +122,8 @@ pub fn lead_rules(workers: &[WorkerInfo], can_add_cards: bool) -> String {
         rules.push_str(
             "Use one block per task. Several blocks in one reply start their workers at the same time.\n\
              When steps must happen in order, give one task, wait for its report, then give the next.\n\
+             Each block may have a `session:` line. `session: fresh` is the default: it clears the worker's chat while keeping its notes, plan and scripts on disk, so every brief must be self-contained.\n\
+             Use `session: continue` only for a quick follow-up or fix on the task that worker just finished.\n\
              Each worker's report arrives as a message. After handing out work, end the reply and wait.\n\
              Use workers only when the task needs them.\n",
         );
@@ -202,6 +209,7 @@ fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
     let mut name = None;
     let mut model = None;
     let mut tools = None;
+    let mut session = None;
 
     for line in &lines[..final_index] {
         if line.trim().is_empty() {
@@ -235,6 +243,8 @@ fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
                 return Err(block_error(kind, "key 'tools' has an empty item"));
             }
             tools = Some(parsed);
+        } else if key.eq_ignore_ascii_case("session") {
+            session = Some(value.to_string());
         }
     }
 
@@ -251,8 +261,19 @@ fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
             let Some(to) = to else {
                 return Err(block_error(kind, "missing key 'to'"));
             };
+            let session = match session {
+                None => "fresh".to_string(),
+                Some(value) if value == "fresh" || value == "continue" => value,
+                Some(value) => {
+                    return Err(block_error(
+                        kind,
+                        format!("invalid session value '{value}'"),
+                    ))
+                }
+            };
             Ok(Block::Assign {
                 to,
+                session,
                 task: final_value,
             })
         }
@@ -278,7 +299,11 @@ fn key_and_value(line: &str) -> Option<(&str, &str)> {
 
 fn allowed_key(kind: &str, key: &str) -> bool {
     match kind {
-        "aic-assign" => key.eq_ignore_ascii_case("to") || key.eq_ignore_ascii_case("task"),
+        "aic-assign" => {
+            key.eq_ignore_ascii_case("to")
+                || key.eq_ignore_ascii_case("task")
+                || key.eq_ignore_ascii_case("session")
+        }
         "aic-new-card" => {
             key.eq_ignore_ascii_case("name")
                 || key.eq_ignore_ascii_case("model")

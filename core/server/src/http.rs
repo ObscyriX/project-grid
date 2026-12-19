@@ -20,7 +20,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use sysinfo::{Disks, Networks, System};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
@@ -269,6 +270,7 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route("/api/health", get(health))
         .route("/api/server", get(server_info).put(set_server_lan))
         .route("/api/limits/recommended", get(recommended))
+        .route("/api/system/resources", get(system_resources))
         .route("/api/fs", get(fs_listing))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/import", post(import_project))
@@ -289,6 +291,7 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route("/api/projects/{p}/cards/{c}/start", post(start_card))
         .route("/api/projects/{p}/cards/{c}/stop", post(stop_card))
         .route("/api/projects/{p}/cards/{c}/abort", post(abort_card))
+        .route("/api/projects/{p}/cards/{c}/new-session", post(new_session))
         .route("/api/projects/{p}/cards/{c}/message", post(send_message))
         .route("/api/projects/{p}/cards/{c}/status", get(card_status))
         .route("/api/projects/{p}/cards/{c}/events", get(card_events))
@@ -611,6 +614,91 @@ async fn recommended() -> Json<Value> {
         .map(|count| count.get())
         .unwrap_or(1);
     Json(serde_json::to_value(recommended_limits(cpus)).expect("limits serialize"))
+}
+
+/// A snapshot of this machine for the page: CPU, memory, the disk of the working folder and
+/// the network rate, measured over a short window. Works on Windows and Linux.
+async fn system_resources() -> Result<Json<Value>, Response> {
+    let mut system = System::new()
+        .map_err(|caught| error(StatusCode::INTERNAL_SERVER_ERROR, caught.to_string()))?;
+    system.refresh_cpu_usage();
+    let cpus = system.cpus();
+    let cpu_percent = if cpus.is_empty() {
+        0.0
+    } else {
+        let mean = cpus.iter().map(|cpu| f64::from(cpu.usage())).sum::<f64>() / cpus.len() as f64;
+        if mean.is_finite() {
+            mean.clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    };
+
+    system.refresh_memory();
+    let ram_used = system.used_memory();
+    let ram_total = system.total_memory();
+
+    let disks = Disks::new_with_refreshed_list()
+        .map_err(|caught| error(StatusCode::INTERNAL_SERVER_ERROR, caught.to_string()))?;
+    let working_dir = std::env::current_dir().ok();
+    let disk = (&disks)
+        .into_iter()
+        .filter(|disk| disk.total_space() > 0)
+        .max_by_key(|disk| {
+            let on_working_dir = working_dir
+                .as_ref()
+                .is_some_and(|dir| holds(disk.mount_point(), dir));
+            (on_working_dir, disk.total_space())
+        });
+    let (disk_used, disk_total) = match disk {
+        Some(disk) => (
+            disk.total_space().saturating_sub(disk.available_space()),
+            disk.total_space(),
+        ),
+        None => (0, 0),
+    };
+
+    // The rate is the change of the cumulative counters over a short window.
+    let mut networks = Networks::new_with_refreshed_list()
+        .map_err(|caught| error(StatusCode::INTERNAL_SERVER_ERROR, caught.to_string()))?;
+    let (received, transmitted) = totals(&networks);
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    networks.refresh(true);
+    let (now_received, now_transmitted) = totals(&networks);
+    let seconds = started.elapsed().as_secs_f64().max(0.001);
+    let rate = |delta: u64| round1(delta as f64 / seconds);
+
+    Ok(Json(json!({
+        "cpu_percent": round1(cpu_percent),
+        "ram_used_bytes": ram_used,
+        "ram_total_bytes": ram_total,
+        "disk_used_bytes": disk_used,
+        "disk_total_bytes": disk_total,
+        "net_rx_bytes_per_sec": rate(now_received.saturating_sub(received)),
+        "net_tx_bytes_per_sec": rate(now_transmitted.saturating_sub(transmitted)),
+    })))
+}
+
+/// The cumulative bytes received and transmitted over every interface.
+fn totals(networks: &Networks) -> (u64, u64) {
+    networks.values().fold((0, 0), |(rx, tx), data| {
+        (rx + data.total_received(), tx + data.total_transmitted())
+    })
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+/// True when `dir` is inside the folder `mount` (case-insensitive, because Windows paths are).
+fn holds(mount: &Path, dir: &Path) -> bool {
+    let mount = mount.to_string_lossy().to_lowercase();
+    let dir = dir.to_string_lossy().to_lowercase();
+    let Some(rest) = dir.strip_prefix(&mount) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(['/', '\\'])
 }
 
 #[derive(Deserialize)]
@@ -1166,6 +1254,18 @@ async fn abort_card(
     status_json(state, project, card).await
 }
 
+async fn new_session(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    state
+        .runtime
+        .new_session(&project, &card)
+        .await
+        .map_err(map_runtime)?;
+    status_json(state, project, card).await
+}
+
 async fn status_json(
     state: AppState,
     project: String,
@@ -1210,6 +1310,7 @@ async fn card_status(
 #[derive(Deserialize, Default)]
 struct EventsQuery {
     since: Option<u64>,
+    include_deltas: Option<bool>,
 }
 
 async fn card_events(
@@ -1217,11 +1318,19 @@ async fn card_events(
     AxumPath((project, card)): AxumPath<(String, String)>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<Value>, Response> {
-    let events = state
+    let mut events = state
         .runtime
         .store()
         .read_events(&project, &card, query.since.unwrap_or(0))
         .map_err(map_store)?;
+    if !query.include_deltas.unwrap_or(true) {
+        events.retain(|stored| {
+            !matches!(
+                stored.event.get("type").and_then(Value::as_str),
+                Some("thinking_delta" | "text_delta")
+            )
+        });
+    }
     Ok(Json(
         serde_json::to_value(events).expect("events serialize"),
     ))
@@ -1365,9 +1474,7 @@ async fn set_card_thinking(
     let Json(body) = body.map_err(bad_json)?;
     let thinking = match body.thinking {
         PatchField::Present(value) => value,
-        PatchField::Missing => {
-            return Err(error(StatusCode::BAD_REQUEST, "thinking is required"))
-        }
+        PatchField::Missing => return Err(error(StatusCode::BAD_REQUEST, "thinking is required")),
     };
     if let Some(level) = &thinking {
         if !is_thinking_level(level) {

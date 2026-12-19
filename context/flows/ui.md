@@ -42,20 +42,20 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 5. **Sidebar and projects** — `ui/src/shell/Sidebar.tsx`, `ui/src/shell/ProjectDialog.tsx`, `ui/src/shell/SettingsDialog.tsx`
    - Model: mai-code-2
-   - Does: lists projects in collapsible groups, marks a project that has an agent running, and switches projects on click without stopping anything. The new-project dialog has three tabs: New (name, group, working folder, a git switch and an optional remote address), From a local folder (a path, typed or picked from a folder list the server provides), and From a git address. The settings dialog edits the open project's name, group, working folder, remote, the card limits with the recommended values beside them, and whether a lead may add cards.
+   - Does: lists projects in collapsible groups (avoiding a redundant group header when a group holds only one project with the same name as the group), marks a project that has an agent running, and switches projects on click without stopping anything. The new-project dialog has three tabs: New (name, group, working folder, a git switch and an optional remote address), From a local folder (a path, typed or picked from a folder list the server provides), and From a git address. The settings dialog edits the open project's name, group, working folder, remote, the card limits with the recommended values beside them, and whether a lead may add cards.
    - Fails: the server's error text is shown in the dialog, which stays open.
 
 6. **Cards** — `ui/src/cards/Board.tsx`, `ui/src/cards/Card.tsx`
    - Model: mai-code-2
-   - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row, each one's workers beneath it. A card is always compact (name, model and reasoning effort, state, what it is doing, cost); clicking it opens the big view (step 18) in a modal. A failed card shows why. Under its action line a compact card shows, when present, the plan's progress (`done/total steps`) and, for a card with workers, how many workers it has and how many are running or failed. Buttons: start, stop the agent, system prompt, model, settings, remove. An "add card" button asks for a name and an optional parent.
+   - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row, each one's workers beneath it. A card is always compact (name, model and reasoning effort, state, what it is doing, cost); clicking it opens the big view (step 18) in a modal. Running cards show an animated pulse/spinner, live elapsed time since the run started, and a concise live tool/command snippet when a tool is running. Connector lines between a lead and a worker animate while that worker has an active assignment. A failed card shows why. Under its action line a compact card shows, when present, the plan's progress (`done/total steps` with a subtle progress bar) and, for a card with workers, how many workers it has and how many are running or failed. Buttons: start, stop the agent, system prompt, model, settings, remove. An "add card" button asks for a name and an optional parent.
 
 7. **Chat** — `ui/src/chat/CardChat.tsx`, `ui/src/chat/convert.ts` (`toThreadMessages`)
    - Model: mai-code-2
-   - Does: feeds the card's chat items to the assistant-ui thread through its external-store runtime: the store stays the source of truth and assistant-ui only draws. `toThreadMessages` turns chat items into thread messages: a human message becomes a user message; a run of replies and tool calls with no human message between becomes one assistant message whose parts are text and tool calls with their results; a notice becomes a system message. Sending calls the API; the cancel button aborts the run.
+   - Does: feeds the card's chat items to the assistant-ui thread through its external-store runtime: the store stays the source of truth and assistant-ui only draws. `toThreadMessages` turns chat items into thread messages: a human message becomes a user message; a run of replies and tool calls with no human message between becomes one assistant message whose parts are text and tool calls with their results; a notice becomes a system message. The message list keeps bottom padding so the composer never overlaps the last line of a reply. For worker cards (cards with a `parent`), the composer is locked behind a 1-click "Enable direct chat" toggle by default, showing a short note that messages sent directly go to the worker and `Main` only sees the worker's next assignment report. Sending calls the API; the cancel button aborts the run.
 
 8. **Sub-cards** — `ui/src/cards/PlanPanel.tsx`, `ui/src/cards/ActivityPanel.tsx`, `ui/src/cards/ScriptsPanel.tsx`
    - Model: mai-code-2
-   - Does: three panels attached to a card's big view (step 18), each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status. Activity: the tool calls, newest first, each showing its tool name and status; running ones are marked with their output so far and have a stop button that aborts the run. Each tool's arguments and output stay in their own bounded, scrollable box, with long lines wrapped, so a large edit or command output cannot overlap or freeze the panel. Scripts: each script's name and description, shared ones marked.
+   - Does: three panels attached to a card's big view (step 18), each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status; truncated lines show full text on hover/expand. Activity: the tool calls, newest first, each showing a concise 1-line summary (e.g. `bash · cargo test…`) and status, with JSON arguments collapsed by default; running ones are marked with their output so far and have a stop button that aborts the run. Each tool's expanded arguments and output stay in their own bounded, scrollable box, with long lines wrapped, so a large edit or command output cannot overlap or freeze the panel. Scripts: each script's name and description, shared ones marked.
 
 9. **Popups** — `ui/src/dialogs/PromptDialog.tsx`, `ui/src/dialogs/ModelDialog.tsx`, `ui/src/state/thinking.ts` (`THINKING_LEVELS`, `thinkingLabel`)
    - Model: mai-code-2
@@ -72,7 +72,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 12. **Devices** — `ui/src/shell/DevicesDialog.tsx`
     - Model: mai-code-2
-    - Does: a "Devices" button beside the project settings opens a dialog listing where this project's cards can run. "This machine" is always first. Each row has a Test button that asks the server to check the device and shows the engine's version, or what went wrong. A form adds another machine: a short name, the SSH host (as you would type it after `ssh`), its system (Linux or Windows) and, optionally, the command that starts the engine there. A device can be removed unless a card is set to it. A line explains that nothing is installed on the other machine: the engine must already be there, and SSH must log in without asking.
+    - Does: a "Devices" button beside the project settings opens a dialog listing where this project's cards can run. "This machine" is always first. Each row has a Test button that asks the server to check the device and shows the engine's version, or what went wrong. A form adds another machine: a short name, the SSH host (as you would type it after `ssh`), its system (Linux or Windows) and, optionally, the command that starts the engine there. A device can be removed unless a card is set to it. A line explains that nothing is installed on the other machine, that the engine must already be there, and that SSH uses passwordless key auth (`BatchMode=yes`, no password stored). A collapsible hint shows a sample `~/.ssh/config` snippet for setting user, port and identity file.
 
 13. **Card settings** — `ui/src/dialogs/CardSettingsDialog.tsx`, and the add-card form in `ui/src/cards/Board.tsx`
     - Model: mai-code-2
@@ -103,7 +103,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 18. **Big card view** — `ui/src/cards/CardModal.tsx`, `ui/src/cards/Card.tsx`, `ui/src/state/store.ts`
     - Model: mai-code-2
-    - Does: clicking a compact card on the canvas, or its Open button, opens a modal filling most of the window with that card's full view. The modal has the card's name, state, model and reasoning effort in its header, the chat filling the height on the left (same `CardChat` as before), and the Plan, Activity and Scripts panels on the right. The card's menu actions (system prompt, model, settings, stop, remove) stay available from the compact card and the modal.
+    - Does: clicking a compact card on the canvas, or its Open button, opens a modal filling most of the window with that card's full view. The modal has the card's name, state, model and reasoning effort in its header, a "New session" button (clears chat, keeps notes/plan/scripts on disk, asks first when a run is active), the chat filling the height on the left (same `CardChat` as before), and the Plan, Activity and Scripts panels on the right. The card's menu actions (system prompt, model, settings, stop, remove) stay available from the compact card and the modal.
     - Does: only one card's modal is open at a time. Closing it (the close button or Escape) returns to the canvas with the card still compact. Sending, stopping and streaming keep working while the modal is open because the data stays in the store; a card is never expanded inline on the canvas and opening a project no longer opens a card by itself.
     - Fails: the same errors as the chat and panels show there (a failed call, a panel that could not load).
 
@@ -113,6 +113,18 @@ Files that are set up or generated, not written by hand, and so appear in no ste
     - Does: the view is kept per project in the browser's local storage under `aic.viewports`; switching projects loads that project's saved view, or the reset view when there is none, and a reload keeps it. Reset view removes the saved view for the project. A missing or broken stored value falls back to the reset view.
     - Does: card positions are still computed from the parent relation (lead above its workers, connector lines as before). Cards are not draggable and positions are not saved.
     - Fails: with no project open the canvas is not shown (welcome screen as before).
+
+20. **Tasks tab** — `ui/src/shell/TasksDrawer.tsx` (`TasksContent`, `useActiveTaskCount`)
+    - Model: mai-code-2
+    - Does: rendered as the second tab (`Tasks`) in the right-side panel (step 22). Lists running tools (with Stop button), plans for every card grouped by card (with collapsible checklist showing every `todo`, `doing`, and `done` item plus progress bar), and active/recent assignments across the open project's cards (zero extra LLM calls). Clicking a card or row opens that card's modal.
+
+21. **Resource bar** — `ui/src/shell/ResourceBar.tsx`
+    - Model: mai-code-2
+    - Does: a slim, collapsible MobaXterm-style bar pinned to the bottom of the window showing CPU %, RAM used/total, Disk %, and Network up/down (polled from `GET /api/system/resources` every 2–3 s, working on both Windows and Linux), plus the active card count and total session cost.
+
+22. **Docked right-side panel (Chat & Tasks)** — `ui/src/shell/MainChatDrawer.tsx`
+    - Model: mai-code-2
+    - Does: a collapsible, resizable VS Code-style panel docked on the right side of the canvas. When collapsed, the slim right rail shows two clickable icons: `Chat` on top and `Tasks` below it (with an active count badge). When open, header tabs switch between the lead card's own `CardChat` session (with New session and Open full view buttons; no second agent or extra token cost) and `TasksContent` (step 20). Open state, active tab, and width are remembered in `localStorage` (`aic.mainDrawerOpen`, `aic.mainDrawerTab`, `aic.mainDrawerWidth`).
 
 ## Tests
 

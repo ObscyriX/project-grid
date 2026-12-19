@@ -14,6 +14,7 @@ struct Parsed {
     wait: bool,
     timeout: u64,
     since: Option<u64>,
+    include_deltas: bool,
     args: Vec<String>,
 }
 
@@ -46,10 +47,14 @@ impl AppError {
     }
 }
 
-fn fail(error: AppError) -> ! {
-    eprintln!("{}", error.message);
-    if error.code == 2 {
-        eprintln!("Try 'aic --help' for help.");
+fn fail(error: AppError, json: bool) -> ! {
+    if json {
+        eprintln!("{}", json!({"error": error.message}));
+    } else {
+        eprintln!("{}", error.message);
+        if error.code == 2 {
+            eprintln!("Try 'aic --help' for help.");
+        }
     }
     std::process::exit(error.code);
 }
@@ -65,6 +70,7 @@ Commands:\n\
   aic status <project> <card>          Show card status, costs, tools, and plan\n\
   aic read <project> <card>            Read the card's last reply\n\
   aic read <project> <card> --since N  Read logged events after sequence N\n\
+  aic read ... --include-deltas      Include thinking_delta and text_delta events\n\
   aic stop <project> <card>            Abort the card's run and keep the agent running\n\
 \n\
 Options:\n\
@@ -73,6 +79,7 @@ Options:\n\
   --wait                 Wait for send to settle (default timeout: 600 seconds)\n\
   --timeout SECONDS      Set the wait timeout\n\
   --since N              Read events after sequence N\n\
+  --include-deltas       Include thinking_delta and text_delta events in --since\n\
   --server URL           Use this server address\n\
   --token TOKEN          Use this access token\n\
 \n\
@@ -98,6 +105,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
     let mut wait = false;
     let mut timeout = 600u64;
     let mut since = None;
+    let mut include_deltas = false;
     let mut args = Vec::new();
 
     let mut i = 0;
@@ -105,6 +113,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
         match raw[i].as_str() {
             "--json" => json = true,
             "--wait" => wait = true,
+            "--include-deltas" => include_deltas = true,
             "--server" => {
                 i += 1;
                 if i >= raw.len() {
@@ -168,7 +177,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
             if args.len() != 1 {
                 return Err(AppError::usage("aic projects"));
             }
-            if wait || since.is_some() || timeout != 600 {
+            if wait || since.is_some() || include_deltas || timeout != 600 {
                 return Err(AppError::usage("aic projects"));
             }
         }
@@ -176,7 +185,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
             if args.len() != 2 {
                 return Err(AppError::usage("aic cards <project>"));
             }
-            if wait || since.is_some() || timeout != 600 {
+            if wait || since.is_some() || include_deltas || timeout != 600 {
                 return Err(AppError::usage("aic cards <project>"));
             }
         }
@@ -186,7 +195,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                     "aic send <project> <card> <message> [--wait] [--timeout SECONDS]",
                 ));
             }
-            if since.is_some() {
+            if since.is_some() || include_deltas {
                 return Err(AppError::usage(
                     "aic send <project> <card> <message> [--wait] [--timeout SECONDS]",
                 ));
@@ -196,23 +205,32 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
             if args.len() != 3 {
                 return Err(AppError::usage("aic status <project> <card>"));
             }
-            if wait || since.is_some() || timeout != 600 {
+            if wait || since.is_some() || include_deltas || timeout != 600 {
                 return Err(AppError::usage("aic status <project> <card>"));
             }
         }
         "read" => {
             if args.len() != 3 {
-                return Err(AppError::usage("aic read <project> <card> [--since N]"));
+                return Err(AppError::usage(
+                    "aic read <project> <card> [--since N] [--include-deltas]",
+                ));
             }
             if wait || timeout != 600 {
-                return Err(AppError::usage("aic read <project> <card> [--since N]"));
+                return Err(AppError::usage(
+                    "aic read <project> <card> [--since N] [--include-deltas]",
+                ));
+            }
+            if include_deltas && since.is_none() {
+                return Err(AppError::usage(
+                    "aic read <project> <card> [--since N] [--include-deltas]",
+                ));
             }
         }
         "stop" => {
             if args.len() != 3 {
                 return Err(AppError::usage("aic stop <project> <card>"));
             }
-            if wait || since.is_some() || timeout != 600 {
+            if wait || since.is_some() || include_deltas || timeout != 600 {
                 return Err(AppError::usage("aic stop <project> <card>"));
             }
         }
@@ -230,6 +248,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
         wait,
         timeout,
         since,
+        include_deltas,
         args,
     })
 }
@@ -248,14 +267,9 @@ fn find_server(parsed: &Parsed) -> Result<(String, String), AppError> {
     if let Some(home) = env::var_os("AIC_HOME") {
         let path = PathBuf::from(home).join("server.json");
         file = read_server_file(&path);
-    }
-
-    if file.is_none() {
-        let home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
-        if let Some(home) = home {
-            let path = PathBuf::from(home).join(".aic").join("server.json");
-            file = read_server_file(&path);
-        }
+    } else if let Some(home) = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME")) {
+        let path = PathBuf::from(home).join(".aic").join("server.json");
+        file = read_server_file(&path);
     }
 
     let env_server = env::var("AIC_SERVER").ok();
@@ -380,6 +394,7 @@ fn command_projects(url: &str, token: &str, parsed: &Parsed) -> Result<(), AppEr
         print_json(&value);
         println!();
     } else if let Some(projects) = value.as_array() {
+        println!("ID NAME GROUP CARDS RUNNING");
         for project in projects {
             let id = project.get("id").and_then(Value::as_str).unwrap_or("-");
             let name = project.get("name").and_then(Value::as_str).unwrap_or("-");
@@ -388,7 +403,16 @@ fn command_projects(url: &str, token: &str, parsed: &Parsed) -> Result<(), AppEr
                 .get("cards")
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len);
-            println!("{id} {name} {group} {count}");
+            let running = if project
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "running"
+            } else {
+                "idle"
+            };
+            println!("{id} {name} {group} {count} {running}");
         }
     }
     Ok(())
@@ -469,15 +493,17 @@ fn card_events(
     project_id: &str,
     card_id: &str,
     since: u64,
+    include_deltas: bool,
 ) -> Result<Value, AppError> {
     let project_id = url_path_component(project_id);
     let card_id = url_path_component(card_id);
     let endpoint = format!(
-        "{}/api/projects/{}/cards/{}/events?since={}",
+        "{}/api/projects/{}/cards/{}/events?since={}&include_deltas={}",
         url.trim_end_matches('/'),
         project_id,
         card_id,
-        since
+        since,
+        include_deltas
     );
     http_json("GET", &endpoint, token, None)
 }
@@ -522,7 +548,7 @@ fn command_send(
     loop {
         thread::sleep(Duration::from_millis(200));
 
-        let events = card_events(url, token, project_id, card_id, baseline_seq)?;
+        let events = card_events(url, token, project_id, card_id, baseline_seq, true)?;
         let event_array = events.as_array();
         let mut settling_seq = None;
         if let Some(events) = event_array {
@@ -634,7 +660,12 @@ fn command_status(
                     .collect::<Vec<_>>()
                     .join(",")
             })
-            .unwrap_or_else(|| "-".to_string());
+            .unwrap_or_default();
+        let tools = if tools.is_empty() {
+            "-".to_string()
+        } else {
+            tools
+        };
         print!(
             "{} action={} cost={} input_tokens={} output_tokens={} running_tools={}",
             state, action, cost, input, output, tools
@@ -662,7 +693,14 @@ fn command_read(
     card_id: &str,
 ) -> Result<(), AppError> {
     if let Some(since) = parsed.since {
-        let events = card_events(url, token, project_id, card_id, since)?;
+        let events = card_events(
+            url,
+            token,
+            project_id,
+            card_id,
+            since,
+            parsed.include_deltas,
+        )?;
         if parsed.json {
             print_json(&events);
             println!();
@@ -687,7 +725,7 @@ fn command_read(
         if let Some(reply) = reply.as_str() {
             println!("{}", reply);
         } else {
-            println!();
+            println!("(no reply)");
         }
     }
     Ok(())
@@ -700,6 +738,8 @@ fn command_stop(
     project_id: &str,
     card_id: &str,
 ) -> Result<(), AppError> {
+    let raw_project_id = project_id;
+    let raw_card_id = card_id;
     let project_id = url_path_component(project_id);
     let card_id = url_path_component(card_id);
     let endpoint = format!(
@@ -708,7 +748,12 @@ fn command_stop(
         project_id,
         card_id
     );
-    let status = http_json("POST", &endpoint, token, None)?;
+    let mut status = http_json("POST", &endpoint, token, None)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state_string(&status) == "running" && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        status = card_status(url, token, raw_project_id, raw_card_id)?;
+    }
     if parsed.json {
         print_json(&status);
         println!();
@@ -751,11 +796,13 @@ fn main() {
         print_help();
         std::process::exit(0);
     }
+    let json_mode = raw.iter().any(|arg| arg == "--json");
     let parsed = match parse_args(&raw) {
         Ok(parsed) => parsed,
-        Err(error) => fail(error),
+        Err(error) => fail(error, json_mode),
     };
+    let json = parsed.json;
     if let Err(error) = run(parsed) {
-        fail(error);
+        fail(error, json);
     }
 }

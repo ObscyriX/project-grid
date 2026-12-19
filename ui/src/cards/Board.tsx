@@ -107,6 +107,12 @@ export function Board({ onNewProject, onGit }: Props) {
 
   const cards = detail.project.cards
   const roots = cards.filter((card) => !card.parent)
+  // A worker with an assignment the lead is still waiting for ('sent') gets an animated connector.
+  const activeAssignments = new Set(
+    detail.assignments
+      .filter((assignment) => assignment.status === 'sent')
+      .map((assignment) => assignment.worker),
+  )
 
   const changeView = (next: (current: Viewport) => Viewport, persist = true) => {
     if (!projectId) return
@@ -255,10 +261,15 @@ export function Board({ onNewProject, onGit }: Props) {
                         .map((worker) => (
                           <div
                             key={worker.id}
-                            className="relative pt-4 before:absolute before:inset-x-0
-                              before:top-0 before:h-px before:bg-border
+                            className={`relative pt-4 before:absolute before:inset-x-0
+                              before:top-0 before:h-px
                               after:absolute after:top-0 after:left-1/2 after:h-4
-                              after:w-px after:bg-border"
+                              after:w-px
+                              ${
+                                activeAssignments.has(worker.id)
+                                  ? 'before:animate-pulse before:bg-primary/70 after:animate-pulse after:bg-primary/70'
+                                  : 'before:bg-border after:bg-border'
+                              }`}
                           >
                             <Card card={worker} />
                           </div>

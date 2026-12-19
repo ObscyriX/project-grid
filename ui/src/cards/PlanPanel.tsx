@@ -9,6 +9,11 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import type { Plan } from '../api/types'
 import { useApp } from '../state/store'
 
@@ -85,9 +90,16 @@ export function PlanPanel({ cardId }: { cardId: string }) {
                           '○'
                         )}
                       </span>
-                      <span>
-                        {item.text}
-                      </span>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="min-w-0 flex-1 truncate">
+                            {item.text}
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent className="max-w-md">
+                          {item.text}
+                        </TooltipContent>
+                      </Tooltip>
                     </li>
                   ))}
                 </ul>
@@ -103,9 +115,16 @@ export function PlanPanel({ cardId }: { cardId: string }) {
                 {assignments.map((assignment) => (
                   <div key={assignment.id} className="space-y-1">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="truncate">
-                        {assignment.task}
-                      </span>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="min-w-0 flex-1 truncate">
+                            {assignment.task}
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent className="max-w-md">
+                          {assignment.task}
+                        </TooltipContent>
+                      </Tooltip>
                       <Badge variant="outline">
                         {assignment.status}
                       </Badge>

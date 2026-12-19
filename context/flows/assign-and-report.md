@@ -13,9 +13,9 @@ A block is a fenced code block whose opening line is three backticks followed by
 
 1. **Find the blocks** — `core/coord/src/lib.rs` (`parse_blocks`)
    - In: the text of a reply.
-   - Does: returns every block in order. `aic-assign` needs `to` and `task`. `aic-new-card` needs `name` and `prompt`, and may have `model` and `tools` (a comma-separated list). Key names ignore case; values are trimmed; CR LF is accepted. Other fenced blocks, and fences that do not start at the first column, are ignored.
+   - Does: returns every block in order. `aic-assign` needs `to` and `task`, and may have `session` (`fresh` or `continue`; omitted means `fresh`). `aic-new-card` needs `name` and `prompt`, and may have `model` and `tools` (a comma-separated list). Key names ignore case; values are trimmed; CR LF is accepted. Other fenced blocks, and fences that do not start at the first column, are ignored.
    - Out: a `Block` or a `BlockError` per block. One bad block does not stop the others.
-   - Fails: per block, with a message naming what is wrong: a missing or empty key, an unknown key, or a block that is never closed.
+   - Fails: per block, with a message naming what is wrong: a missing or empty key, an unknown key, an invalid `session` value, or a block that is never closed.
 
 2. **Write the messages a lead receives** — `core/coord/src/lib.rs` (`report_message`, `problem_message`)
    - In: a worker's name, its last reply, and how many of the lead's workers are still running; or a problem.
@@ -23,13 +23,13 @@ A block is a fenced code block whose opening line is three backticks followed by
    - Out: text. An empty reply is shown as `(no reply text)`.
 
 3. **Write the rules agents are given** — `core/coord/src/lib.rs` (`lead_rules`, `card_rules`)
-   - Does: `lead_rules` tells a lead how to hand out work: who its workers are, the assign block with an example that names one of them, that the fence must start at the start of a line, that several blocks in one reply start their workers at the same time, that steps that must happen in order are given one at a time, and that each report arrives as a message. It covers the new-card block only when the lead may add cards, and is empty for a card with no workers that may not add cards. `card_rules` tells every card where its notes, plan and scripts are and how to keep each: read the short notes before starting and rewrite them as things change; add to the end of the detailed notes; write the plan as a checklist and rewrite the whole file when a step changes; save a reusable script in its own folder with a `SKILL.md` that starts with `name:` and `description:`.
+   - Does: `lead_rules` tells a lead how to hand out work: who its workers are, the assign block with an example that names one of them, that the fence must start at the start of a line, that several blocks in one reply start their workers at the same time, that steps that must happen in order are given one at a time, that each report arrives as a message, and the session rule (`session: fresh` — the default — clears the worker's chat while keeping its notes, plan and scripts on disk, so briefs must be self-contained; use `session: continue` only for quick follow-ups/fixes on the task that worker just finished). It covers the new-card block only when the lead may add cards, and is empty for a card with no workers that may not add cards. `card_rules` tells every card where its notes, plan and scripts are and how to keep each: read the short notes before starting and rewrite them as things change; add to the end of the detailed notes; write the plan as a checklist and rewrite the whole file when a step changes; save a reusable script in its own folder with a `SKILL.md` that starts with `name:` and `description:`.
    - The examples in `lead_rules` are real blocks that `parse_blocks` accepts, so what an agent is taught is exactly what the tool takes.
    - Out: text added to the card's system prompt.
 
 4. **Assign** — `core/server/src/runtime.rs` (`handle_reply`)
    - In: a lead's finished reply.
-   - Does: for each assign block whose target is one of the lead's own workers (matched by ID or name, ignoring case), records an assignment and sends the task to that worker, starting it if needed. All assignments in one reply start at once. A reply from a card that has a parent is never searched for blocks of either kind.
+   - Does: for each assign block whose target is one of the lead's own workers (matched by ID or name, ignoring case), when `session` is `fresh` (the default) resets the worker's chat session first (keeping its notes, plan and scripts on disk), then records an assignment and sends the task to that worker, starting it if needed. All assignments in one reply start at once. A reply from a card that has a parent is never searched for blocks of either kind.
    - Fails: an unknown target, a bad block, or a limit reached sends a `problem_message` to the lead.
 
 5. **Report** — `core/server/src/runtime.rs` (`handle_settled`)
@@ -52,3 +52,4 @@ A block is a fenced code block whose opening line is three backticks followed by
 - 2026-12-19 [must] A worker's reply is never searched for assign blocks, and text sent to a lead never contains a live block. Together these stop cards from triggering each other in a loop.
 - 2026-12-19 [active] The rules given to a lead show real, working blocks. An earlier version broke up the example so the rules held no live block; that guarded against nothing, since a system prompt is never searched, and it showed agents a form the tool would not accept.
 - 2026-12-19 [active] Each project has a cap on assignments per lead reply chain; see the card runtime.
+- 2026-12-19 [active] Worker assignments default to `session: fresh` (clearing the worker's chat while keeping its notes, plan and scripts on disk) to avoid context rot and token growth between unrelated sub-tasks. `Main` can pass `session: continue` for follow-ups on the same task.

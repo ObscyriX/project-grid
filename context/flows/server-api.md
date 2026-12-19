@@ -15,6 +15,7 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `GET /api/server` | `{"lan": bool, "port": n, "local_url": "...", "lan_urls": ["..."]}`: whether other devices on the network can reach the server, and the addresses to open. The addresses do not carry the token. |
 | `PUT /api/server` | Body `{"lan": bool}`. Switches network access on or off at once and remembers it for the next start. Returns the same shape as `GET`. |
 | `GET /api/limits/recommended` | `{"max_cards", "max_running"}` for this device |
+| `GET /api/system/resources` | Cross-platform (Windows & Linux) snapshot of this machine: `{"cpu_percent", "ram_used_bytes", "ram_total_bytes", "disk_used_bytes", "disk_total_bytes", "net_rx_bytes_per_sec", "net_tx_bytes_per_sec"}` |
 | `GET /api/fs?path=` | `{"path", "parent", "dirs": [names]}`; the home folder when no path is given |
 | `GET /api/projects` | `[{"id","name","group","running","cards":[{"id","name","parent","model","state"}]}]` |
 | `POST /api/projects` | Body `{"name","group"?,"working_dir"?,"git"?,"remote"?}`. Creates a project; `git` (default true) runs `git init`; `remote` sets the address. Returns the project. |
@@ -28,10 +29,10 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `PATCH /api/projects/{p}/cards/{c}` | Any of `name`, `model`, `tools`, `parent`, `working_dir`, `device`, `replace_system_prompt`. Returns the card. A `device` must be `local` or one of the project's devices (404 otherwise). Changing the device stops the card's agent first; it starts on the new device with the next message. |
 | `PUT .../cards/{c}/thinking` | Body `{"thinking": "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null}`. Sets the card's reasoning effort; null returns to the engine's default. Unknown words are 400. Returns `{"ok": true}`. |
 | `DELETE /api/projects/{p}/cards/{c}` | Stops the card and removes it. 204. Refused with 409 for the project's only card and for a card that has workers. |
-| `POST .../cards/{c}/start`, `/stop`, `/abort` | Returns the card's status. |
+| `POST .../cards/{c}/start`, `/stop`, `/abort`, `/new-session` | Returns the card's status. `/new-session` clears the chat session while keeping notes, plan and scripts on disk. |
 | `POST .../cards/{c}/message` | Body `{"text"}`. 202 once the message is accepted. |
 | `GET .../cards/{c}/status` | CardStatus |
-| `GET .../cards/{c}/events?since=n` | The logged events after number `n` |
+| `GET .../cards/{c}/events?since=n[&include_deltas=true|false]` | The logged events after number `n`. `include_deltas` defaults to `true`; when `false`, `thinking_delta` and `text_delta` events are omitted. |
 | `GET .../cards/{c}/files/{name}` | `{"text"}` for `prompt`, `notes`, `notes-detail` or `plan` |
 | `PUT .../cards/{c}/files/prompt` | Body `{"text"}`. Only the prompt can be written. |
 | `GET .../cards/{c}/system-prompt` | `{"text"}`: the whole prompt the agent is given |

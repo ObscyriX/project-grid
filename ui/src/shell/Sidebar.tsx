@@ -22,6 +22,7 @@ import {
 
 import { groupProjects } from '../state/groups'
 import { useApp } from '../state/store'
+import type { ProjectSummary } from '../api/types'
 
 type Props = {
   onNewProject: () => void
@@ -78,40 +79,52 @@ export function Sidebar({
             </Button>
           </div>
         ) : (
-          groups.map((group) => (
-            <Collapsible key={group.name ?? 'ungrouped'} defaultOpen>
-              <CollapsibleTrigger asChild>
-                <Button
-                  variant="ghost"
-                  className="mb-1 w-full justify-between px-2 text-xs font-medium text-muted-foreground"
-                >
-                  {group.name ?? 'Ungrouped'}
-                  <ChevronDown className="size-3.5" />
-                </Button>
-              </CollapsibleTrigger>
-              <CollapsibleContent className="space-y-1">
-                {group.projects.map((project) => (
+          groups.map((group) => {
+            const renderProject = (project: ProjectSummary) => (
+              <Button
+                key={project.id}
+                variant={project.id === openId ? 'secondary' : 'ghost'}
+                className="h-auto min-h-8 w-full justify-between px-2 py-1.5 text-left font-normal"
+                onClick={() => {
+                  void useApp.getState().openProject(project.id)
+                }}
+              >
+                <span className="truncate">
+                  {project.name}
+                </span>
+                {project.running && (
+                  <Badge variant="secondary">
+                    running
+                  </Badge>
+                )}
+              </Button>
+            )
+
+            // A group that holds only the project named after it needs no header.
+            const only = group.projects[0]
+            const redundantHeader =
+              group.name !== null &&
+              group.projects.length === 1 &&
+              only.name.trim().toLowerCase() === group.name.trim().toLowerCase()
+            if (redundantHeader) return renderProject(only)
+
+            return (
+              <Collapsible key={group.name ?? 'ungrouped'} defaultOpen>
+                <CollapsibleTrigger asChild>
                   <Button
-                    key={project.id}
-                    variant={project.id === openId ? 'secondary' : 'ghost'}
-                    className="h-auto min-h-8 w-full justify-between px-2 py-1.5 text-left font-normal"
-                    onClick={() => {
-                      void useApp.getState().openProject(project.id)
-                    }}
+                    variant="ghost"
+                    className="mb-1 w-full justify-between px-2 text-xs font-medium text-muted-foreground"
                   >
-                    <span className="truncate">
-                      {project.name}
-                    </span>
-                    {project.running && (
-                      <Badge variant="secondary">
-                        running
-                      </Badge>
-                    )}
+                    {group.name ?? 'Ungrouped'}
+                    <ChevronDown className="size-3.5" />
                   </Button>
-                ))}
-              </CollapsibleContent>
-            </Collapsible>
-          ))
+                </CollapsibleTrigger>
+                <CollapsibleContent className="space-y-1">
+                  {group.projects.map(renderProject)}
+                </CollapsibleContent>
+              </Collapsible>
+            )
+          })
         )}
       </nav>
       <Separator />

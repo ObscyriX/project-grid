@@ -15,9 +15,7 @@ use aic_coord::{problem_message, report_message, Block, WorkerInfo};
 use aic_debug::{DebugLog, Direction, Entry, Level};
 use aic_host::{Host, HostCommand, LocalHost, Os, SshHost, SshTarget};
 use aic_pi::PiEngine;
-use aic_store::{
-    is_thinking_level, parse_plan, Card, CardFile, Device, NewCard, Project, Store,
-};
+use aic_store::{is_thinking_level, parse_plan, Card, CardFile, Device, NewCard, Project, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc::UnboundedReceiver, Mutex as AsyncMutex};
@@ -377,6 +375,9 @@ struct CardData {
     restart_generation: u64,
     pending_drop_restart: bool,
     chain_count: u32,
+    /// How many fresh sessions were started for the card. The session ID gets
+    /// a suffix from it, so a new session does not continue the old chat.
+    session_generation: u64,
     last_plan: Option<String>,
     paths: Option<ResolvedPaths>,
     open_assignments: Vec<u64>,
@@ -553,6 +554,12 @@ impl Runtime {
         self.inner.restart_card(project, card).await
     }
 
+    /// Stops the card if it is running, then starts it on a fresh chat session;
+    /// its notes, plan and scripts stay on disk.
+    pub async fn new_session(&self, project: &str, card: &str) -> Result<(), RuntimeError> {
+        self.inner.new_session(project, card).await
+    }
+
     /// Stops every card of a project, for example before the project is pulled or removed.
     pub async fn stop_project(&self, project: &str) {
         let cards = self
@@ -719,6 +726,7 @@ impl RuntimeInner {
                 restart_generation: 0,
                 pending_drop_restart: false,
                 chain_count: 0,
+                session_generation: 0,
                 last_plan: None,
                 paths: None,
                 open_assignments: Vec::new(),
@@ -825,10 +833,18 @@ impl RuntimeInner {
                 .host
                 .clone()
                 .map(|host| Arc::new(HostWrapper(host)) as Arc<dyn CommandWrapper>);
+            let session_id = {
+                let data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
+                if data.session_generation == 0 {
+                    card_data.id.clone()
+                } else {
+                    format!("{}-{}", card_data.id, data.session_generation)
+                }
+            };
             let spec = AgentSpec {
                 engine_command,
                 working_dir: paths.working_dir.clone(),
-                session_id: card_data.id.clone(),
+                session_id,
                 session_dir: paths.chat_dir.clone(),
                 model: card_data.model.clone(),
                 tools: card_data.tools.clone(),
@@ -934,6 +950,16 @@ impl RuntimeInner {
     async fn stop_card(self: &Arc<Self>, project: &str, card: &str) -> Result<(), RuntimeError> {
         let slot = self.slot_for(project, card)?;
         let _lifecycle = slot.lifecycle.lock().await;
+        self.stop_locked(&slot, project, card).await
+    }
+
+    /// Stops the card while its lifecycle lock is already held.
+    async fn stop_locked(
+        self: &Arc<Self>,
+        slot: &Arc<CardSlot>,
+        project: &str,
+        card: &str,
+    ) -> Result<(), RuntimeError> {
         if !slot
             .data
             .lock()
@@ -995,6 +1021,30 @@ impl RuntimeInner {
             }
             self.set_state(&slot, CardState::Stopped, None);
         }
+        Ok(())
+    }
+
+    /// Stops the card if it is running, then starts it on a fresh chat session:
+    /// a new session ID, so the old chat is not continued. Its notes, detailed
+    /// notes, plan and scripts stay on disk.
+    async fn new_session(self: &Arc<Self>, project: &str, card: &str) -> Result<(), RuntimeError> {
+        let slot = self.slot_for(project, card)?;
+        let _lifecycle = slot.lifecycle.lock().await;
+        self.stop_locked(&slot, project, card).await?;
+        {
+            let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
+            data.session_generation = data.session_generation.saturating_add(1);
+            data.status.last_reply = None;
+            data.status.last_error = None;
+            data.status.action = None;
+            data.status.running_tools.clear();
+            data.pending_restart = false;
+        }
+        // A task the card was working on does not survive its session, so it is
+        // failed here, before a new task could be recorded against the worker.
+        self.fail_worker_assignments(&slot, "its session was reset")
+            .await;
+        self.start_locked(project, card, slot.clone()).await?;
         Ok(())
     }
 
@@ -1815,7 +1865,7 @@ impl RuntimeInner {
                         )
                         .await;
                 }
-                Ok(Block::Assign { to, task }) => {
+                Ok(Block::Assign { to, session, task }) => {
                     let worker = project.cards.iter().find(|worker| {
                         worker.parent.as_deref() == Some(lead.id.as_str())
                             && (worker.id.eq_ignore_ascii_case(&to)
@@ -1861,6 +1911,30 @@ impl RuntimeInner {
                             )
                             .await;
                         continue;
+                    }
+                    // A fresh assignment starts the worker's chat over; its
+                    // notes, plan and scripts stay on disk.
+                    if session == "fresh" {
+                        if let Err(error) = self.new_session(&slot.project, &worker.id).await {
+                            {
+                                let mut data =
+                                    slot.data.lock().unwrap_or_else(|error| error.into_inner());
+                                data.chain_count = data.chain_count.saturating_sub(1);
+                            }
+                            let message = format!(
+                                "could not reset the session of '{}': {error}",
+                                worker.name
+                            );
+                            self.debug_handoff_rejected(&slot, &to, &message);
+                            let _ = self
+                                .send_internal(
+                                    &slot.project,
+                                    &slot.card,
+                                    &problem_message(&message),
+                                )
+                                .await;
+                            continue;
+                        }
                     }
                     let assignment = self.add_assignment(&slot, &worker, task.clone());
                     let worker_slot = match self.slot_for(&slot.project, &worker.id) {

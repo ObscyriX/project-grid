@@ -1,8 +1,21 @@
 import { useState } from 'react'
-import { FlaskConical, Laptop, Loader2, Plus, Trash2 } from 'lucide-react'
+import {
+  ChevronDown,
+  FileKey2,
+  FlaskConical,
+  Laptop,
+  Loader2,
+  Plus,
+  Trash2,
+} from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import {
   Dialog,
   DialogContent,
@@ -28,6 +41,16 @@ type Props = {
   onOpenChange: (open: boolean) => void
 }
 
+/** The sample shown in the collapsible SSH hint. */
+const SSH_CONFIG_HINT = `# ~/.ssh/config
+Host build-box
+  User dev
+  Port 2222
+  IdentityFile ~/.ssh/id_ed25519
+
+# aic connects with BatchMode=yes, so login must never ask:
+# the key above (or an ssh-agent entry) has to work without a password.`
+
 type CheckState =
   | { state: 'checking' }
   | { state: 'done'; result: DeviceCheck }
@@ -42,6 +65,7 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
   const [checks, setChecks] = useState<Record<string, CheckState>>({})
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const [hintOpen, setHintOpen] = useState(false)
   const devices = detail?.project.devices ?? []
 
   const test = async (id: string) => {
@@ -132,10 +156,33 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
             Choose where this project's cards can run and verify each engine.
           </DialogDescription>
         </DialogHeader>
-        <p className="text-sm text-muted-foreground">
-          Nothing is installed remotely: the engine must already be there, and SSH must log in
-          without asking.
-        </p>
+        <div className="space-y-2">
+          <p className="text-sm text-muted-foreground">
+            Nothing is installed remotely: the engine must already be there, and
+            SSH uses passwordless key auth (<code className="font-mono">BatchMode=yes</code>) —
+            no password is stored.
+          </p>
+          <Collapsible open={hintOpen} onOpenChange={setHintOpen}>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-auto gap-2 px-2 text-xs text-muted-foreground"
+              >
+                <FileKey2 />
+                Sample ~/.ssh/config
+                <ChevronDown
+                  className={hintOpen ? 'size-3.5 rotate-180' : 'size-3.5'}
+                />
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <pre className="overflow-x-auto rounded-lg border bg-muted/30 p-3 font-mono text-xs text-muted-foreground">
+                {SSH_CONFIG_HINT}
+              </pre>
+            </CollapsibleContent>
+          </Collapsible>
+        </div>
         <div className="space-y-2">
           {[
             {

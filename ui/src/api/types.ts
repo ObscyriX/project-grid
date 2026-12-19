@@ -188,4 +188,15 @@ export interface ServerInfo {
   lan_urls: string[]
 }
 
+/** One snapshot of the machine's resource use, from `GET /api/system/resources`. */
+export interface SystemResources {
+  cpu_percent: number
+  ram_used_bytes: number
+  ram_total_bytes: number
+  disk_used_bytes: number
+  disk_total_bytes: number
+  net_rx_bytes_per_sec: number
+  net_tx_bytes_per_sec: number
+}
+
 export type CardFileName = 'prompt' | 'notes' | 'notes-detail' | 'plan'

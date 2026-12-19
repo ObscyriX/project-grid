@@ -11,7 +11,9 @@ import { useApp } from '../state/store'
 import { Board } from '../cards/Board'
 import { DevicesDialog } from './DevicesDialog'
 import { GitPanel } from './GitPanel'
+import { MainChatDrawer } from './MainChatDrawer'
 import { ProjectDialog } from './ProjectDialog'
+import { ResourceBar } from './ResourceBar'
 import { SettingsDialog } from './SettingsDialog'
 import { ServerDialog } from './ServerDialog'
 import { Sidebar } from './Sidebar'
@@ -70,48 +72,52 @@ export default function App() {
 
   return (
     <TooltipProvider>
-      <div className="flex h-screen min-h-0 w-full max-w-full overflow-hidden bg-background text-foreground">
-        <Sidebar
-          onNewProject={() => setProjectDialog(true)}
-          onSettings={() => setSettingsDialog(true)}
-          onDevices={() => setDevicesOpen(true)}
-          onNetwork={() => setNetworkOpen(true)}
-        />
-        <main className="flex min-w-0 flex-1 flex-col">
-          {hasConnected && !connected && (
-            <div className="border-b px-4 py-1 text-right text-xs text-muted-foreground">
-              Reconnecting…
-            </div>
-          )}
-          {error && (
-            <div className="border-b p-3">
-              <Alert variant="destructive">
-                <AlertCircle />
-                <AlertTitle>
-                  Cannot reach the server
-                </AlertTitle>
-                <AlertDescription className="flex items-center justify-between gap-3">
-                  <span>
-                    {error}
-                  </span>
-                  <Button size="sm" variant="outline" onClick={() => void useApp.getState().init(api)}>
-                    <RotateCw /> Retry
-                  </Button>
-                </AlertDescription>
-              </Alert>
-            </div>
-          )}
-          {!ready ? (
-            <div className="grid flex-1 place-items-center">
-              <div className="w-80 space-y-3">
-                <Skeleton className="h-5 w-1/2" />
-                <Skeleton className="h-44" />
+      <div className="flex h-screen min-h-0 w-full max-w-full flex-col overflow-hidden bg-background text-foreground">
+        <div className="flex min-h-0 min-w-0 flex-1">
+          <Sidebar
+            onNewProject={() => setProjectDialog(true)}
+            onSettings={() => setSettingsDialog(true)}
+            onDevices={() => setDevicesOpen(true)}
+            onNetwork={() => setNetworkOpen(true)}
+          />
+          <main className="flex min-w-0 flex-1 flex-col">
+            {hasConnected && !connected && (
+              <div className="border-b px-4 py-1 text-right text-xs text-muted-foreground">
+                Reconnecting…
               </div>
-            </div>
-          ) : (
-            <Board onNewProject={() => setProjectDialog(true)} onGit={() => setGitOpen(true)} />
-          )}
-        </main>
+            )}
+            {error && (
+              <div className="border-b p-3">
+                <Alert variant="destructive">
+                  <AlertCircle />
+                  <AlertTitle>
+                    Cannot reach the server
+                  </AlertTitle>
+                  <AlertDescription className="flex items-center justify-between gap-3">
+                    <span>
+                      {error}
+                    </span>
+                    <Button size="sm" variant="outline" onClick={() => void useApp.getState().init(api)}>
+                      <RotateCw /> Retry
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              </div>
+            )}
+            {!ready ? (
+              <div className="grid flex-1 place-items-center">
+                <div className="w-80 space-y-3">
+                  <Skeleton className="h-5 w-1/2" />
+                  <Skeleton className="h-44" />
+                </div>
+              </div>
+            ) : (
+              <Board onNewProject={() => setProjectDialog(true)} onGit={() => setGitOpen(true)} />
+            )}
+          </main>
+          <MainChatDrawer />
+        </div>
+        <ResourceBar />
       </div>
       <ProjectDialog open={projectDialog} onOpenChange={setProjectDialog} />
       <SettingsDialog open={settingsDialog} onOpenChange={setSettingsDialog} />

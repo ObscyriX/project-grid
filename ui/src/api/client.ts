@@ -15,6 +15,7 @@ import type {
   Script,
   ServerInfo,
   StoredEvent,
+  SystemResources,
 } from './types'
 
 /** A call the server refused. `status` is the HTTP status; `message` is the server's `error` text. */
@@ -48,6 +49,8 @@ export interface Api {
   setLan(lan: boolean): Promise<ServerInfo>
   recommendedLimits(): Promise<Limits>
   listFolders(path?: string): Promise<FolderListing>
+  /** One snapshot of the machine's CPU, RAM, disk and network use. */
+  systemResources(): Promise<SystemResources>
 
   projects(): Promise<ProjectSummary[]>
   createProject(body: NewProject): Promise<Project>
@@ -67,9 +70,12 @@ export interface Api {
   startCard(project: string, card: string): Promise<CardStatus>
   stopCard(project: string, card: string): Promise<CardStatus>
   abortCard(project: string, card: string): Promise<CardStatus>
+  /** Stops the card and starts it on a fresh chat session; its notes, plan and scripts stay. */
+  newSession(project: string, card: string): Promise<CardStatus>
   sendMessage(project: string, card: string, text: string): Promise<void>
   status(project: string, card: string): Promise<CardStatus>
-  events(project: string, card: string, since: number): Promise<StoredEvent[]>
+  /** The logged events after number `since`. `includeDeltas` omits the streaming deltas when false. */
+  events(project: string, card: string, since: number, includeDeltas?: boolean): Promise<StoredEvent[]>
 
   cardFile(project: string, card: string, name: CardFileName): Promise<string>
   setPrompt(project: string, card: string, text: string): Promise<void>
@@ -186,6 +192,7 @@ export function createApi(_options: ApiOptions): Api {
     setLan: (lan) => send<ServerInfo>('/api/server', 'PUT', { lan }),
     recommendedLimits: () => get<Limits>('/api/limits/recommended'),
     listFolders: (path) => get<FolderListing>(path === undefined ? '/api/fs' : `/api/fs?path=${encodeURIComponent(path)}`),
+    systemResources: () => get<SystemResources>('/api/system/resources'),
 
     projects: () => get<ProjectSummary[]>('/api/projects'),
     createProject: (body) => send<Project>('/api/projects', 'POST', body),
@@ -205,10 +212,14 @@ export function createApi(_options: ApiOptions): Api {
     startCard: (project, card) => send<CardStatus>(`${cardPath(project, card)}/start`, 'POST'),
     stopCard: (project, card) => send<CardStatus>(`${cardPath(project, card)}/stop`, 'POST'),
     abortCard: (project, card) => send<CardStatus>(`${cardPath(project, card)}/abort`, 'POST'),
+    newSession: (project, card) => send<CardStatus>(`${cardPath(project, card)}/new-session`, 'POST'),
     sendMessage: (project, card, text) => send<void>(`${cardPath(project, card)}/message`, 'POST', { text }),
     status: (project, card) => get<CardStatus>(`${cardPath(project, card)}/status`),
-    events: (project, card, since) =>
-      get<StoredEvent[]>(`${cardPath(project, card)}/events?since=${encodeURIComponent(String(since))}`),
+    events: (project, card, since, includeDeltas) => {
+      let path = `${cardPath(project, card)}/events?since=${encodeURIComponent(String(since))}`
+      if (includeDeltas !== undefined) path += `&include_deltas=${includeDeltas}`
+      return get<StoredEvent[]>(path)
+    },
 
     cardFile: (project, card, name) => {
       return get<{ text: string }>(`${cardPath(project, card)}/files/${part(name)}`).then((answer) => answer.text)

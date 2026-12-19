@@ -33,8 +33,8 @@ Besides the agent's own events, the runtime writes three of its own into a card'
    - Does: starts the card first when it is not running, then sends the text. A message sent during a run is handled after it. A human message resets the count used by step 6's cap.
    - Fails: as step 1; `Agent` when the agent refuses.
 
-4. **Abort, stop, restart** — (`Runtime::abort`, `stop_card`, `restart_card`, `shutdown`)
-   - Does: abort ends the run in progress, drops its queued follow-ups, and leaves the agent running. Stop ends the agent's process and is not a failure. Restart is stop then start, on the same session. Shutdown stops every card.
+4. **Abort, stop, restart, new session** — (`Runtime::abort`, `stop_card`, `restart_card`, `new_session`, `shutdown`)
+   - Does: abort ends the run in progress, drops its queued follow-ups, and leaves the agent running. Stop ends the agent's process and is not a failure. Restart is stop then start, on the same session. `new_session` stops the card if running, starts a fresh chat session (keeping notes, plan and scripts on disk), writes a `state` event, and clears `last_reply`/`last_error`. Shutdown stops every card.
 
 5. **Refresh the plan** — (`refresh_plan`)
    - In: a tool call finishing, or a run settling.
@@ -115,3 +115,4 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 - 2026-12-19 [active] An agent on another device that ends unexpectedly is restarted on the same session, up to three times, after 2, 5 and 10 seconds. The human asked for this because a dropped SSH connection should not need a click to recover.
 - 2026-12-19 [active] Any unexpected end on another device is treated as a drop. The runtime does not try to tell a lost connection from a crash of the agent there; the cap on tries is what stops a loop.
 - 2026-12-19 [active] A human message to a card that is running is queued behind the run, not used to interrupt it. Abort is the way to interrupt.
+- 2026-12-19 [active] `new_session` clears chat history (and starts a fresh session ID/file) while leaving the card's notes, detailed notes, plan and scripts untouched on disk.

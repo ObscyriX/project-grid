@@ -19,14 +19,14 @@ Add `--json` to any command to get exactly one JSON value on stdout. Use it when
 
 | Command | What it does | With `--json` |
 |---|---|---|
-| `aic projects` | Lists projects | The project list; use each `id` |
+| `aic projects` | Lists projects | The project list; each has `id`, `running`, and nested `cards` |
 | `aic cards <project>` | Lists a project's cards | `[{"id","name","parent","model","state","action"}]` |
 | `aic send <project> <card> "<message>"` | Gives the card a message and returns at once | `{"ok": true}` |
-| `aic send <project> <card> "<message>" --wait` | Sends, waits for the card to finish that run, prints its reply | `{"reply","state","seq","error"}`; `error` is null unless the model call failed |
-| `aic status <project> <card>` | What the card is doing now, its cost, its plan | The status with a `plan` list |
+| `aic send <project> <card> "<message>" --wait` | Sends, waits for the card to finish that run, prints its reply | `{"reply","state","seq","error"}`; `seq` is the `run_settled` event (so `read --since <seq>` may still include the trailing `state: idle` event); `error` is null unless the model call failed |
+| `aic status <project> <card>` | What the card is doing now, its cost, its plan | The status (`last_seq`, `last_error`, etc.) with a `plan` list |
 | `aic read <project> <card>` | The card's last reply | `{"reply"}` |
-| `aic read <project> <card> --since N` | Every logged event after number N | The events |
-| `aic stop <project> <card>` | Ends the run in progress; the agent stays ready for another task | The status |
+| `aic read <project> <card> --since N` | Logged events after number N (omits `thinking_delta`/`text_delta`; add `--include-deltas` for raw chunks) | The events |
+| `aic stop <project> <card>` | Ends the run in progress and waits briefly for it to settle; the agent stays ready for another task | The status |
 
 `<project>` and `<card>` are the `id` values from `aic projects` and `aic cards`, not the display names.
 
@@ -62,6 +62,8 @@ A card with no parent can be a lead that passes tasks to worker cards. `--wait` 
 | 3 | The server cannot be reached | Tell the user; do not retry in a loop |
 | 4 | `--wait` ran out of time | The card is still working; check `aic status` |
 | 5 | The card's model call failed during a `--wait`; the provider's words are on stderr and in `error` of the JSON | Tell the user. The card itself is fine, but its model is not answering (a wrong model name, no access, a gateway fault). Do not resend in a loop |
+
+When `--json` is passed and a command fails, the error is printed to stderr as `{"error": "<text>"}`.
 
 ## Care
 

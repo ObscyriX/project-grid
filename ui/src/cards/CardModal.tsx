@@ -1,18 +1,22 @@
+import { useState } from 'react'
 import {
   Bot,
   Cpu,
   FileText,
+  MessageSquarePlus,
   Play,
   Settings,
   Square,
   Trash2,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
@@ -29,8 +33,10 @@ import {
 } from '@/components/ui/tooltip'
 
 import type { Card as CardData, CardState, CardStatus } from '../api/types'
+import { emptyCardView } from '../state/events'
 import { modelLabel } from '../state/models'
 import { thinkingLabel } from '../state/thinking'
+import { useApp } from '../state/store'
 import { CardChat } from '../chat/CardChat'
 import { ActivityPanel } from './ActivityPanel'
 import { PlanPanel } from './PlanPanel'
@@ -70,6 +76,46 @@ export function CardModal({
   onRemove,
 }: Props) {
   const canStart = state === 'stopped' || state === 'failed'
+  const api = useApp((state) => state.api)
+  const projectId = useApp((state) => state.detail?.project.id)
+  const [confirmNew, setConfirmNew] = useState(false)
+  const [sessionBusy, setSessionBusy] = useState(false)
+
+  const startNewSession = async () => {
+    if (!api || !projectId) return
+    setSessionBusy(true)
+    try {
+      await api.newSession(projectId, card.id)
+      // The chat is cleared; the plan, the assignments, the cost and the event
+      // number stay, so later events still fold in and nothing older is fetched again.
+      useApp.setState((current) => ({
+        views: {
+          ...current.views,
+          [card.id]: {
+            ...(current.views[card.id] ?? emptyCardView()),
+            items: [],
+            running: false,
+            waiting: false,
+            run_started_ms: null,
+            last_error: null,
+          },
+        },
+      }))
+      await useApp.getState().refreshDetail()
+    } catch (caught) {
+      toast.error(
+        caught instanceof Error ? caught.message : 'Could not start a new session',
+      )
+    } finally {
+      setSessionBusy(false)
+      setConfirmNew(false)
+    }
+  }
+
+  const askNewSession = () => {
+    if (state === 'running') setConfirmNew(true)
+    else void startNewSession()
+  }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -132,6 +178,15 @@ export function CardModal({
               {(status?.input_tokens ?? 0) + (status?.output_tokens ?? 0)} tokens
             </span>
             <div className="ml-auto flex items-center gap-1">
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={busy || sessionBusy}
+                onClick={askNewSession}
+              >
+                <MessageSquarePlus />
+                New session
+              </Button>
               {canStart && (
                 <Button
                   size="xs"
@@ -201,6 +256,40 @@ export function CardModal({
             <ScriptsPanel cardId={card.id} />
           </aside>
         </div>
+        <Dialog
+          open={confirmNew}
+          onOpenChange={(open) => {
+            if (!open && !sessionBusy) setConfirmNew(false)
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>
+                Start a new session?
+              </DialogTitle>
+              <DialogDescription>
+                {state === 'running'
+                  ? 'The run in progress is stopped and the chat is cleared. The notes, the plan and the scripts stay on disk.'
+                  : 'The chat is cleared. The notes, the plan and the scripts stay on disk.'}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button
+                variant="outline"
+                disabled={sessionBusy}
+                onClick={() => setConfirmNew(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                disabled={sessionBusy}
+                onClick={() => void startNewSession()}
+              >
+                New session
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </DialogContent>
     </Dialog>
   )

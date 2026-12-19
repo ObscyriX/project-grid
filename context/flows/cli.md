@@ -19,20 +19,20 @@ Exit codes: 0 done; 1 the server refused (its error text goes to stderr); 2 wron
 
    | Command | Does | With `--json` |
    |---|---|---|
-   | `aic projects` | One line per project: ID, name, group, number of cards | The server's project list |
+   | `aic projects` | Header + one line per project: ID, name, group, card count, running state | The server's project list (includes `running` and nested `cards`) |
    | `aic cards <project>` | One line per card: ID, name, state, what it is doing | `[{"id","name","parent","model","state","action"}]` |
    | `aic send <project> <card> <message>` | Gives the card the message | `{"ok": true}` |
-   | `aic send ... --wait [--timeout SECONDS]` | As above, then waits until that run settles or the card stops or fails, and prints the card's last reply | `{"reply","state","seq"}` |
-   | `aic status <project> <card>` | State, action, cost, tokens, running tool calls and plan items | The card's status with a `plan` list added |
-   | `aic read <project> <card>` | The card's last reply | `{"reply"}` |
-   | `aic read ... --since N` | One line per logged event after number N | The events |
-   | `aic stop <project> <card>` | Ends the run in progress; the agent stays running | The card's status |
+   | `aic send ... --wait [--timeout SECONDS]` | As above, then waits until that run settles or the card stops or fails, and prints the card's last reply | `{"reply","state","seq","error"}` (`seq` is the `run_settled` event) |
+   | `aic status <project> <card>` | State, action, cost, tokens, running tool calls (`-` when empty) and plan items | The card's status (`last_seq`, `last_error`, etc.) with a `plan` list added |
+   | `aic read <project> <card>` | The card's last reply (`(no reply)` when empty) | `{"reply"}` |
+   | `aic read ... --since N [--include-deltas]` | One line per logged event after number N (omits `thinking_delta` and `text_delta` unless `--include-deltas` is given) | The events |
+   | `aic stop <project> <card>` | Ends the run in progress; waits briefly for `run_settled` (up to 5 s) so the returned state is settled; the agent stays running | The card's status |
 
    - `--wait` notes the card's last event number before sending, then reads the events after it every 200 ms until one is `run_settled`, or a `state` of `stopped` or `failed`. The reply is the text of the last `assistant_message` among them. The default time limit is 600 seconds.
    - When the run a `--wait` is waiting for has a `model_error` event, the model call failed: the error text goes to stderr as `aic: the model call failed: <text>`, the exit code is 5, and with `--json` the answer is `{"reply", "state", "seq", "error"}`, where `reply` is `null` unless some text arrived first. Without a failure, `error` is `null`.
    - `aic status` shows the card's last model error on a line of its own when there is one.
    - `aic --help` (or `-h`) prints every command with its arguments, every option, and the three ways the server is found, and exits 0 without contacting a server.
-   - Fails: exit 1 with the server's error; exit 2 with a usage line for an unknown command or missing argument; exit 3 when the connection fails; exit 4 on a `--wait` timeout.
+   - Fails: exit 1 with the server's error; exit 2 with a usage line for an unknown command or missing argument; exit 3 when no server is found or the connection fails; exit 4 on a `--wait` timeout. When `--json` is set, errors are printed to stderr as `{"error": "<text>"}`.
 
 The same commands are described for a calling agent in `skills/aic/SKILL.md`. When a command, option or exit code here changes, that file changes with it.
 
@@ -44,4 +44,6 @@ The same commands are described for a calling agent in `skills/aic/SKILL.md`. Wh
 
 - 2026-12-19 [active] The command line is the way in for other tools in version 1. An MCP server would be another thin client of the same API.
 - 2026-12-19 [active] A failed model call has its own exit code. A script or another agent that waits for a card must be able to tell "the card answered nothing" from "the model was never reached".
-- 2026-12-19 [active] `aic stop` ends the run, not the agent's process, because a caller that stops a task usually wants to give the card another one.
+- 2026-12-19 [active] `aic read --since` omits `thinking_delta` and `text_delta` by default (pass `--include-deltas` for raw chunks), so calling agents are not flooded by hundreds of per-token events.
+- 2026-12-19 [active] `aic stop` waits up to 5 seconds for `run_settled` before returning status so callers immediately see `idle` rather than a transient `running`.
+- 2026-12-19 [active] `find_server` must exit with code 3 when `server.json` is not found (currently a bug exits 1).

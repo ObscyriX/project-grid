@@ -74,6 +74,42 @@ describe('createApi', () => {
     expect(calls[1].body).toEqual({ text: 'hello' })
   })
 
+  it('starts a fresh session for a card', async () => {
+    const { api: client, calls } = api([{ body: { state: 'idle', last_seq: 4 } }])
+    expect(await client.newSession('demo', 'main')).toEqual({ state: 'idle', last_seq: 4 })
+    expect(calls[0]).toMatchObject({
+      url: 'http://core:8787/api/projects/demo/cards/main/new-session',
+      method: 'POST',
+    })
+  })
+
+  it('reads the machine resource snapshot', async () => {
+    const resources = {
+      cpu_percent: 12.5,
+      ram_used_bytes: 8_589_934_592,
+      ram_total_bytes: 17_179_869_184,
+      disk_used_bytes: 100,
+      disk_total_bytes: 200,
+      net_rx_bytes_per_sec: 1024,
+      net_tx_bytes_per_sec: 512,
+    }
+    const { api: client, calls } = api([{ body: resources }])
+    expect(await client.systemResources()).toEqual(resources)
+    expect(calls[0]).toMatchObject({ url: 'http://core:8787/api/system/resources', method: 'GET' })
+  })
+
+  it('asks for streaming deltas only when told to', async () => {
+    const { api: client, calls } = api([{ body: [] }, { body: [] }, { body: [] }])
+    await client.events('demo', 'main', 5)
+    await client.events('demo', 'main', 5, true)
+    await client.events('demo', 'main', 5, false)
+    expect(calls.map((c) => c.url.replace('http://core:8787', ''))).toEqual([
+      '/api/projects/demo/cards/main/events?since=5',
+      '/api/projects/demo/cards/main/events?since=5&include_deltas=true',
+      '/api/projects/demo/cards/main/events?since=5&include_deltas=false',
+    ])
+  })
+
   it('unwraps text, hashes and lists', async () => {
     const { api: client, calls } = api([
       { body: { text: 'Be brief.' } },
