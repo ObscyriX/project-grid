@@ -36,6 +36,7 @@ fn fake(scenario: &str) -> LaunchCommand {
         session_dir: dir,
         model: None,
         tools: None,
+        thinking: None,
         system_prompt_file: None,
         replace_system_prompt: false,
         skill_dirs: Vec::new(),

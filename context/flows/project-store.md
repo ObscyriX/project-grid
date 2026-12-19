@@ -29,8 +29,8 @@
    - Does: lists every folder holding a readable `project.json`, sorted by name without regard to case; folders without one are skipped. Saving writes the whole file.
    - Fails: `NotFound` for an unknown project.
 
-3. **Cards** — (`add_card`, `update_card`, `remove_card`)
-   - Does: a new card's ID is the slug of its name; it gets engine `pi`, device `local` and its folder. Updating replaces the card with the same ID. Removing takes the card out of the project and leaves its folders on disk, so a card added later under the same name picks up the old chat and notes.
+3. **Cards** — (`add_card`, `update_card`, `remove_card`, `is_thinking_level`)
+   - Does: a new card's ID is the slug of its name; it gets engine `pi`, device `local`, `thinking: null` (the engine's default) and its folder. Updating replaces the card with the same ID. Removing takes the card out of the project and leaves its folders on disk, so a card added later under the same name picks up the old chat and notes. `thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or null, and `is_thinking_level` says whether a word is one of them.
    - Fails: `Invalid` for an empty ID; `NameTaken` for an ID in use; `NotFound` for an unknown parent or card; `LimitReached` when the project already has `max_cards` cards; `InUse` when removing the project's only card, or a card that other cards have as their parent.
 
 4. **Card files** — (`read_card_file`, `write_card_file`, `card_file_path`)
@@ -57,7 +57,7 @@
 
 ## Tests
 
-- `core/store/tests/store.rs`: every step above, including numbering after a restart, limits, skipped folders, and what import leaves out.
+- `core/store/tests/store.rs`: every step above, including numbering after a restart, limits, skipped folders, the thinking field round-tripping, and what import leaves out.
 
 ## Decisions
 

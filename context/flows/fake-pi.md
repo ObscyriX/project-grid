@@ -28,11 +28,12 @@ Everything here is written from Pi's docs ([RPC mode](https://docs.pi.dev/latest
      - `get_state`: answers with `isStreaming`, `sessionId`, `messageCount` and `model`.
      - `get_available_models`: answers with two made-up models.
      - `set_model`: succeeds for those two models.
+     - `set_thinking_level`: succeeds for `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, and rejects any other level.
      - `prompt` while idle: answers `{"disposition":"started"}`, then starts step 4. A `streamingBehavior` field is accepted and ignored.
      - `prompt` during a run with `streamingBehavior` set: answers `{"disposition":"queued"}` and keeps the message. When the run reaches its `agent_end`, the next queued message starts a new run (`agent_start` onward) and `agent_settled` is written once, after the last run.
      - `abort`: stops a run in progress (step 5) and drops queued messages, then answers success. Answers success at once when idle.
    - Out: exactly one `response` record per command.
-   - Fails: `prompt` during a run with no `streamingBehavior`, `set_model` with an unknown model, and any other command type each get `success: false` with an `error` text.
+   - Fails: `prompt` during a run with no `streamingBehavior`, `set_model` with an unknown model, `set_thinking_level` with an unknown level, and any other command type each get `success: false` with an `error` text.
 
 4. **Play the scenario** — `core/pi/src/bin/fake-pi.rs` (`play`)
    - In: the scenario name and the prompt text.
@@ -59,7 +60,7 @@ Everything here is written from Pi's docs ([RPC mode](https://docs.pi.dev/latest
 
 ## Tests
 
-- `core/pi/tests/fake_pi.rs`: starts the fake and checks, per scenario, the order and `type` of the records it writes; that `id` is copied to the response; the error answers in steps 2 and 3; that `abort` ends a `slow` run with `aborted: true`; the exit codes for closed stdin, a bad scenario name and `crash`; that `silent` answers nothing and outlives its stdin closing; `echo`; the scenario taken from `--model`; a prompt queued during a run; abort dropping the queue; a failed model call that leaves the process running; a retry that succeeds; and a silent start that can be aborted.
+- `core/pi/tests/fake_pi.rs`: starts the fake and checks, per scenario, the order and `type` of the records it writes; that `id` is copied to the response; the error answers in steps 2 and 3; that `set_thinking_level` accepts the levels and rejects others; that `abort` ends a `slow` run with `aborted: true`; the exit codes for closed stdin, a bad scenario name and `crash`; that `silent` answers nothing and outlives its stdin closing; `echo`; the scenario taken from `--model`; a prompt queued during a run; abort dropping the queue; a failed model call that leaves the process running; a retry that succeeds; and a silent start that can be aborted.
 
 ## Decisions
 

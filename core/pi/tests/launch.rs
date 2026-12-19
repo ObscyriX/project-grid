@@ -10,11 +10,27 @@ fn minimal() -> SessionSpec {
         session_dir: PathBuf::from("chats"),
         model: None,
         tools: None,
+        thinking: None,
         system_prompt_file: None,
         replace_system_prompt: false,
         skill_dirs: Vec::new(),
         env: Vec::new(),
     }
+}
+
+#[test]
+fn thinking_adds_the_flag_and_no_thinking_leaves_it_out() {
+    let mut spec = minimal();
+    spec.thinking = Some("xhigh".to_string());
+    let cmd = build_command(&spec).unwrap();
+    assert!(cmd
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--thinking", "xhigh"]));
+    assert!(!build_command(&minimal())
+        .unwrap()
+        .args
+        .contains(&"--thinking".to_string()));
 }
 
 #[test]
@@ -56,6 +72,7 @@ fn full_spec_adds_each_option_in_order() {
     spec.pi_command = vec!["cmd".into(), "/c".into(), "pi".into()];
     spec.model = Some("gateway/model-x".into());
     spec.tools = Some(vec!["read".into(), "bash".into()]);
+    spec.thinking = Some("high".into());
     spec.system_prompt_file = Some(PathBuf::from("prompt.md"));
     spec.skill_dirs = vec![PathBuf::from("scripts-a"), PathBuf::from("scripts-b")];
     spec.env = vec![("KEY".into(), "value".into())];
@@ -77,6 +94,8 @@ fn full_spec_adds_each_option_in_order() {
             "gateway/model-x",
             "--tools",
             "read,bash",
+            "--thinking",
+            "high",
             "--append-system-prompt",
             "prompt.md",
             "--skill",

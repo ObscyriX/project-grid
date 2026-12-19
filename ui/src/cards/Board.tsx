@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { GitBranch, Loader2, Plus, RotateCcw } from 'lucide-react'
+import { GitBranch, Loader2, Maximize2, Plus, RotateCcw } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -22,7 +22,8 @@ import {
 } from '@/components/ui/select'
 
 import { useApp } from '../state/store'
-import { panBy, resetView, zoomAt, type Viewport } from '../state/viewport'
+import { fitView, panBy, resetView, zoomAt, type Viewport } from '../state/viewport'
+import { clearViewport, loadViewport, saveViewport } from '../state/viewportStore'
 import { Card } from './Card'
 
 type Props = {
@@ -33,32 +34,57 @@ type Props = {
 export function Board({ onNewProject, onGit }: Props) {
   const api = useApp((state) => state.api)
   const detail = useApp((state) => state.detail)
+  const projectId = detail?.project.id ?? null
   const [addOpen, setAddOpen] = useState(false)
   const [name, setName] = useState('')
   const [parent, setParent] = useState('')
   const [device, setDevice] = useState('local')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [view, setView] = useState<Viewport>(resetView)
+  const [viewState, setViewState] = useState<{ project: string | null; view: Viewport }>(() => ({
+    project: projectId,
+    view: projectId ? loadViewport(projectId) : resetView(),
+  }))
+  const view =
+    viewState.project === projectId
+      ? viewState.view
+      : projectId
+        ? loadViewport(projectId)
+        : resetView()
   const [panning, setPanning] = useState(false)
   const canvasRef = useRef<HTMLDivElement | null>(null)
+  const contentRef = useRef<HTMLDivElement | null>(null)
   const drag = useRef<{ lastX: number; lastY: number; pointerId: number } | null>(null)
   const hasCanvas = detail !== null
+
+  useEffect(() => {
+    if (viewState.project === projectId) return
+    setViewState({
+      project: projectId,
+      view: projectId ? loadViewport(projectId) : resetView(),
+    })
+  }, [projectId, viewState.project])
 
   useEffect(() => {
     const element = canvasRef.current
     if (!element) return
     const onWheel = (event: WheelEvent) => {
+      if (!projectId) return
       event.preventDefault()
       const rect = element.getBoundingClientRect()
       const px = event.clientX - rect.left
       const py = event.clientY - rect.top
       const factor = Math.exp(-event.deltaY * 0.0015)
-      setView((current) => zoomAt(current, current.scale * factor, px, py))
+      setViewState((current) => {
+        const base = current.project === projectId ? current.view : loadViewport(projectId)
+        const next = zoomAt(base, base.scale * factor, px, py)
+        saveViewport(projectId, next)
+        return { project: projectId, view: next }
+      })
     }
     element.addEventListener('wheel', onWheel, { passive: false })
     return () => element.removeEventListener('wheel', onWheel)
-  }, [hasCanvas])
+  }, [hasCanvas, projectId])
 
   if (!detail) {
     return (
@@ -81,6 +107,26 @@ export function Board({ onNewProject, onGit }: Props) {
 
   const cards = detail.project.cards
   const roots = cards.filter((card) => !card.parent)
+
+  const changeView = (next: (current: Viewport) => Viewport, persist = true) => {
+    if (!projectId) return
+    setViewState((current) => {
+      const base = current.project === projectId ? current.view : loadViewport(projectId)
+      const value = next(base)
+      if (persist) saveViewport(projectId, value)
+      else clearViewport(projectId)
+      return { project: projectId, view: value }
+    })
+  }
+
+  const fitCards = () => {
+    const canvas = canvasRef.current
+    const content = contentRef.current
+    if (!canvas || !content) return
+    changeView(() =>
+      fitView(canvas.clientWidth, canvas.clientHeight, content.offsetWidth, content.offsetHeight),
+    )
+  }
 
   const addCard = async () => {
     if (!api) return
@@ -126,7 +172,7 @@ export function Board({ onNewProject, onGit }: Props) {
     const dy = event.clientY - current.lastY
     current.lastX = event.clientX
     current.lastY = event.clientY
-    setView((value) => panBy(value, dx, dy))
+    changeView((value) => panBy(value, dx, dy))
   }
 
   const endPan = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -189,6 +235,7 @@ export function Board({ onNewProject, onGit }: Props) {
         ) : (
           <>
             <div
+              ref={contentRef}
               className="absolute left-0 top-0 w-max"
               style={{
                 transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
@@ -221,16 +268,26 @@ export function Board({ onNewProject, onGit }: Props) {
                 ))}
               </div>
             </div>
-            <Button
-              variant="outline"
-              size="sm"
-              className="absolute right-3 top-3 z-10"
+            <div
+              className="absolute right-3 top-3 z-10 flex items-center gap-2"
               onPointerDown={(event) => event.stopPropagation()}
-              onClick={() => setView(resetView())}
             >
-              <RotateCcw />
-              Reset view
-            </Button>
+              <span className="rounded-md border bg-background/80 px-2 py-1 text-xs tabular-nums text-muted-foreground">
+                {Math.round(view.scale * 100)}%
+              </span>
+              <Button variant="outline" size="sm" onClick={fitCards}>
+                <Maximize2 />
+                Fit cards
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => changeView(() => resetView(), false)}
+              >
+                <RotateCcw />
+                Reset view
+              </Button>
+            </div>
           </>
         )}
       </div>

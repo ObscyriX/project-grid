@@ -20,6 +20,8 @@ pub struct AgentSpec {
     pub session_dir: PathBuf,
     pub model: Option<String>,
     pub tools: Option<Vec<String>>,
+    /// The engine's reasoning effort, when the card has one.
+    pub thinking: Option<String>,
     pub system_prompt_file: Option<PathBuf>,
     /// When true the prompt file replaces the engine's built-in prompt instead of adding to it.
     pub replace_system_prompt: bool,
@@ -123,6 +125,8 @@ pub trait Agent: Send + Sync {
     async fn abort(&self) -> Result<(), AgentError>;
     async fn models(&self) -> Result<Vec<ModelInfo>, AgentError>;
     async fn set_model(&self, provider: &str, id: &str) -> Result<(), AgentError>;
+    /// Changes the agent's reasoning effort for later model calls.
+    async fn set_thinking(&self, level: &str) -> Result<(), AgentError>;
     /// Ends the session. Returns the exit code, or none if it had to be killed.
     async fn stop(self: Box<Self>, grace: Duration) -> Option<i32>;
 }

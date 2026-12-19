@@ -305,6 +305,32 @@ fn state_and_model_commands_are_answered() {
 }
 
 #[test]
+fn thinking_levels_are_set_and_unknown_ones_are_refused() {
+    let mut fake = Fake::start("basic");
+
+    for (index, level) in [
+        "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("t{index}");
+        fake.send(json!({"id": &id, "type": "set_thinking_level", "level": level}));
+        let response = fake.record();
+        assert_eq!(response["id"].as_str(), Some(id.as_str()));
+        assert_eq!(response["command"], "set_thinking_level");
+        assert_eq!(response["success"], true, "{level} should be accepted");
+    }
+
+    fake.send(json!({"id": "bad", "type": "set_thinking_level", "level": "extreme"}));
+    let refused = fake.record();
+    assert_eq!(refused["id"], "bad");
+    assert_eq!(refused["command"], "set_thinking_level");
+    assert_eq!(refused["success"], false);
+    assert!(refused["error"].is_string());
+}
+
+#[test]
 fn bad_input_gets_an_error_response_and_reading_continues() {
     let mut fake = Fake::start("basic");
 
@@ -481,6 +507,8 @@ fn accepts_the_flags_real_pi_takes() {
             "fake/fake-small",
             "--tools",
             "read,bash",
+            "--thinking",
+            "high",
             "--append-system-prompt",
             "prompt.md",
             "--skill",

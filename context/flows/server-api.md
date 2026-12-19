@@ -24,8 +24,9 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `PUT /api/projects/{p}/devices/{d}` | Body `{"host", "os", "engine_command"?}`. Adds the device `d`, or replaces it. `os` is `linux` or `windows`. Returns the project. 400 for an ID that is empty, is `local`, or has characters other than letters, digits, `-` and `_`; for a host that is empty or starts with `-`; or for an unknown `os`. |
 | `DELETE /api/projects/{p}/devices/{d}` | Removes the device. 204. 409 while a card is set to it. |
 | `POST /api/projects/{p}/devices/{d}/check` | Checks that the engine answers on the device; `d` may be `local`. Returns `{"ok", "engine", "error"}`. |
-| `POST /api/projects/{p}/cards` | Body `{"name","model"?,"tools"?,"parent"?,"device"?}`. Returns the card. The device follows the same rule as in `PATCH`. |
+| `POST /api/projects/{p}/cards` | Body `{"name","model"?,"tools"?,"parent"?,"device"?,"thinking"?}`. Returns the card. The device follows the same rule as in `PATCH`. `thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (anything else is 400); omitted or null is the engine's default. |
 | `PATCH /api/projects/{p}/cards/{c}` | Any of `name`, `model`, `tools`, `parent`, `working_dir`, `device`, `replace_system_prompt`. Returns the card. A `device` must be `local` or one of the project's devices (404 otherwise). Changing the device stops the card's agent first; it starts on the new device with the next message. |
+| `PUT .../cards/{c}/thinking` | Body `{"thinking": "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null}`. Sets the card's reasoning effort; null returns to the engine's default. Unknown words are 400. Returns `{"ok": true}`. |
 | `DELETE /api/projects/{p}/cards/{c}` | Stops the card and removes it. 204. Refused with 409 for the project's only card and for a card that has workers. |
 | `POST .../cards/{c}/start`, `/stop`, `/abort` | Returns the card's status. |
 | `POST .../cards/{c}/message` | Body `{"text"}`. 202 once the message is accepted. |
@@ -52,7 +53,7 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
    - Fails: an error text when the address cannot be used.
 
 2. **Check the token and answer** — `core/server/src/http.rs` (`router`, the route handlers)
-   - Does: refuses `/api` calls without the right token, then carries out the route in the table through the runtime, the store or git. A route that needs no input (`start`, `stop`, `abort`, and the git routes other than `commit`) accepts a request with no body and no content type. Store and runtime errors map to the statuses above: not found to 404; a taken name, a reached limit or a card in use to 409; invalid input to 400.
+   - Does: refuses `/api` calls without the right token, then carries out the route in the table through the runtime, the store or git. A route that needs no input (`start`, `stop`, `abort`, and the git routes other than `commit`) accepts a request with no body and no content type. The thinking route checks the level and goes through the [card runtime](./card-runtime.md) step 7, so a running agent switches at once. Store and runtime errors map to the statuses above: not found to 404; a taken name, a reached limit or a card in use to 409; invalid input to 400.
 
 3. **Git routes** — `core/server/src/http.rs` (`git_*`)
    - Does: acts on the project's own folder through [project-git](./project-git.md). Before a commit it brings home the notes and plans of cards on other devices (`Runtime::sync_remote_files`); when a device cannot be reached the commit still goes ahead and the answer carries a `warnings` list saying which files may be out of date. Setting `remote` on a project that is a repo also sets git's `origin`. `pull` is refused with 409 while any card of the project has an agent running. `NothingToCommit`, `NoRemote` and `NotARepo` are 409; other git failures are 400 with git's message.
@@ -103,7 +104,7 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 
 ## Tests
 
-- `core/server/tests/http.rs`: the token; the UI files; projects, cards, chat, files, models, git, import and folder listing over HTTP; live events over WebSocket; `server.json`; switching network access on and off, its addresses, and that it is remembered; the `check` command against the fake Pi; in debug mode, requests logged with their status, failures in the error file, and the token in no file; and the program started with `--debug-dir`.
+- `core/server/tests/http.rs`: the token; the UI files; projects, cards, chat, thinking levels, files, models, git, import and folder listing over HTTP; live events over WebSocket; `server.json`; switching network access on and off, its addresses, and that it is remembered; the `check` command against the fake Pi; in debug mode, requests logged with their status, failures in the error file, and the token in no file; and the program started with `--debug-dir`.
 
 ## Decisions
 

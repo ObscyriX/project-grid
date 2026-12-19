@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/select'
 import type { Card } from '../api/types'
 import { useApp } from '../state/store'
+import { THINKING_LEVELS } from '../state/thinking'
 
 type Props = {
   card: Card
@@ -36,6 +37,7 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
   const [device, setDevice] = useState(card.device)
   const [workingDir, setWorkingDir] = useState(card.working_dir ?? '')
   const [tools, setTools] = useState((card.tools ?? []).join(', '))
+  const [effort, setEffort] = useState<string | null>(card.thinking ?? null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -45,6 +47,7 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
     setDevice(card.device)
     setWorkingDir(card.working_dir ?? '')
     setTools((card.tools ?? []).join(', '))
+    setEffort(card.thinking ?? null)
     setError('')
   }, [card, open])
 
@@ -54,12 +57,16 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
     setError('')
     try {
       const toolList = tools.split(',').map((tool) => tool.trim()).filter(Boolean)
+      const effortChanged = (effort ?? null) !== (card.thinking ?? null)
       await api.updateCard(detail.project.id, card.id, {
         name: name.trim(),
         device,
         working_dir: workingDir.trim() || null,
         tools: toolList.length > 0 ? toolList : null,
       })
+      if (effortChanged) {
+        await api.setThinking(detail.project.id, card.id, effort ?? null)
+      }
       await useApp.getState().refreshDetail()
       onOpenChange(false)
     } catch (caught) {
@@ -87,7 +94,7 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
             Card settings
           </DialogTitle>
           <DialogDescription>
-            Change where this card runs and which tools it may use.
+            Change where this card runs, which tools it may use and its reasoning effort.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
@@ -151,6 +158,31 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
             <p className="text-xs text-muted-foreground">
               Comma-separated. Leave empty to use the engine's default.
             </p>
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor={`card-thinking-${card.id}`}>
+              Reasoning effort
+            </Label>
+            <Select
+              value={effort ?? 'default'}
+              onValueChange={(value) =>
+                setEffort(value === 'default' ? null : value)
+              }
+            >
+              <SelectTrigger id={`card-thinking-${card.id}`} className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {THINKING_LEVELS.map((item) => (
+                  <SelectItem
+                    key={item.value ?? 'default'}
+                    value={item.value ?? 'default'}
+                  >
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
         </div>
         {error && (

@@ -31,7 +31,8 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 
 3. **Act on the agent** — `core/pi/src/engine.rs` (`impl Agent`)
    - In: calls from the card runtime.
-   - Does: `send` sends `prompt` with `streamingBehavior: "followUp"`, so a message sent during a run is queued by Pi and handled after it. `abort` sends `abort`. `models` sends `get_available_models` and reads `provider`, `id` and `name` (falling back to `id`) from each entry. `set_model` sends `set_model` with `provider` and `modelId`. `stop` stops the session.
+   - Does: `send` sends `prompt` with `streamingBehavior: "followUp"`, so a message sent during a run is queued by Pi and handled after it. `abort` sends `abort`. `models` sends `get_available_models` and reads `provider`, `id` and `name` (falling back to `id`) from each entry. `set_model` sends `set_model` with `provider` and `modelId`. `set_thinking` sends `set_thinking_level` with `level`. `stop` stops the session.
+   - Launch: `build_command` adds `--thinking <level>` when the spec carries a reasoning effort. Without one it is left out, so Pi uses its own default.
    - Out: `Ok`, or the model list, or the exit code.
    - Fails: `PiError` maps to `AgentError`: `CommandRejected` to `Rejected`, `Timeout` to `Timeout`, `SessionEnded` to `Ended`, `InvalidSpec` to `Invalid`, `StartFailed` to `StartFailed`, `Io` to `Other`.
 
@@ -39,7 +40,7 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
    - In: the optional `tap` of the `AgentSpec`. The card runtime sets it in debug mode.
    - Does: shows the tap four kinds of thing, each as one text:
      - `Launch`, once, before the program is started: `{"program", "args", "cwd", "env_names"}` as JSON, being the command really started (after the wrapper, when there is one). Variable names only, never their values.
-     - `ToEngine`, for each command sent to Pi (`prompt`, `abort`, `get_available_models`, `set_model`), before it is sent: the command as JSON, without the `id` the session adds.
+     - `ToEngine`, for each command sent to Pi (`prompt`, `abort`, `get_available_models`, `set_model`, `set_thinking_level`), before it is sent: the command as JSON, without the `id` the session adds.
      - `FromEngine`, for each record Pi sends: the record as JSON, or the raw line when it was not JSON.
      - `Exit`, once, when the process ends: `{"code", "stderr"}` as JSON, `stderr` being the last lines Pi wrote there.
    - The tap is shown a record before the events made from it are passed on, so whoever sees an event can rely on the tap having seen its record.
@@ -48,8 +49,8 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 ## Tests
 
 - `core/pi/tests/translate.rs`: each mapping in step 2, usage sent once, a failed reply with and without text or a message, the retry notice with its wait and try, and records that give nothing.
-- `core/pi/tests/pi_engine.rs`, against the [fake Pi](./fake-pi.md): the exact event list for a basic run; a tool run; listing and setting models; abort; a message sent during a run; a model call that fails; crash; bad specs; and a tap that sees the command, the records both ways and the exit, without the values of variables.
-- `core/pi/tests/launch.rs`: `replace_system_prompt` gives `--system-prompt` in place of `--append-system-prompt`.
+- `core/pi/tests/pi_engine.rs`, against the [fake Pi](./fake-pi.md): the exact event list for a basic run; a tool run; listing and setting models; setting and rejecting a thinking level; abort; a message sent during a run; a model call that fails; crash; bad specs; and a tap that sees the command, the records both ways and the exit, without the values of variables.
+- `core/pi/tests/launch.rs`: `replace_system_prompt` gives `--system-prompt` in place of `--append-system-prompt`, and `thinking` adds `--thinking <level>`.
 
 ## Decisions
 
@@ -60,3 +61,4 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 - 2026-12-19 [active] The tool does not retry a failed model call itself. Pi already waits and retries temporary failures and says so; the tool shows that, and the page offers a Retry button. Chosen by the human.
 - 2026-12-19 [active] The tap is part of the engine-neutral interface and carries plain text, so the debug log can show an engine's own records without any package but `core/pi` knowing their shape.
 - 2026-12-19 [active] `Usage` is one event per finished assistant reply, not one per text delta, so a session total is a plain sum.
+- 2026-12-19 [active] A card's reasoning effort is Pi's thinking level: passed as `--thinking <level>` at start when set, and changed on a live agent with the `set_thinking_level` command. When unset no flag is passed, so Pi keeps its own default for the chosen model.

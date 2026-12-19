@@ -27,8 +27,13 @@ fn fake_pi() -> String {
         assert!(ok, "could not build fake-pi");
     });
     let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap();
-    dir.join(format!("fake-pi{}", std::env::consts::EXE_SUFFIX))
+    let file = format!("fake-pi{}", std::env::consts::EXE_SUFFIX);
+    exe.parent()
+        .unwrap()
+        .ancestors()
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("could not find {file} near {}", exe.display()))
         .to_string_lossy()
         .into_owned()
 }
@@ -481,6 +486,93 @@ async fn models_are_listed_and_the_choice_is_saved() {
     env.rt.set_model("p", "main", "fake", "fake-small").await.unwrap();
     assert_eq!(env.card("main").model.as_deref(), Some("fake/fake-small"));
     assert_eq!(env.state("main"), CardState::Stopped, "a stopped card is not started to set a model");
+}
+
+#[tokio::test]
+async fn reasoning_effort_is_saved_sent_and_used_at_start() {
+    let (_logs, env, run) = debug_env();
+    env.project("echo");
+
+    assert!(matches!(
+        env.rt.set_thinking("p", "main", Some("extreme".into())).await,
+        Err(RuntimeError::Invalid(_))
+    ));
+    assert!(matches!(
+        env.rt.set_thinking("p", "nobody", Some("high".into())).await,
+        Err(RuntimeError::NotFound(_))
+    ));
+    assert_eq!(env.card("main").thinking, None);
+
+    env.rt.set_thinking("p", "main", Some("high".into())).await.unwrap();
+    assert_eq!(env.card("main").thinking.as_deref(), Some("high"));
+    assert_eq!(env.state("main"), CardState::Stopped, "a stopped card is not started to set reasoning effort");
+    assert!(matches!(
+        env.rt.set_thinking("p", "main", Some("maximal".into())).await,
+        Err(RuntimeError::Invalid(_))
+    ));
+    assert_eq!(env.card("main").thinking.as_deref(), Some("high"));
+
+    env.rt.start_card("p", "main").await.unwrap();
+    let all = log_lines(&run.join("all.jsonl"));
+    let starts = named(&all, "card.start");
+    let start = starts.last().unwrap();
+    assert_eq!(start["data"]["thinking"], "high");
+    let launches = named(&all, "engine.launch");
+    let launch = launches.last().unwrap();
+    let args: Vec<&str> = launch["data"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        args.windows(2).any(|pair| pair == ["--thinking", "high"]),
+        "the launch carries the saved level: {args:?}"
+    );
+
+    env.rt.set_thinking("p", "main", Some("low".into())).await.unwrap();
+    assert_eq!(env.card("main").thinking.as_deref(), Some("low"));
+    let engine = log_lines(&run.join("engine").join("p.main.jsonl"));
+    assert!(
+        engine.iter().any(|line| {
+            line["dir"] == "to"
+                && line["record"]["type"] == "set_thinking_level"
+                && line["record"]["level"] == "low"
+        }),
+        "the live agent receives the new level: {engine:?}"
+    );
+    env.rt.stop_card("p", "main").await.unwrap();
+}
+
+#[tokio::test]
+async fn clearing_reasoning_effort_restarts_an_idle_agent_and_waits_for_a_running_one() {
+    let env = env();
+    env.project("slow");
+    env.rt.set_thinking("p", "main", Some("high".into())).await.unwrap();
+    env.rt.start_card("p", "main").await.unwrap();
+    assert_eq!(env.state("main"), CardState::Idle);
+
+    env.rt.set_thinking("p", "main", None).await.unwrap();
+    assert_eq!(env.card("main").thinking, None);
+    env.until("the idle agent to restart", |e| {
+        e.of_type("main", "exited").len() == 1 && e.state("main") == CardState::Idle
+    })
+    .await;
+
+    env.rt.set_thinking("p", "main", Some("high".into())).await.unwrap();
+    env.rt.send("p", "main", "go").await.unwrap();
+    env.until("the run to start", |e| e.state("main") == CardState::Running).await;
+    env.rt.set_thinking("p", "main", None).await.unwrap();
+    assert_eq!(env.card("main").thinking, None);
+    assert_eq!(env.state("main"), CardState::Running, "the run is not interrupted");
+    assert_eq!(env.of_type("main", "exited").len(), 1, "no restart while the run is in progress");
+
+    env.rt.abort("p", "main").await.unwrap();
+    env.until("the restart after the run settles", |e| {
+        e.of_type("main", "exited").len() == 2 && e.state("main") == CardState::Idle
+    })
+    .await;
+    env.rt.stop_card("p", "main").await.unwrap();
 }
 
 #[tokio::test]

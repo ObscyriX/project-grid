@@ -19,6 +19,13 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import type { Card, ModelInfo } from '../api/types'
@@ -30,6 +37,7 @@ import {
   type ModelEntry,
 } from '../state/models'
 import { useApp } from '../state/store'
+import { THINKING_LEVELS } from '../state/thinking'
 
 type Props = {
   card: Card
@@ -108,6 +116,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
   const modelPrefs = useApp((state) => state.modelPrefs)
   const [models, setModels] = useState<ModelInfo[]>([])
   const [selected, setSelected] = useState('')
+  const [effort, setEffort] = useState<string | null>(card.thinking ?? null)
   const [query, setQuery] = useState('')
   const [freeOnly, setFreeOnly] = useState(false)
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
@@ -121,6 +130,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
     setLoading(true)
     setError('')
     setSelected('')
+    setEffort(card.thinking ?? null)
     setQuery('')
     setFreeOnly(false)
     void api
@@ -139,7 +149,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
         )
       })
       .finally(() => setLoading(false))
-  }, [api, card.id, card.model, open, projectId])
+  }, [api, card.id, card.model, card.thinking, open, projectId])
 
   const filtered = useMemo(
     () => filterModels(models, query, freeOnly),
@@ -163,6 +173,8 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
   const failures = modelPrefs.failures()
   const favoriteKeys = new Set(modelPrefs.favorites())
   const missing = card.model !== null && findModel(models, card.model) === null
+  const modelChosen = Boolean(selected && byKey.has(selected))
+  const effortChanged = (effort ?? null) !== (card.thinking ?? null)
 
   const select = (key: string) => setSelected(key)
   const toggleFavorite = (key: string) => {
@@ -172,15 +184,20 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
 
   const save = async () => {
     if (!api || !projectId) return
-    const model = models.find(
-      (item) => `${item.provider}/${item.id}` === selected,
-    )
-    if (!model) return
+    const model = modelChosen
+      ? models.find((item) => `${item.provider}/${item.id}` === selected)
+      : undefined
+    if (!model && !effortChanged) return
     setBusy(true)
     setError('')
     try {
-      await api.setModel(projectId, card.id, model.provider, model.id)
-      modelPrefs.noteUsed(selected)
+      if (model) {
+        await api.setModel(projectId, card.id, model.provider, model.id)
+        modelPrefs.noteUsed(selected)
+      }
+      if (effortChanged) {
+        await api.setThinking(projectId, card.id, effort ?? null)
+      }
       await useApp.getState().refreshDetail()
       onOpenChange(false)
     } catch (caught) {
@@ -227,6 +244,31 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
             </AlertDescription>
           </Alert>
         )}
+        <div className="flex items-center gap-3">
+          <Label htmlFor="model-reasoning-effort">
+            Reasoning effort
+          </Label>
+          <Select
+            value={effort ?? 'default'}
+            onValueChange={(value) =>
+              setEffort(value === 'default' ? null : value)
+            }
+          >
+            <SelectTrigger id="model-reasoning-effort" className="w-48">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {THINKING_LEVELS.map((item) => (
+                <SelectItem
+                  key={item.value ?? 'default'}
+                  value={item.value ?? 'default'}
+                >
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
         <div className="flex items-center gap-3">
           <Input
             value={query}
@@ -328,11 +370,11 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
             Cancel
           </Button>
           <Button
-            disabled={busy || loading || !selected || !byKey.has(selected)}
+            disabled={busy || loading || (!modelChosen && !effortChanged)}
             onClick={() => void save()}
           >
             {busy && <Loader2 className="animate-spin" />}
-            Use model
+            Save
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -20,8 +20,13 @@ fn fake_pi() -> String {
         assert!(ok, "could not build fake-pi");
     });
     let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap();
-    dir.join(format!("fake-pi{}", std::env::consts::EXE_SUFFIX))
+    let file = format!("fake-pi{}", std::env::consts::EXE_SUFFIX);
+    exe.parent()
+        .unwrap()
+        .ancestors()
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("could not find {file} near {}", exe.display()))
         .to_string_lossy()
         .into_owned()
 }

@@ -22,6 +22,7 @@ export interface Card {
   working_dir: string | null
   model: string | null
   tools: string[] | null
+  thinking: string | null
   parent: string | null
   replace_system_prompt: boolean
   created_by: string

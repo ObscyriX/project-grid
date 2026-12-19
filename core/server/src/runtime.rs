@@ -15,7 +15,9 @@ use aic_coord::{problem_message, report_message, Block, WorkerInfo};
 use aic_debug::{DebugLog, Direction, Entry, Level};
 use aic_host::{Host, HostCommand, LocalHost, Os, SshHost, SshTarget};
 use aic_pi::PiEngine;
-use aic_store::{parse_plan, Card, CardFile, Device, NewCard, Project, Store};
+use aic_store::{
+    is_thinking_level, parse_plan, Card, CardFile, Device, NewCard, Project, Store,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc::UnboundedReceiver, Mutex as AsyncMutex};
@@ -215,6 +217,7 @@ impl Runtime {
             working_dir: None,
             model: None,
             tools: None,
+            thinking: None,
             parent: None,
             replace_system_prompt: false,
             created_by: "runtime".to_string(),
@@ -630,6 +633,15 @@ impl Runtime {
         self.inner.set_model(project, card, provider, id).await
     }
 
+    pub async fn set_thinking(
+        &self,
+        project: &str,
+        card: &str,
+        thinking: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        self.inner.set_thinking(project, card, thinking).await
+    }
+
     /// The whole system prompt the card's agent is given: its own prompt, then the tool's rules.
     pub async fn system_prompt(&self, project: &str, card: &str) -> Result<String, RuntimeError> {
         self.inner.system_prompt(project, card).await
@@ -820,6 +832,7 @@ impl RuntimeInner {
                 session_dir: paths.chat_dir.clone(),
                 model: card_data.model.clone(),
                 tools: card_data.tools.clone(),
+                thinking: card_data.thinking.clone(),
                 system_prompt_file: Some(paths.system_prompt.clone()),
                 replace_system_prompt: card_data.replace_system_prompt,
                 skill_dirs,
@@ -847,7 +860,11 @@ impl RuntimeInner {
                         ),
                     )
                     .card(project, card)
-                    .data(json!({"device": card_data.device, "model": card_data.model})),
+                    .data(json!({
+                        "device": card_data.device,
+                        "model": card_data.model,
+                        "thinking": card_data.thinking
+                    })),
                 );
             }
             let (agent, events) = engine.start(spec).await.map_err(|error| {
@@ -1037,6 +1054,60 @@ impl RuntimeInner {
         self.store
             .update_card(project, saved)
             .map_err(map_store_error)
+    }
+
+    async fn set_thinking(
+        self: &Arc<Self>,
+        project: &str,
+        card: &str,
+        thinking: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(level) = &thinking {
+            if !is_thinking_level(level) {
+                return Err(RuntimeError::Invalid(format!(
+                    "unknown thinking level: {level}"
+                )));
+            }
+        }
+        let slot = self.slot_for(project, card)?;
+        let lifecycle = slot.lifecycle.lock().await;
+        let (active, state) = {
+            let data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
+            (data.active, data.status.state)
+        };
+        let (_, mut saved) = self.project_and_card(project, card)?;
+        saved.thinking = thinking.clone();
+        self.store
+            .update_card(project, saved)
+            .map_err(map_store_error)?;
+        if !active {
+            return Ok(());
+        }
+        match thinking {
+            Some(level) => {
+                let agent = slot.agent.lock().await;
+                agent
+                    .as_ref()
+                    .ok_or_else(|| RuntimeError::Agent("the agent is not running".to_string()))?
+                    .set_thinking(&level)
+                    .await
+                    .map_err(|error| {
+                        self.debug_agent_error(project, card, "set thinking", &error);
+                        map_agent_error("set thinking", error)
+                    })
+            }
+            None if state == CardState::Running => {
+                slot.data
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .pending_restart = true;
+                Ok(())
+            }
+            None => {
+                drop(lifecycle);
+                self.restart_card(project, card).await
+            }
+        }
     }
 
     async fn system_prompt(&self, project: &str, card: &str) -> Result<String, RuntimeError> {
@@ -1876,6 +1947,7 @@ impl RuntimeInner {
                             name: name.clone(),
                             model,
                             tools,
+                            thinking: None,
                             parent: Some(lead.id.clone()),
                             created_by: "lead".to_string(),
                         },

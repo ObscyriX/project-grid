@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+﻿import { describe, expect, it } from 'vitest'
 
-import { MAX_ZOOM, MIN_ZOOM, clampZoom, panBy, resetView, zoomAt } from './viewport'
+import { MAX_ZOOM, MIN_ZOOM, clampZoom, fitView, panBy, resetView, zoomAt } from './viewport'
 
 describe('clampZoom', () => {
   it('keeps scales inside the limits', () => {
@@ -67,6 +67,36 @@ describe('panBy', () => {
       x: 40,
       y: 10,
     })
+  })
+})
+
+describe('fitView', () => {
+  it('scales down to fit and centres the content with a margin', () => {
+    const view = fitView(640, 400, 1000, 500, 20)
+    expect(view.scale).toBeCloseTo(0.6)
+    expect(view.x).toBeCloseTo(20)
+    expect(view.y).toBeCloseTo(50)
+  })
+
+  it('never zooms above 100% and still centres smaller content', () => {
+    const view = fitView(800, 600, 100, 50, 20)
+    expect(view.scale).toBe(1)
+    expect(view.x).toBe(350)
+    expect(view.y).toBe(275)
+  })
+
+  it('fits by height when that is the tighter side', () => {
+    const view = fitView(800, 400, 400, 1000, 20)
+    expect(view.scale).toBeCloseTo(0.36)
+    expect(view.x).toBeCloseTo((800 - 400 * 0.36) / 2)
+    expect(view.y).toBeCloseTo(20)
+  })
+
+  it('falls back to the reset view for unusable sizes', () => {
+    expect(fitView(0, 400, 100, 100)).toEqual(resetView())
+    expect(fitView(400, 400, 0, 100)).toEqual(resetView())
+    expect(fitView(10, 10, 100, 100, 20)).toEqual(resetView())
+    expect(fitView(Number.NaN, 400, 100, 100)).toEqual(resetView())
   })
 })
 

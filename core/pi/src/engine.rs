@@ -31,6 +31,7 @@ impl Engine for PiEngine {
             session_dir,
             model,
             tools,
+            thinking,
             system_prompt_file,
             replace_system_prompt,
             skill_dirs,
@@ -46,6 +47,7 @@ impl Engine for PiEngine {
             session_dir,
             model,
             tools,
+            thinking,
             system_prompt_file,
             replace_system_prompt,
             skill_dirs,
@@ -175,6 +177,14 @@ impl Agent for PiAgent {
             "type": "set_model",
             "provider": provider,
             "modelId": id,
+        }))
+        .await
+    }
+
+    async fn set_thinking(&self, level: &str) -> Result<(), AgentError> {
+        self.send_command(json!({
+            "type": "set_thinking_level",
+            "level": level,
         }))
         .await
     }

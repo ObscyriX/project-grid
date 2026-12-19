@@ -47,7 +47,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 6. **Cards** — `ui/src/cards/Board.tsx`, `ui/src/cards/Card.tsx`
    - Model: mai-code-2
-   - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row, each one's workers beneath it. A card is always compact (name, model, state, what it is doing, cost); clicking it opens the big view (step 18) in a modal. A failed card shows why. Buttons: start, stop the agent, system prompt, model, settings, remove. An "add card" button asks for a name and an optional parent.
+   - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row, each one's workers beneath it. A card is always compact (name, model and reasoning effort, state, what it is doing, cost); clicking it opens the big view (step 18) in a modal. A failed card shows why. Under its action line a compact card shows, when present, the plan's progress (`done/total steps`) and, for a card with workers, how many workers it has and how many are running or failed. Buttons: start, stop the agent, system prompt, model, settings, remove. An "add card" button asks for a name and an optional parent.
 
 7. **Chat** — `ui/src/chat/CardChat.tsx`, `ui/src/chat/convert.ts` (`toThreadMessages`)
    - Model: mai-code-2
@@ -57,9 +57,9 @@ Files that are set up or generated, not written by hand, and so appear in no ste
    - Model: mai-code-2
    - Does: three panels attached to a card's big view (step 18), each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status. Activity: the tool calls, newest first, running ones marked with their output so far, and a stop button that aborts the run. Scripts: each script's name and description, shared ones marked.
 
-9. **Popups** — `ui/src/dialogs/PromptDialog.tsx`, `ui/src/dialogs/ModelDialog.tsx`
+9. **Popups** — `ui/src/dialogs/PromptDialog.tsx`, `ui/src/dialogs/ModelDialog.tsx`, `ui/src/state/thinking.ts` (`THINKING_LEVELS`, `thinkingLabel`)
    - Model: mai-code-2
-   - Does: the prompt popup shows the card's own prompt for editing, the switch between adding to and replacing the engine's prompt, and, read-only, the full prompt the agent is given. The model popup lists the engine's models with full names and a search box, and notes that switching in the middle of a chat can raise cost.
+   - Does: the prompt popup shows the card's own prompt for editing, the switch between adding to and replacing the engine's prompt, and, read-only, the full prompt the agent is given. The model popup lists the engine's models with full names and a search box, notes that switching in the middle of a chat can raise cost, and has a Reasoning effort list: Default, Off, Minimal, Low, Medium, High, Extra high and Max. "Save" is available when a model from the list is chosen or the effort changed; it sends the chosen model and, when the effort changed, the new level (Default sends null). `thinkingLabel` turns a saved level into its display word (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
 
 10. **Git panel** — `ui/src/shell/GitPanel.tsx`
     - Model: mai-code-2
@@ -76,7 +76,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 13. **Card settings** — `ui/src/dialogs/CardSettingsDialog.tsx`, and the add-card form in `ui/src/cards/Board.tsx`
     - Model: mai-code-2
-    - Does: "Settings" in a card's menu opens a dialog to change its name, the device it runs on (This machine by default, or one of the project's devices), its working folder, and the tools it may use (a comma-separated list; empty means the engine's default). The add-card form also offers the device. Changing the device of a card whose agent is running says that the agent will be stopped. A card that is not on this machine shows its device's name on the card.
+    - Does: "Settings" in a card's menu opens a dialog to change its name, the device it runs on (This machine by default, or one of the project's devices), its working folder, its tools (a comma-separated list; empty means the engine's default), and its reasoning effort (Default or one of the levels listed in step 9). Saving calls the thinking route when the effort changed. The add-card form also offers the device. Changing the device of a card whose agent is running says that the agent will be stopped. A card that is not on this machine shows its device's name on the card.
 
 14. **Failures and notices in the chat** — `ui/src/chat/ChatRows.tsx` (new), `ui/src/chat/CardChat.tsx`, `ui/src/chat/convert.ts`
     - A failed model call (`model_error`) is a row of its own in the thread, drawn as an error alert with the provider's text word for word, such as `404: model not available to this API key`. The newest such row has two buttons: "Change model", which opens the model picker, and "Retry", which sends the card's last human message again. Retry is disabled while a run is in progress.
@@ -89,7 +89,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
     - The time is counted from the run's start as the server stamped it; a time in the future (clocks that disagree) shows as `0s`.
 
 16. **The face of a card** — `ui/src/cards/Card.tsx`
-    - The model is shown at the bottom right of the card, as `<route> · <model>` (see step 17), with the full ID on hover; clicking it opens the model picker. It is no longer in the header.
+    - The model is shown at the bottom right of the card, as `<route> · <model>` (see step 17), with the full ID on hover; clicking it opens the model picker. When the card has a reasoning effort set, its word (`low`, `high` and so on) follows the model, separated by a dot. It is no longer in the header.
     - A collapsed card's one line shows, in this order of preference: what the agent is doing now; the last model error, in the error colour; the start of the last reply; `Ready`.
     - While the card is idle and its last run failed, a small `model error` badge sits beside the state.
     - One stop control at a time: while a run is in progress the footer has a labelled "Stop run" button and nothing else that stops; "Stop agent" (which ends the process and asks first) is an entry in the card's menu, shown whenever the agent is alive.
@@ -103,13 +103,14 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 18. **Big card view** — `ui/src/cards/CardModal.tsx`, `ui/src/cards/Card.tsx`, `ui/src/state/store.ts`
     - Model: mai-code-2
-    - Does: clicking a compact card on the canvas, or its Open button, opens a modal filling most of the window with that card's full view. The modal has the card's name, state and model in its header, the chat filling the height on the left (same `CardChat` as before), and the Plan, Activity and Scripts panels on the right. The card's menu actions (system prompt, model, settings, stop, remove) stay available from the compact card and the modal.
+    - Does: clicking a compact card on the canvas, or its Open button, opens a modal filling most of the window with that card's full view. The modal has the card's name, state, model and reasoning effort in its header, the chat filling the height on the left (same `CardChat` as before), and the Plan, Activity and Scripts panels on the right. The card's menu actions (system prompt, model, settings, stop, remove) stay available from the compact card and the modal.
     - Does: only one card's modal is open at a time. Closing it (the close button or Escape) returns to the canvas with the card still compact. Sending, stopping and streaming keep working while the modal is open because the data stays in the store; a card is never expanded inline on the canvas and opening a project no longer opens a card by itself.
     - Fails: the same errors as the chat and panels show there (a failed call, a panel that could not load).
 
-19. **Canvas** — `ui/src/cards/Board.tsx`, `ui/src/state/viewport.ts` (`zoomAt`, `clampZoom`, `panBy`, `resetView`)
+19. **Canvas** — `ui/src/cards/Board.tsx`, `ui/src/state/viewport.ts` (`zoomAt`, `clampZoom`, `panBy`, `fitView`, `resetView`), `ui/src/state/viewportStore.ts` (`loadViewport`, `saveViewport`, `clearViewport`)
     - Model: mai-code-2
-    - Does: the open project's cards sit on one canvas surface. A wheel over the canvas zooms in or out around the pointer, between a minimum and a maximum scale; dragging empty canvas moves the view. A "Reset view" button puts the zoom back to 100% and the view back at the top left. Zooming and panning change only the view, never the card positions or the project data.
+    - Does: the open project's cards sit on one canvas surface. A wheel over the canvas zooms in or out around the pointer, between a minimum and a maximum scale; dragging empty canvas moves the view. A "Fit cards" button scales and centres the view so every card is inside the canvas (never above 100%, with a small margin), and the current zoom is shown as a percentage beside the buttons. A "Reset view" button puts the zoom back to 100% and the view back at the top left. Zooming and panning change only the view, never the card positions or the project data.
+    - Does: the view is kept per project in the browser's local storage under `aic.viewports`; switching projects loads that project's saved view, or the reset view when there is none, and a reload keeps it. Reset view removes the saved view for the project. A missing or broken stored value falls back to the reset view.
     - Does: card positions are still computed from the parent relation (lead above its workers, connector lines as before). Cards are not draggable and positions are not saved.
     - Fails: with no project open the canvas is not shown (welcome screen as before).
 
@@ -120,8 +121,10 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 - `ui/src/state/models.test.ts`: groups, relative names, the upstream, free models, search, the card's label, and a saved model that is no longer listed.
 - `ui/src/state/modelPrefs.test.ts`: recent, favourites and failed models, kept across reloads and safe with broken storage.
 - `ui/src/state/elapsed.test.ts`: how a wait is written.
-- `ui/src/state/viewport.test.ts`: zoom around a point, the scale limits, panning and resetting the view.
-- `ui/src/api/client.test.ts`: addresses, the token header, bodies, network access, devices, and errors, with a stand-in for `fetch`.
+- `ui/src/state/viewport.test.ts`: zoom around a point, the scale limits, panning, fitting the view and resetting it.
+- `ui/src/state/viewportStore.test.ts`: loading, saving and clearing a project's viewport, and a broken stored value.
+- `ui/src/state/thinking.test.ts`: the reasoning-effort levels and their display words.
+- `ui/src/api/client.test.ts`: addresses, the token header, bodies, network access, devices, thinking and errors, with a stand-in for `fetch`.
 - `ui/src/chat/convert.test.ts`: how chat items become thread messages.
 - `npm run build` in `ui/`: the whole UI type-checks and builds.
 - By hand in a browser against `aic-server` running the fake Pi: steps 1 to 19.
@@ -138,4 +141,6 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 - 2026-12-19 [active] The token is kept for the browser tab only (session storage).
 - 2026-12-19 [active] The layout is fixed. Dragging cards and drawing connections (React Flow) are left for later.
 - 2026-12-19 [active] Cards sit on a pan/zoom canvas and a card's full view (chat and the Plan, Activity and Scripts panels) opens in a modal, as the human asked. Positions stay computed from the parent relation; saving positions is left for later.
+- 2026-12-19 [active] Each card's canvas view (zoom and pan) is remembered in the browser's local storage, per project, not on the server, like the model picker's favourites. The human asked for the canvas to be easier to use; no server field is needed for a per-browser view.
+- 2026-12-19 [active] Each card has its own reasoning effort, chosen in the model popup and card settings, saved on the card and separate from the model. The human asked for a high/medium/low style control; it is passed to the engine as Pi's thinking level and left to the engine's default when unset.
 - 2026-12-19 [active] On this machine Node must be started with `--use-system-ca` for the shadcn registry, because the company proxy's certificate is in the Windows store and not in Node's own list. Certificate checks stay on.

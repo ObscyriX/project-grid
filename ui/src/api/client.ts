@@ -33,7 +33,7 @@ export type ImportProject = { path: string } | { url: string; dest?: string }
 export type ProjectPatch = Partial<
   Pick<Project, 'name' | 'group' | 'working_dir' | 'remote' | 'lead_can_add_cards' | 'limits'>
 >
-export type NewCard = { name: string; model?: string; tools?: string[]; parent?: string; device?: string }
+export type NewCard = { name: string; model?: string; tools?: string[]; thinking?: string | null; parent?: string; device?: string }
 export type DeviceBody = { host: string; os: 'linux' | 'windows'; engine_command?: string[] | null }
 export type CardPatch = Partial<
   Pick<Card, 'name' | 'model' | 'tools' | 'parent' | 'working_dir' | 'device' | 'replace_system_prompt'>
@@ -78,6 +78,7 @@ export interface Api {
   scripts(project: string, card: string): Promise<Script[]>
   models(project: string, card: string): Promise<ModelInfo[]>
   setModel(project: string, card: string, provider: string, id: string): Promise<void>
+  setThinking(project: string, card: string, thinking: string | null): Promise<void>
 
   git(project: string): Promise<GitStatus>
   gitAction(project: string, action: GitAction): Promise<GitStatus>
@@ -221,6 +222,8 @@ export function createApi(_options: ApiOptions): Api {
     models: (project, card) => get<ModelInfo[]>(`${cardPath(project, card)}/models`),
     setModel: (project, card, provider, id) =>
       send<void>(`${cardPath(project, card)}/model`, 'PUT', { provider, id }),
+    setThinking: (project, card, thinking) =>
+      send<void>(`${cardPath(project, card)}/thinking`, 'PUT', { thinking }),
 
     git: (project) => get<GitStatus>(`/api/projects/${part(project)}/git`),
     gitAction: (project, action) =>

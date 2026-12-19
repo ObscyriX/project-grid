@@ -25,8 +25,13 @@ fn fake_pi() -> String {
         assert!(ok, "could not build fake-pi");
     });
     let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap();
-    dir.join(format!("fake-pi{}", std::env::consts::EXE_SUFFIX))
+    let file = format!("fake-pi{}", std::env::consts::EXE_SUFFIX);
+    exe.parent()
+        .unwrap()
+        .ancestors()
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("could not find {file} near {}", exe.display()))
         .to_string_lossy()
         .into_owned()
 }
@@ -391,6 +396,47 @@ async fn models_over_http() {
     let (_, detail) = s.get("/api/projects/demo").await;
     assert_eq!(detail["project"]["cards"][0]["model"], "fake/fake-large");
     assert_eq!(s.put(&format!("{card}/model"), json!({"provider": "fake"})).await.0, 400);
+}
+
+#[tokio::test]
+async fn thinking_levels_over_http() {
+    let s = srv().await;
+    assert_eq!(s.post("/api/projects", json!({"name": "Demo", "git": false})).await.0, 200);
+    let card = "/api/projects/demo/cards/main";
+
+    let (status, created) = s
+        .post("/api/projects/demo/cards", json!({"name": "Worker", "thinking": "low"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(created["thinking"], "low");
+    assert_eq!(
+        s.post("/api/projects/demo/cards", json!({"name": "Bad", "thinking": "extreme"})).await.0,
+        400
+    );
+    assert_eq!(s.get("/api/projects/demo/cards/bad/status").await.0, 404);
+
+    assert_eq!(
+        s.put(&format!("{card}/thinking"), json!({"thinking": "high"})).await,
+        (200, json!({"ok": true}))
+    );
+    let (_, detail) = s.get("/api/projects/demo").await;
+    assert_eq!(detail["project"]["cards"][0]["thinking"], "high");
+
+    assert_eq!(s.put(&format!("{card}/thinking"), json!({"thinking": "extreme"})).await.0, 400);
+    assert_eq!(s.put(&format!("{card}/thinking"), json!({})).await.0, 400);
+    let (_, detail) = s.get("/api/projects/demo").await;
+    assert_eq!(detail["project"]["cards"][0]["thinking"], "high", "a refused level changes nothing");
+
+    assert_eq!(
+        s.put(&format!("{card}/thinking"), json!({"thinking": null})).await,
+        (200, json!({"ok": true}))
+    );
+    let (_, detail) = s.get("/api/projects/demo").await;
+    assert_eq!(detail["project"]["cards"][0]["thinking"], Value::Null);
+    assert_eq!(
+        s.put("/api/projects/demo/cards/nobody/thinking", json!({"thinking": "high"})).await.0,
+        404
+    );
 }
 
 #[tokio::test]

@@ -14,8 +14,8 @@ The protocol is Pi's RPC mode: [overview](https://docs.pi.dev/latest/rpc), [comm
 ## Steps
 
 1. **Build the command** — `core/pi/src/launch.rs` (`build_command`)
-   - In: a `SessionSpec`: the Pi command, working folder, session ID, session folder, and optionally a model, a tool list, a system-prompt file, skill folders and environment variables.
-   - Does: produces the program and its arguments: `--mode rpc --session-id <id> --session-dir <dir>`, then `--model`, `--tools` (joined with commas), `--append-system-prompt <file>` (or `--system-prompt <file>` when the spec says the file replaces Pi's own prompt) and one `--skill <dir>` per folder, each only when given. Only names and paths go on the command line, never free text.
+   - In: a `SessionSpec`: the Pi command, working folder, session ID, session folder, and optionally a model, a tool list, a reasoning-effort thinking level, a system-prompt file, skill folders and environment variables.
+   - Does: produces the program and its arguments: `--mode rpc --session-id <id> --session-dir <dir>`, then `--model`, `--tools` (joined with commas), `--thinking <level>`, `--append-system-prompt <file>` (or `--system-prompt <file>` when the spec says the file replaces Pi's own prompt) and one `--skill <dir>` per folder, each only when given. Only names and paths go on the command line, never free text.
    - Out: a `LaunchCommand`: program, arguments, working folder, environment.
    - Fails: `InvalidSpec` when the Pi command is empty, or the session ID is empty, has a character other than letters, digits, `.`, `_` and `-`, or does not start and end with a letter or digit. All errors in this flow are cases of `PiError`, in `core/pi/src/error.rs`.
 
@@ -57,7 +57,7 @@ The protocol is Pi's RPC mode: [overview](https://docs.pi.dev/latest/rpc), [comm
 
 ## Tests
 
-- `core/pi/tests/launch.rs`: the arguments built for a full and a minimal `SessionSpec`; each `InvalidSpec` case.
+- `core/pi/tests/launch.rs`: the arguments built for a full and a minimal `SessionSpec`, the `--thinking` flag when set, and each `InvalidSpec` case.
 - `core/pi/tests/framing.rs`: records split across chunks, CR LF endings, U+2028 inside a string, a bad record between good ones, many records in one chunk.
 - `core/pi/tests/pi_session.rs`, against the [fake Pi](./fake-pi.md):
   - a prompt on the `basic` scenario gives events numbered 1, 2, 3 and so on, in Pi's order, ending with `agent_settled`;

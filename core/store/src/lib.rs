@@ -60,6 +60,9 @@ pub struct Card {
     pub model: Option<String>,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+    /// The engine's reasoning effort, or none for the engine's default.
+    #[serde(default)]
+    pub thinking: Option<String>,
     /// The card that manages this one, if any.
     #[serde(default)]
     pub parent: Option<String>,
@@ -81,6 +84,7 @@ pub struct NewCard {
     pub name: String,
     pub model: Option<String>,
     pub tools: Option<Vec<String>>,
+    pub thinking: Option<String>,
     pub parent: Option<String>,
     pub created_by: String,
 }
@@ -258,6 +262,7 @@ impl Store {
                 working_dir: None,
                 model: None,
                 tools: None,
+                thinking: None,
                 parent: None,
                 replace_system_prompt: false,
                 created_by: "human".to_string(),
@@ -365,6 +370,7 @@ impl Store {
             working_dir: None,
             model: new.model,
             tools: new.tools,
+            thinking: new.thinking,
             parent: new.parent,
             replace_system_prompt: false,
             created_by: new.created_by,
@@ -601,6 +607,14 @@ pub fn recommended_limits(cpus: usize) -> Limits {
         max_cards: max_running * 2,
         max_running,
     }
+}
+
+/// True for the reasoning-effort words a card may carry as its `thinking` level.
+pub fn is_thinking_level(level: &str) -> bool {
+    matches!(
+        level,
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
 }
 
 pub fn parse_plan(text: &str) -> Vec<PlanItem> {

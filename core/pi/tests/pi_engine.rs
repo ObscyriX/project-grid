@@ -108,6 +108,17 @@ async fn models_can_be_listed_and_set() {
 }
 
 #[tokio::test]
+async fn thinking_levels_can_be_set_and_unknown_ones_are_rejected() {
+    let (agent, _events) = start("basic").await;
+    assert_eq!(agent.set_thinking("high").await, Ok(()));
+    assert!(matches!(
+        agent.set_thinking("extreme").await,
+        Err(AgentError::Rejected(_))
+    ));
+    agent.stop(WAIT).await;
+}
+
+#[tokio::test]
 async fn abort_settles_the_run_as_aborted() {
     let (agent, mut events) = start("slow").await;
     agent.send("Hi").await.unwrap();
@@ -258,10 +269,14 @@ async fn a_tap_sees_the_command_and_every_record_both_ways() {
     assert!(from.iter().any(|r| r["type"] == "message_update"));
 
     agent.models().await.unwrap();
+    agent.set_thinking("medium").await.unwrap();
     agent.stop(WAIT).await;
     until(&mut events, |e| matches!(e, AgentEvent::Exited { .. })).await;
     let seen = tap.0.lock().unwrap().clone();
     assert!(seen.iter().any(|(k, t)| *k == TapKind::ToEngine && t.contains("get_available_models")));
+    assert!(seen
+        .iter()
+        .any(|(k, t)| *k == TapKind::ToEngine && t.contains("set_thinking_level") && t.contains("medium")));
     let (kind, text) = seen.last().unwrap();
     assert_eq!(*kind, TapKind::Exit, "the exit is the last thing shown");
     let exit: serde_json::Value = serde_json::from_str(text).unwrap();

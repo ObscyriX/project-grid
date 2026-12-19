@@ -163,6 +163,7 @@ async fn check(arguments: Vec<String>) -> Result<(), String> {
         session_dir: session_dir.clone(),
         model,
         tools: None,
+        thinking: None,
         system_prompt_file: None,
         replace_system_prompt: false,
         skill_dirs: Vec::new(),

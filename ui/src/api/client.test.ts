@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+﻿import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiError, createApi } from './client'
 
@@ -48,11 +48,11 @@ describe('createApi', () => {
     const { api: client, calls } = api([{ body: { id: 'demo' } }, { body: { id: 'demo' } }, { body: { id: 'w' } }])
     await client.createProject({ name: 'Demo', git: false })
     await client.updateProject('demo', { group: 'g' })
-    await client.addCard('demo', { name: 'W', parent: 'main' })
+    await client.addCard('demo', { name: 'W', parent: 'main', thinking: 'high' })
     expect(calls.map((c) => [c.method, c.url, c.body])).toEqual([
       ['POST', 'http://core:8787/api/projects', { name: 'Demo', git: false }],
       ['PATCH', 'http://core:8787/api/projects/demo', { group: 'g' }],
-      ['POST', 'http://core:8787/api/projects/demo/cards', { name: 'W', parent: 'main' }],
+      ['POST', 'http://core:8787/api/projects/demo/cards', { name: 'W', parent: 'main', thinking: 'high' }],
     ])
     expect(calls[0].headers['content-type']).toContain('application/json')
   })
@@ -102,6 +102,16 @@ describe('createApi', () => {
       ['GET', '/api/fs', undefined],
       ['GET', '/api/fs?path=%2Fx%20y', undefined],
       ['PUT', '/api/projects/demo/cards/main/model', { provider: 'gw', id: 'big' }],
+    ])
+  })
+
+  it('sets a card reasoning effort, including back to the default', async () => {
+    const { api: client, calls } = api([{ body: { ok: true } }, { body: { ok: true } }])
+    await client.setThinking('demo', 'main', 'high')
+    await client.setThinking('demo', 'main', null)
+    expect(calls.map((c) => [c.method, c.url.replace('http://core:8787', ''), c.body])).toEqual([
+      ['PUT', '/api/projects/demo/cards/main/thinking', { thinking: 'high' }],
+      ['PUT', '/api/projects/demo/cards/main/thinking', { thinking: null }],
     ])
   })
 

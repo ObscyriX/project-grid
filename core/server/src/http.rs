@@ -1,6 +1,7 @@
 use aic_debug::{Entry, Level};
 use aic_store::{
-    recommended_limits, Card, CardFile, Device, Limits, NewCard, NewProject, Project, StoreError,
+    is_thinking_level, recommended_limits, Card, CardFile, Device, Limits, NewCard, NewProject,
+    Project, StoreError,
 };
 use aic_vcs::{Git, VcsError};
 use axum::body::{to_bytes, Body, Bytes};
@@ -303,6 +304,10 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route("/api/projects/{p}/cards/{c}/scripts", get(card_scripts))
         .route("/api/projects/{p}/cards/{c}/models", get(card_models))
         .route("/api/projects/{p}/cards/{c}/model", put(set_card_model))
+        .route(
+            "/api/projects/{p}/cards/{c}/thinking",
+            put(set_card_thinking),
+        )
         .route("/api/projects/{p}/git", get(git_status))
         .route("/api/projects/{p}/git/{action}", post(git_action))
         .route("/api/ws", get(websocket))
@@ -953,6 +958,7 @@ struct CreateCardBody {
     name: String,
     model: Option<String>,
     tools: Option<Vec<String>>,
+    thinking: Option<String>,
     parent: Option<String>,
     device: Option<String>,
 }
@@ -966,6 +972,14 @@ async fn create_card(
     if body.name.is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "name is required"));
     }
+    if let Some(level) = &body.thinking {
+        if !is_thinking_level(level) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                format!("unknown thinking level: {level}"),
+            ));
+        }
+    }
     if let Some(device) = &body.device {
         require_device(&state, &project, device)?;
     }
@@ -978,6 +992,7 @@ async fn create_card(
                 name: body.name,
                 model: body.model,
                 tools: body.tools,
+                thinking: body.thinking,
                 parent: body.parent,
                 created_by: "human".to_string(),
             },
@@ -1331,6 +1346,40 @@ async fn set_card_model(
     state
         .runtime
         .set_model(&project, &card, &body.provider, &body.id)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize, Default)]
+struct ThinkingBody {
+    #[serde(default)]
+    thinking: PatchField<Option<String>>,
+}
+
+async fn set_card_thinking(
+    State(state): State<AppState>,
+    AxumPath((project, card)): AxumPath<(String, String)>,
+    body: Result<Json<ThinkingBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let thinking = match body.thinking {
+        PatchField::Present(value) => value,
+        PatchField::Missing => {
+            return Err(error(StatusCode::BAD_REQUEST, "thinking is required"))
+        }
+    };
+    if let Some(level) = &thinking {
+        if !is_thinking_level(level) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                format!("unknown thinking level: {level}"),
+            ));
+        }
+    }
+    state
+        .runtime
+        .set_thinking(&project, &card, thinking)
         .await
         .map_err(map_runtime)?;
     Ok(Json(json!({"ok": true})))

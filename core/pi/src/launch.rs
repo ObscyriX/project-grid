@@ -10,6 +10,7 @@ pub struct SessionSpec {
     pub session_dir: PathBuf,
     pub model: Option<String>,
     pub tools: Option<Vec<String>>,
+    pub thinking: Option<String>,
     pub system_prompt_file: Option<PathBuf>,
     pub replace_system_prompt: bool,
     pub skill_dirs: Vec<PathBuf>,
@@ -59,6 +60,9 @@ pub fn build_command(spec: &SessionSpec) -> Result<LaunchCommand, PiError> {
     }
     if let Some(tools) = &spec.tools {
         args.extend(["--tools".to_string(), tools.join(",")]);
+    }
+    if let Some(thinking) = &spec.thinking {
+        args.extend(["--thinking".to_string(), thinking.clone()]);
     }
     if let Some(path) = &spec.system_prompt_file {
         args.extend([

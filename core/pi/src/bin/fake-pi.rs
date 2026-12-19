@@ -228,6 +228,31 @@ fn handle_command(
                 );
             }
         }
+        "set_thinking_level" => {
+            let level = parsed["level"].as_str();
+            let known = matches!(
+                level,
+                Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+            );
+            if known {
+                let level = level.unwrap();
+                let _ = write_response(
+                    out,
+                    id_ref,
+                    "set_thinking_level",
+                    true,
+                    Some(json!({"data": {"level": level}})),
+                );
+            } else {
+                let _ = write_response(
+                    out,
+                    id_ref,
+                    "set_thinking_level",
+                    false,
+                    Some(json!({"error": "Unknown thinking level"})),
+                );
+            }
+        }
         "prompt" => {
             if *streaming {
                 if parsed.get("streamingBehavior").is_some() {

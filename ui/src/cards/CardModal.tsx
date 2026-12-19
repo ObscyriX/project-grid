@@ -30,6 +30,7 @@ import {
 
 import type { Card as CardData, CardState, CardStatus } from '../api/types'
 import { modelLabel } from '../state/models'
+import { thinkingLabel } from '../state/thinking'
 import { CardChat } from '../chat/CardChat'
 import { ActivityPanel } from './ActivityPanel'
 import { PlanPanel } from './PlanPanel'
@@ -119,6 +120,11 @@ export function CardModal({
                 {card.model ?? 'default'}
               </TooltipContent>
             </Tooltip>
+            {card.thinking && (
+              <span title="Reasoning effort">
+                {thinkingLabel(card.thinking)}
+              </span>
+            )}
             <span>
               ${(status?.cost ?? 0).toFixed(3)}
             </span>

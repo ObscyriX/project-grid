@@ -40,3 +40,37 @@ export function zoomAt(
 export function panBy(view: Viewport, dx: number, dy: number): Viewport {
   return { ...view, x: view.x + dx, y: view.y + dy }
 }
+
+/**
+ * Scales and centres the content so all of it fits inside the canvas with a small margin.
+ * The scale never goes above 100%. Unusable sizes fall back to the reset view.
+ */
+export function fitView(
+  canvasWidth: number,
+  canvasHeight: number,
+  contentWidth: number,
+  contentHeight: number,
+  margin = 24,
+): Viewport {
+  const usableWidth = canvasWidth - margin * 2
+  const usableHeight = canvasHeight - margin * 2
+  if (
+    !Number.isFinite(usableWidth) ||
+    !Number.isFinite(usableHeight) ||
+    usableWidth <= 0 ||
+    usableHeight <= 0 ||
+    !Number.isFinite(contentWidth) ||
+    !Number.isFinite(contentHeight) ||
+    contentWidth <= 0 ||
+    contentHeight <= 0
+  ) {
+    return resetView()
+  }
+  const scale = Math.min(1, usableWidth / contentWidth, usableHeight / contentHeight)
+  if (!Number.isFinite(scale) || scale <= 0) return resetView()
+  return {
+    scale,
+    x: (canvasWidth - contentWidth * scale) / 2,
+    y: (canvasHeight - contentHeight * scale) / 2,
+  }
+}

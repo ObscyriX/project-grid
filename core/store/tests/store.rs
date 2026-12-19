@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use aic_store::{
-    parse_plan, recommended_limits, script_from_skill, slug, CardFile, Limits, NewCard, NewProject, PlanState, Store,
-    StoreError,
+    is_thinking_level, parse_plan, recommended_limits, script_from_skill, slug, CardFile, Limits, NewCard, NewProject,
+    PlanState, Store, StoreError,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -60,6 +60,7 @@ fn a_new_project_has_one_card_and_its_folders() {
     assert_eq!((main.id.as_str(), main.engine.as_str(), main.device.as_str()), ("main", "pi", "local"));
     assert_eq!(main.created_by, "human");
     assert_eq!(main.parent, None);
+    assert_eq!(main.thinking, None);
 
     let root = dir.path().join("projects").join("order-sync");
     assert_eq!(store.project_dir("order-sync"), root);
@@ -131,12 +132,14 @@ fn cards_can_be_added_changed_and_removed() {
                 tools: Some(vec!["read".into()]),
                 parent: Some("main".into()),
                 created_by: "lead".into(),
+                thinking: Some("high".into()),
             },
         )
         .unwrap();
     assert_eq!(worker.id, "worker-a");
     assert_eq!(worker.parent.as_deref(), Some("main"));
     assert_eq!(worker.created_by, "lead");
+    assert_eq!(worker.thinking.as_deref(), Some("high"));
     assert_eq!((worker.engine.as_str(), worker.device.as_str()), ("pi", "local"));
     assert!(store.card_dir("alpha", "worker-a").is_dir());
 
@@ -150,6 +153,7 @@ fn cards_can_be_added_changed_and_removed() {
     let mut changed = worker.clone();
     changed.model = Some("gw/large".into());
     changed.name = "Renamed".into();
+    changed.thinking = Some("xhigh".into());
     store.update_card("alpha", changed.clone()).unwrap();
     let loaded = store.load_project("alpha").unwrap();
     assert_eq!(loaded.cards.iter().find(|c| c.id == "worker-a"), Some(&changed));
@@ -157,6 +161,16 @@ fn cards_can_be_added_changed_and_removed() {
     store.remove_card("alpha", "worker-a").unwrap();
     assert_eq!(store.load_project("alpha").unwrap().cards.len(), 1);
     assert!(matches!(store.remove_card("alpha", "worker-a"), Err(StoreError::NotFound(_))));
+}
+
+#[test]
+fn thinking_levels_are_checked() {
+    for level in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        assert!(is_thinking_level(level), "{level} should be a level");
+    }
+    for level in ["", "default", "High", "extra high", "extreme"] {
+        assert!(!is_thinking_level(level), "{level:?} should not be a level");
+    }
 }
 
 #[test]

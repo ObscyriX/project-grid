@@ -17,7 +17,7 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 
 1. **Start a card** — (`Runtime::start_card`)
    - In: a project and a card.
-   - Does: nothing when the card's agent is already running. Otherwise finds the card's device, writes the full system prompt (step 8) to `system-prompt.md` in the card's folder on that device, and starts the card's engine with: the card ID as session ID, the chat folder as session folder, the card's model and tools, the script folders that exist, and the working folder (the card's, else the project's, else the project's `work` folder). For a card on another device the paths are that device's, under `<home>/.aic/projects/<project>/`, and the engine is given a wrapper that runs its command there.
+   - Does: nothing when the card's agent is already running. Otherwise finds the card's device, writes the full system prompt (step 8) to `system-prompt.md` in the card's folder on that device, and starts the card's engine with: the card ID as session ID, the chat folder as session folder, the card's model, tools and reasoning effort (`thinking`, when set), the script folders that exist, and the working folder (the card's, else the project's, else the project's `work` folder). For a card on another device the paths are that device's, under `<home>/.aic/projects/<project>/`, and the engine is given a wrapper that runs its command there.
    - Out: state `idle`.
    - Fails: `NotFound` for an unknown project, card, engine or device; `Limit` when the project already has `max_running` agents running; `Agent` when the engine does not start.
 
@@ -45,8 +45,10 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 
    - A worker's run in which the model call failed is not reported as a result. Its open assignments fail, and the lead is told which worker failed and the error text, the same way as when a worker's agent crashes.
 
-7. **Models** — (`Runtime::models`, `set_model`)
+7. **Models and reasoning effort** — (`Runtime::models`, `set_model`, `set_thinking`)
    - Does: `models` starts the card when needed and asks its agent. `set_model` saves `provider/id` as the card's model and, when the agent is running, switches it.
+   - Does: `set_thinking` checks the level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or null for the engine default), saves it on the card, and acts on a running agent: a level is sent to the agent at once. Clearing it to null restarts the agent now when it is idle, or marks it for restart after the run settles when it is running, so the next start uses the engine's default. A card whose agent is not running just keeps the saved value for its next start.
+   - Fails: `Invalid` for an unknown level; `NotFound` for an unknown project or card.
 
 8. **System prompt** — (`Runtime::system_prompt`, `set_prompt`)
    - Does: the full prompt is the card's `prompt.md`, then the card rules (where its notes, plan and scripts are), then, for a card with workers or one that may add cards, the lead rules listing its workers. `set_prompt` writes `prompt.md`; a running agent is restarted so it takes effect, at once when idle and after the run settles when busy.
@@ -80,7 +82,7 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 
     | Event | Level | When | `data` |
     |---|---|---|---|
-    | `card.start` | info | A card's agent is about to be started | `device`, `model` |
+    | `card.start` | info | A card's agent is about to be started | `device`, `model`, `thinking` |
     | `card.state` | info; error for `failed` | A card's state changes | `state`, `detail` |
     | `card.stop` | info | A card's agent is asked to stop | |
     | `card.restart` | warn | An agent on another device dropped and is being started again | `try`, `of`, `detail` |
@@ -101,7 +103,7 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 
 ## Tests
 
-- `core/server/tests/runtime.rs`, with the [fake Pi](./fake-pi.md) as the engine: a message on a stopped card; logged and live events with matching numbers; status through a run, a tool call, an abort, a stop and a crash; the running limit; plan events only on change; the system prompt's parts; two workers assigned at once and both reports arriving; an unknown worker; a worker's blocks ignored; adding a card when allowed and when not; the chain cap; models; prompt change with restart; a card on a stand-in remote device whose files and command go through its host; restarts after a drop, their cap and reset, and none for a local card; bringing remote files home; scripts listed from the card's device; checking a device that works, one whose engine is missing, and one that does not exist; a failed model call kept on the card until its next run; a worker's failed model call reaching the lead as a failure; and in debug mode, a card's life and its engine traffic in the log, a crash in the error file with its reason, and hand-offs with who and why.
+- `core/server/tests/runtime.rs`, with the [fake Pi](./fake-pi.md) as the engine: a message on a stopped card; logged and live events with matching numbers; status through a run, a tool call, an abort, a stop and a crash; the running limit; plan events only on change; the system prompt's parts; two workers assigned at once and both reports arriving; an unknown worker; a worker's blocks ignored; adding a card when allowed and when not; the chain cap; models; reasoning effort saved, sent to a running agent, cleared with a restart or after the run settles, and an unknown level refused; prompt change with restart; a card on a stand-in remote device whose files and command go through its host; restarts after a drop, their cap and reset, and none for a local card; bringing remote files home; scripts listed from the card's device; checking a device that works, one whose engine is missing, and one that does not exist; a failed model call kept on the card until its next run; a worker's failed model call reaching the lead as a failure; and in debug mode, a card's life and its engine traffic in the log, a crash in the error file with its reason, and hand-offs with who and why.
 
 ## Decisions
 

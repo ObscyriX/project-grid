@@ -44,6 +44,7 @@ import {
 import type { Card as CardData } from '../api/types'
 import { useApp } from '../state/store'
 import { modelLabel } from '../state/models'
+import { thinkingLabel } from '../state/thinking'
 import { CardSettingsDialog } from '../dialogs/CardSettingsDialog'
 import { ModelDialog } from '../dialogs/ModelDialog'
 import { PromptDialog } from '../dialogs/PromptDialog'
@@ -54,6 +55,8 @@ export function Card({ card }: { card: CardData }) {
   const projectId = useApp((state) => state.detail?.project.id)
   const view = useApp((state) => state.views[card.id])
   const status = useApp((state) => state.detail?.status[card.id])
+  const detail = useApp((state) => state.detail)
+  const views = useApp((state) => state.views)
   const expanded = useApp((state) => state.expanded === card.id)
   const [promptOpen, setPromptOpen] = useState(false)
   const [modelOpen, setModelOpen] = useState(false)
@@ -65,6 +68,14 @@ export function Card({ card }: { card: CardData }) {
   const lastError = view?.last_error ?? status?.last_error ?? null
   const collapsedLine = status?.action ?? lastError ??
     status?.last_reply?.split('\n')[0] ?? 'Ready'
+  const planTotal = view?.plan?.items.length ?? 0
+  const planDone = view?.plan?.items.filter((item) => item.state === 'done').length ?? 0
+  const workers = (detail?.project.cards ?? []).filter((item) => item.parent === card.id)
+  const workerStates = workers.map(
+    (worker) => views[worker.id]?.state ?? detail?.status[worker.id]?.state ?? 'stopped',
+  )
+  const workersRunning = workerStates.filter((workerState) => workerState === 'running').length
+  const workersFailed = workerStates.filter((workerState) => workerState === 'failed').length
 
   const mutate = async (action: () => Promise<unknown>) => {
     if (!api || !projectId) return
@@ -157,6 +168,22 @@ export function Card({ card }: { card: CardData }) {
           >
             {collapsedLine}
           </p>
+          {(planTotal > 0 || workers.length > 0) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              {planTotal > 0 && (
+                <span>
+                  {planDone}/{planTotal} steps
+                </span>
+              )}
+              {workers.length > 0 && (
+                <span>
+                  {workers.length} {workers.length === 1 ? 'worker' : 'workers'}
+                  {workersRunning > 0 && ` · ${workersRunning} running`}
+                  {workersFailed > 0 && ` · ${workersFailed} failed`}
+                </span>
+              )}
+            </div>
+          )}
           {state === 'failed' && (status?.detail || view?.detail) && (
             <Alert variant="destructive">
               <AlertDescription>
@@ -274,6 +301,7 @@ export function Card({ card }: { card: CardData }) {
                 }}
               >
                 {modelLabel(card.model)}
+                {card.thinking && ` · ${thinkingLabel(card.thinking)}`}
               </button>
             </TooltipTrigger>
             <TooltipContent>
