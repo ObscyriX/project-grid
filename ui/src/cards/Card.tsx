@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import {
   Bot,
-  ChevronDown,
   Cpu,
   FileText,
+  Maximize2,
   Play,
   Settings,
   Square,
@@ -44,13 +44,10 @@ import {
 import type { Card as CardData } from '../api/types'
 import { useApp } from '../state/store'
 import { modelLabel } from '../state/models'
-import { CardChat } from '../chat/CardChat'
 import { CardSettingsDialog } from '../dialogs/CardSettingsDialog'
 import { ModelDialog } from '../dialogs/ModelDialog'
 import { PromptDialog } from '../dialogs/PromptDialog'
-import { ActivityPanel } from './ActivityPanel'
-import { PlanPanel } from './PlanPanel'
-import { ScriptsPanel } from './ScriptsPanel'
+import { CardModal } from './CardModal'
 
 export function Card({ card }: { card: CardData }) {
   const api = useApp((state) => state.api)
@@ -105,14 +102,9 @@ export function Card({ card }: { card: CardData }) {
   return (
     <>
       <UiCard
-        className={
-          expanded
-            ? 'relative w-[calc(100vw-320px)] max-w-[900px] min-w-72'
-            : 'relative w-72 cursor-pointer'
-        }
-        onClick={() => {
-          if (!expanded) useApp.getState().expand(card.id)
-        }}
+        data-card={card.id}
+        className="relative w-72 cursor-pointer"
+        onClick={() => useApp.getState().expand(card.id)}
       >
         <CardHeader>
           <CardTitle className="flex min-w-0 items-center gap-2">
@@ -154,56 +146,23 @@ export function Card({ card }: { card: CardData }) {
               </Badge>
             )}
           </div>
-          {expanded && (
-            <Button
-              variant="ghost"
-              size="icon-xs"
-              className="absolute right-3 top-3"
-              onClick={(event) => {
-                event.stopPropagation()
-                useApp.getState().expand(null)
-              }}
-            >
-              <ChevronDown />
-              <span className="sr-only">
-                Collapse
-              </span>
-            </Button>
-          )}
         </CardHeader>
         <CardContent className="space-y-3">
-          {!expanded && (
-            <p
-              className={
-                !status?.action && lastError
-                  ? 'truncate text-sm text-destructive'
-                  : 'truncate text-sm text-muted-foreground'
-              }
-            >
-              {collapsedLine}
-            </p>
-          )}
+          <p
+            className={
+              !status?.action && lastError
+                ? 'truncate text-sm text-destructive'
+                : 'truncate text-sm text-muted-foreground'
+            }
+          >
+            {collapsedLine}
+          </p>
           {state === 'failed' && (status?.detail || view?.detail) && (
             <Alert variant="destructive">
               <AlertDescription>
                 {status?.detail ?? view?.detail}
               </AlertDescription>
             </Alert>
-          )}
-          {expanded && (
-            <div className="grid gap-4">
-              <div className="h-[480px] overflow-hidden rounded-lg border">
-                <CardChat
-                  cardId={card.id}
-                  onChangeModel={() => setModelOpen(true)}
-                />
-              </div>
-              <div className="grid gap-3 md:grid-cols-3">
-                <PlanPanel cardId={card.id} />
-                <ActivityPanel cardId={card.id} />
-                <ScriptsPanel cardId={card.id} />
-              </div>
-            </div>
           )}
         </CardContent>
         <CardFooter className="flex-col items-stretch gap-2 text-xs text-muted-foreground">
@@ -244,6 +203,26 @@ export function Card({ card }: { card: CardData }) {
                   Stop run
                 </Button>
               )}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      useApp.getState().expand(card.id)
+                    }}
+                  >
+                    <Maximize2 />
+                    <span className="sr-only">
+                      Open card
+                    </span>
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  Open card
+                </TooltipContent>
+              </Tooltip>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button size="icon-xs" variant="ghost">
@@ -303,6 +282,24 @@ export function Card({ card }: { card: CardData }) {
           </Tooltip>
         </CardFooter>
       </UiCard>
+      <CardModal
+        card={card}
+        open={expanded}
+        onOpenChange={(next) => {
+          if (!next) useApp.getState().expand(null)
+        }}
+        state={state}
+        status={status}
+        lastError={lastError}
+        busy={busy}
+        onStart={start}
+        onAbort={abort}
+        onPrompt={() => setPromptOpen(true)}
+        onModel={() => setModelOpen(true)}
+        onSettings={() => setSettingsOpen(true)}
+        onStopAgent={() => setConfirm('stop')}
+        onRemove={() => setConfirm('remove')}
+      />
       <PromptDialog
         card={card}
         open={promptOpen}

@@ -1,6 +1,6 @@
 # Flow: ui
 
-**Purpose:** The page the human uses: a sidebar of projects, the cards of the open project with their chats and sub-cards, and the popups for prompts, models, settings and git.
+**Purpose:** The page the human uses: a sidebar of projects, a pan/zoom canvas of the open project's cards, the big view of one card in a modal, and the popups for prompts, models, settings and git.
 **Starts at:** The browser opening the address `aic-server` prints, which carries the token (`/?token=...`).
 **Ends with:** Calls to the [server API](./server-api.md) and a page that follows the live event stream.
 **Model:** mai-code-2
@@ -47,7 +47,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 6. **Cards** — `ui/src/cards/Board.tsx`, `ui/src/cards/Card.tsx`
    - Model: mai-code-2
-   - Does: draws the open project's cards in a fixed layout: cards without a parent in the top row, each one's workers beneath it. A card is compact (name, model, state, what it is doing, cost) until clicked, then expanded with its chat and sub-cards. A failed card shows why. Buttons: start, stop the agent, system prompt, model, remove. An "add card" button asks for a name and an optional parent.
+   - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row, each one's workers beneath it. A card is always compact (name, model, state, what it is doing, cost); clicking it opens the big view (step 18) in a modal. A failed card shows why. Buttons: start, stop the agent, system prompt, model, settings, remove. An "add card" button asks for a name and an optional parent.
 
 7. **Chat** — `ui/src/chat/CardChat.tsx`, `ui/src/chat/convert.ts` (`toThreadMessages`)
    - Model: mai-code-2
@@ -55,7 +55,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 8. **Sub-cards** — `ui/src/cards/PlanPanel.tsx`, `ui/src/cards/ActivityPanel.tsx`, `ui/src/cards/ScriptsPanel.tsx`
    - Model: mai-code-2
-   - Does: three panels attached to an expanded card, each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status. Activity: the tool calls, newest first, running ones marked with their output so far, and a stop button that aborts the run. Scripts: each script's name and description, shared ones marked.
+   - Does: three panels attached to a card's big view (step 18), each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status. Activity: the tool calls, newest first, running ones marked with their output so far, and a stop button that aborts the run. Scripts: each script's name and description, shared ones marked.
 
 9. **Popups** — `ui/src/dialogs/PromptDialog.tsx`, `ui/src/dialogs/ModelDialog.tsx`
    - Model: mai-code-2
@@ -101,6 +101,18 @@ Files that are set up or generated, not written by hand, and so appear in no ste
     - When the card's saved model is not in the list, a banner says so and shows the raw ID. "Use model" stays disabled until a model from the list is chosen, so it can never do nothing silently.
     - Favourites, recent and failed models are kept in the browser's local storage under `aic.models`; they are not sent to the server.
 
+18. **Big card view** — `ui/src/cards/CardModal.tsx`, `ui/src/cards/Card.tsx`, `ui/src/state/store.ts`
+    - Model: mai-code-2
+    - Does: clicking a compact card on the canvas, or its Open button, opens a modal filling most of the window with that card's full view. The modal has the card's name, state and model in its header, the chat filling the height on the left (same `CardChat` as before), and the Plan, Activity and Scripts panels on the right. The card's menu actions (system prompt, model, settings, stop, remove) stay available from the compact card and the modal.
+    - Does: only one card's modal is open at a time. Closing it (the close button or Escape) returns to the canvas with the card still compact. Sending, stopping and streaming keep working while the modal is open because the data stays in the store; a card is never expanded inline on the canvas and opening a project no longer opens a card by itself.
+    - Fails: the same errors as the chat and panels show there (a failed call, a panel that could not load).
+
+19. **Canvas** — `ui/src/cards/Board.tsx`, `ui/src/state/viewport.ts` (`zoomAt`, `clampZoom`, `panBy`, `resetView`)
+    - Model: mai-code-2
+    - Does: the open project's cards sit on one canvas surface. A wheel over the canvas zooms in or out around the pointer, between a minimum and a maximum scale; dragging empty canvas moves the view. A "Reset view" button puts the zoom back to 100% and the view back at the top left. Zooming and panning change only the view, never the card positions or the project data.
+    - Does: card positions are still computed from the parent relation (lead above its workers, connector lines as before). Cards are not draggable and positions are not saved.
+    - Fails: with no project open the canvas is not shown (welcome screen as before).
+
 ## Tests
 
 - `ui/src/state/events.test.ts`: every event type, streaming replies, tool calls, duplicate events, a failed model call, waiting for the first word, notice levels, and that the given view is not changed.
@@ -108,10 +120,11 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 - `ui/src/state/models.test.ts`: groups, relative names, the upstream, free models, search, the card's label, and a saved model that is no longer listed.
 - `ui/src/state/modelPrefs.test.ts`: recent, favourites and failed models, kept across reloads and safe with broken storage.
 - `ui/src/state/elapsed.test.ts`: how a wait is written.
+- `ui/src/state/viewport.test.ts`: zoom around a point, the scale limits, panning and resetting the view.
 - `ui/src/api/client.test.ts`: addresses, the token header, bodies, network access, devices, and errors, with a stand-in for `fetch`.
 - `ui/src/chat/convert.test.ts`: how chat items become thread messages.
 - `npm run build` in `ui/`: the whole UI type-checks and builds.
-- By hand in a browser against `aic-server` running the fake Pi: steps 1 to 13.
+- By hand in a browser against `aic-server` running the fake Pi: steps 1 to 19.
 
 ## Decisions
 
@@ -124,4 +137,5 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 - 2026-12-19 [must] Only `api/` talks to the server, only `state/` holds data, and only `chat/` imports assistant-ui.
 - 2026-12-19 [active] The token is kept for the browser tab only (session storage).
 - 2026-12-19 [active] The layout is fixed. Dragging cards and drawing connections (React Flow) are left for later.
+- 2026-12-19 [active] Cards sit on a pan/zoom canvas and a card's full view (chat and the Plan, Activity and Scripts panels) opens in a modal, as the human asked. Positions stay computed from the parent relation; saving positions is left for later.
 - 2026-12-19 [active] On this machine Node must be started with `--use-system-ca` for the shadcn registry, because the company proxy's certificate is in the Windows store and not in Node's own list. Certificate checks stay on.

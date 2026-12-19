@@ -191,7 +191,7 @@ export const useApp = create<AppState>()((set, get) => {
         openId: id,
         detail,
         views,
-        expanded: ids.length === 1 ? ids[0] : null,
+        expanded: null,
         ready: true,
         error: null,
       })
@@ -242,18 +242,22 @@ export const useApp = create<AppState>()((set, get) => {
 
       const latest = get()
       const views = { ...latest.views, ...additions }
+      const expanded =
+        latest.expanded &&
+        detail.project.cards.some((card) => card.id === latest.expanded)
+          ? latest.expanded
+          : null
       if (missing.length > 0) {
-        const ids = cardIds(detail)
         set({
           detail,
           projects,
           views,
-          expanded: ids.length === 1 ? ids[0] : latest.expanded,
+          expanded,
           ready: true,
           error: null,
         })
       } else {
-        set({ detail, projects, ready: true, error: null })
+        set({ detail, projects, expanded, ready: true, error: null })
       }
     } catch (error) {
       set({ error: readError(error) })
