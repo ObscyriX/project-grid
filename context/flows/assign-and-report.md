@@ -53,3 +53,5 @@ A block is a fenced code block whose opening line is three backticks followed by
 - 2026-12-19 [active] The rules given to a lead show real, working blocks. An earlier version broke up the example so the rules held no live block; that guarded against nothing, since a system prompt is never searched, and it showed agents a form the tool would not accept.
 - 2026-12-19 [active] Each project has a cap on assignments per lead reply chain; see the card runtime.
 - 2026-12-19 [active] Worker assignments default to `session: fresh` (clearing the worker's chat while keeping its notes, plan and scripts on disk) to avoid context rot and token growth between unrelated sub-tasks. `Main` can pass `session: continue` for follow-ups on the same task.
+- 2026-12-20 [must] When delegating parallel work to multiple workers, `Main` must assign non-overlapping file sets (or use separate `git worktree` branches) so two agents never edit the same file at the same time.
+- 2026-12-20 [active] Cards may declare DAG dependencies (`depends_on`) and optional sibling validation chaining (e.g. Worker A implements → Worker B tests/validates → reports to `Main`). Cycles are rejected.

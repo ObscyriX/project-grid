@@ -35,10 +35,12 @@ import {
 import type { Card as CardData, CardState, CardStatus } from '../api/types'
 import { emptyCardView } from '../state/events'
 import { modelLabel } from '../state/models'
+import { formatTokens, formatTokensPerSec } from '../state/format'
 import { thinkingLabel } from '../state/thinking'
 import { useApp } from '../state/store'
 import { CardChat } from '../chat/CardChat'
 import { ActivityPanel } from './ActivityPanel'
+import { ContextPanel } from './ContextPanel'
 import { PlanPanel } from './PlanPanel'
 import { ScriptsPanel } from './ScriptsPanel'
 
@@ -119,7 +121,10 @@ export function CardModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[90vh] w-[calc(100vw-2rem)] max-w-[1200px] flex-col gap-3 overflow-hidden sm:max-w-[1200px]">
+      <DialogContent
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        className="flex h-[90vh] w-[calc(100vw-2rem)] max-w-[1200px] flex-col gap-3 overflow-hidden sm:max-w-[1200px]"
+      >
         <DialogHeader className="shrink-0 gap-2 border-b pb-3 pr-10">
           <DialogTitle className="flex min-w-0 items-center gap-2">
             <Bot className="size-4 shrink-0" />
@@ -172,11 +177,13 @@ export function CardModal({
               </span>
             )}
             <span>
-              ${(status?.cost ?? 0).toFixed(3)}
+              {formatTokens((status?.input_tokens ?? 0) + (status?.output_tokens ?? 0))} tokens
             </span>
-            <span>
-              {(status?.input_tokens ?? 0) + (status?.output_tokens ?? 0)} tokens
-            </span>
+            {state === 'running' && (status?.tokens_per_sec ?? 0) > 0 && (
+              <span>
+                {formatTokensPerSec(status?.tokens_per_sec ?? 0)}
+              </span>
+            )}
             <div className="ml-auto flex items-center gap-1">
               <Button
                 size="xs"
@@ -254,6 +261,14 @@ export function CardModal({
             <PlanPanel cardId={card.id} />
             <ActivityPanel cardId={card.id} />
             <ScriptsPanel cardId={card.id} />
+            <div className="rounded-lg border p-3">
+              <div className="mb-2 text-xs font-medium text-muted-foreground">
+                Context &amp; Shared Memory
+              </div>
+              <div className="h-64">
+                <ContextPanel cardId={card.id} />
+              </div>
+            </div>
           </aside>
         </div>
         <Dialog

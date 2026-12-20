@@ -47,6 +47,12 @@ pub struct Device {
     pub engine_command: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CardPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: String,
@@ -70,6 +76,12 @@ pub struct Card {
     pub replace_system_prompt: bool,
     /// "human" or "lead".
     pub created_by: String,
+    /// Optional saved canvas coordinates for free/auto-arranged layout.
+    #[serde(default)]
+    pub position: Option<CardPosition>,
+    /// Optional IDs of cards whose result this card waits on (DAG edges).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -266,6 +278,8 @@ impl Store {
                 parent: None,
                 replace_system_prompt: false,
                 created_by: "human".to_string(),
+                position: None,
+                depends_on: Vec::new(),
             }],
         };
 
@@ -339,6 +353,61 @@ impl Store {
         write_project_json(&file, project)
     }
 
+    /// Saves a card's canvas position (`x`, `y`) in `project.json`.
+    pub fn set_card_position(
+        &self,
+        project_id: &str,
+        card_id: &str,
+        position: CardPosition,
+    ) -> Result<Card, StoreError> {
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return Err(StoreError::Invalid("position must be finite numbers".to_string()));
+        }
+        let mut project = self.load_project(project_id)?;
+        let card = project
+            .cards
+            .iter_mut()
+            .find(|card| card.id == card_id)
+            .ok_or_else(|| StoreError::NotFound(card_id.to_string()))?;
+        card.position = Some(position);
+        let updated = card.clone();
+        self.save_project(&project)?;
+        Ok(updated)
+    }
+
+    /// Clones an existing project's cards, prompts, positions, and dependencies
+    /// into a new project *without* copying chat logs, notes, or plans.
+    pub fn clone_project_template(
+        &self,
+        source_project: &str,
+        new_name: &str,
+    ) -> Result<Project, StoreError> {
+        let source = self.load_project(source_project)?;
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Invalid("project name cannot be empty".to_string()));
+        }
+        let created = self.create_project(NewProject {
+            name: trimmed.to_string(),
+            group: source.group.clone(),
+            working_dir: None,
+        })?;
+        let mut cloned = self.load_project(&created.id)?;
+        cloned.lead_can_add_cards = source.lead_can_add_cards;
+        cloned.limits = source.limits.clone();
+        cloned.cards = source.cards.clone();
+
+        for card in &cloned.cards {
+            let dir = self.card_dir(&cloned.id, &card.id);
+            fs::create_dir_all(&dir).map_err(|err| StoreError::Io(err.to_string()))?;
+            if let Ok(prompt) = self.read_card_file(source_project, &card.id, CardFile::Prompt) {
+                let _ = self.write_card_file(&cloned.id, &card.id, CardFile::Prompt, &prompt);
+            }
+        }
+        self.save_project(&cloned)?;
+        Ok(cloned)
+    }
+
     pub fn add_card(&self, project: &str, new: NewCard) -> Result<Card, StoreError> {
         let _guard = self
             .projects_lock
@@ -374,6 +443,8 @@ impl Store {
             parent: new.parent,
             replace_system_prompt: false,
             created_by: new.created_by,
+            position: None,
+            depends_on: Vec::new(),
         };
         fs::create_dir_all(self.card_dir(project, &card.id))
             .map_err(|error| StoreError::Io(error.to_string()))?;

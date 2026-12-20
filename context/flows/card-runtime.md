@@ -12,6 +12,7 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 - `{"type":"state","state":"stopped|idle|running|failed","detail":...}` when the card's state changes.
 - `{"type":"plan","text":...,"items":[{"text","state"}]}` when the card's plan file changes.
 - `{"type":"assignment","id","lead","worker","task","status":"sent|reported|failed"}` in the lead's log.
+- `{"type":"session_reset"}` when `new_session` resets the card's chat session, so reloads and other tabs stay cleared.
 
 ## Steps
 
@@ -116,3 +117,5 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 - 2026-12-19 [active] Any unexpected end on another device is treated as a drop. The runtime does not try to tell a lost connection from a crash of the agent there; the cap on tries is what stops a loop.
 - 2026-12-19 [active] A human message to a card that is running is queued behind the run, not used to interrupt it. Abort is the way to interrupt.
 - 2026-12-19 [active] `new_session` clears chat history (and starts a fresh session ID/file) while leaving the card's notes, detailed notes, plan and scripts untouched on disk.
+- 2026-12-20 [must] Project `running` state is derived strictly from the runtime's live card states (single source of truth), so sidebar and canvas can never disagree.
+- 2026-12-20 [active] `CardStatus` includes rolling `tokens_per_sec` during an active run; replacing Pi with another engine is verified by `core/agent/tests/contract.rs`.

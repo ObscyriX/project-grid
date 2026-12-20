@@ -303,3 +303,27 @@ fn card_rules_say_how_to_keep_each_file() {
         "short enough to sit in every card's prompt"
     );
 }
+
+#[test]
+fn validate_dependencies_accepts_dag_and_rejects_cycles_and_missing() {
+    use aic_coord::validate_dependencies;
+
+    let valid = vec![
+        ("main".to_string(), vec![]),
+        ("worker-a".to_string(), vec![]),
+        ("worker-b".to_string(), vec!["worker-a".to_string()]),
+    ];
+    assert!(validate_dependencies(&valid).is_ok());
+
+    let self_loop = vec![("a".to_string(), vec!["a".to_string()])];
+    assert!(validate_dependencies(&self_loop).unwrap_err().contains("itself"));
+
+    let unknown = vec![("a".to_string(), vec!["missing".to_string()])];
+    assert!(validate_dependencies(&unknown).unwrap_err().contains("unknown"));
+
+    let cycle = vec![
+        ("a".to_string(), vec!["b".to_string()]),
+        ("b".to_string(), vec!["a".to_string()]),
+    ];
+    assert!(validate_dependencies(&cycle).unwrap_err().contains("cycle"));
+}

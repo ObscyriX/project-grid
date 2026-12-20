@@ -259,3 +259,33 @@ describe('connect', () => {
     expect(FakeSocket.made[0].url).toBe('wss://core.example/api/ws?token=t')
   })
 })
+
+describe('approvals, memory and event limits', () => {
+  it('calls approval, memory and event limit routes', async () => {
+    const f = fakeFetch([
+      { status: 200, body: { mode: 'assisted', items: [] } },
+      { status: 200, body: { ok: true } },
+      { status: 200, body: { mode: 'manual' } },
+      { status: 200, body: { text: 'shared note' } },
+      { status: 200, body: { ok: true, text: 'shared note\nnew' } },
+      { status: 200, body: [] },
+    ])
+    const client = createApi({ base: 'http://core', token: 't', fetch: f.fetch })
+
+    await expect(client.approvals()).resolves.toEqual({ mode: 'assisted', items: [] })
+    await client.decideApproval(7, { decision: 'allow_similar' })
+    await expect(client.setApprovalMode('manual')).resolves.toBe('manual')
+    await expect(client.projectMemory('demo')).resolves.toBe('shared note')
+    await expect(client.promoteMemory('demo', 'new', 'main')).resolves.toBe('shared note\nnew')
+    await expect(client.events('demo', 'main', 10, false, 25)).resolves.toEqual([])
+
+    expect(f.calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'GET http://core/api/approvals',
+      'POST http://core/api/approvals/7/decide',
+      'PUT http://core/api/settings/approval-mode',
+      'GET http://core/api/projects/demo/memory',
+      'POST http://core/api/projects/demo/memory/promote',
+      'GET http://core/api/projects/demo/cards/main/events?since=10&include_deltas=false&limit=25',
+    ])
+  })
+})

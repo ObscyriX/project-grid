@@ -565,8 +565,13 @@ async fn a_chat_over_http() {
         .await;
     assert_eq!(with_deltas, Value::Array(events.clone()));
 
+    assert_eq!(status["tokens_per_sec"].as_f64(), Some(0.0));
+
     let (_, listed) = s.get("/api/projects").await;
-    assert_eq!(listed[0]["running"], true);
+    assert_eq!(
+        listed[0]["running"], false,
+        "an idle agent does not make the project running"
+    );
     assert_eq!(listed[0]["cards"][0]["state"], "idle");
 
     assert_eq!(s.post(&format!("{card}/abort"), json!({})).await.0, 200);
@@ -583,6 +588,125 @@ async fn a_chat_over_http() {
         .0,
         404
     );
+}
+
+#[tokio::test]
+async fn events_limit_returns_the_tail_after_filtering() {
+    let s = srv().await;
+    s.demo(false).await;
+    let card = "/api/projects/demo/cards/main";
+    assert_eq!(
+        s.post(&format!("{card}/message"), json!({"text": "hello"}))
+            .await
+            .0,
+        202
+    );
+    s.until("the reply", &format!("{card}/status"), |v| {
+        v["state"] == "idle" && v["last_reply"] == "hello"
+    })
+    .await;
+
+    let all = s
+        .get(&format!("{card}/events?since=0"))
+        .await
+        .1
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(all.len() >= 4, "not enough events: {all:?}");
+
+    let tail = s.get(&format!("{card}/events?since=0&limit=3")).await.1;
+    let tail = tail.as_array().unwrap();
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail, &all[all.len() - 3..]);
+    let seqs: Vec<u64> = tail
+        .iter()
+        .map(|event| event["seq"].as_u64().unwrap())
+        .collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[0] < pair[1]),
+        "ascending: {seqs:?}"
+    );
+
+    let (_, huge) = s.get(&format!("{card}/events?since=0&limit=1000")).await;
+    assert_eq!(huge.as_array().unwrap(), &all);
+    let (_, none) = s.get(&format!("{card}/events?since=0&limit=0")).await;
+    assert_eq!(none, json!([]));
+
+    let without_deltas = s
+        .get(&format!("{card}/events?since=0&include_deltas=false"))
+        .await
+        .1
+        .as_array()
+        .unwrap()
+        .clone();
+    let filtered_tail = s
+        .get(&format!(
+            "{card}/events?since=0&include_deltas=false&limit=2"
+        ))
+        .await
+        .1;
+    assert_eq!(
+        filtered_tail.as_array().unwrap(),
+        &without_deltas[without_deltas.len() - 2..]
+    );
+    assert!(filtered_tail
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|event| event["event"]["type"] != "text_delta"
+            && event["event"]["type"] != "thinking_delta"));
+
+    let since = all[1]["seq"].as_u64().unwrap();
+    let after_since = s
+        .get(&format!("{card}/events?since={since}&limit=2"))
+        .await
+        .1;
+    let expected_from_since = all
+        .iter()
+        .filter(|event| event["seq"].as_u64().unwrap() > since)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        after_since.as_array().unwrap(),
+        &expected_from_since[expected_from_since.len() - 2..]
+    );
+}
+
+#[tokio::test]
+async fn project_running_is_true_only_while_a_card_is_running() {
+    let s = srv().await;
+    s.demo(false).await;
+    let card = "/api/projects/demo/cards/main";
+    assert_eq!(
+        s.patch(card, json!({"model": "scenario:slow"})).await.0,
+        200
+    );
+    assert_eq!(
+        s.post(&format!("{card}/message"), json!({"text": "go"}))
+            .await
+            .0,
+        202
+    );
+    let status = s
+        .until("the run to start", &format!("{card}/status"), |v| {
+            v["state"] == "running"
+        })
+        .await;
+    assert!(
+        status["tokens_per_sec"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "tokens_per_sec should be present and non-negative: {status}"
+    );
+    let (_, listed) = s.get("/api/projects").await;
+    assert_eq!(listed[0]["running"], true);
+    assert_eq!(listed[0]["cards"][0]["state"], "running");
+
+    assert_eq!(s.post(&format!("{card}/stop"), json!({})).await.0, 200);
+    let (_, listed) = s.get("/api/projects").await;
+    assert_eq!(listed[0]["running"], false);
+    assert_eq!(listed[0]["cards"][0]["state"], "stopped");
+    let status = s.get(&format!("{card}/status")).await.1;
+    assert_eq!(status["tokens_per_sec"].as_f64(), Some(0.0));
 }
 
 #[tokio::test]
@@ -1805,4 +1929,139 @@ fn the_default_port_is_8790() {
             "got {line}"
         );
     }
+}
+
+#[tokio::test]
+async fn approvals_memory_and_resources_over_http() {
+    let s = srv().await;
+    s.demo(false).await;
+
+    // Approvals list, mode switching, and 404 on unknown decision ID.
+    let (status, body) = s.get("/api/approvals").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["mode"], "assisted");
+    assert_eq!(body["items"], json!([]));
+
+    let (status, body) = s
+        .put("/api/settings/approval-mode", json!({"mode": "manual"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["mode"], "manual");
+    let (status, body) = s.get("/api/settings/approval-mode").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["mode"], "manual");
+
+    let (status, _) = s
+        .post("/api/approvals/999/decide", json!({"decision": "allow"}))
+        .await;
+    assert_eq!(status, 404);
+
+    // Shared project memory read, empty rejection, and promote append.
+    let (status, body) = s.get("/api/projects/demo/memory").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["text"], "");
+
+    let (status, _) = s
+        .post("/api/projects/demo/memory/promote", json!({"text": "   "}))
+        .await;
+    assert_eq!(status, 400);
+
+    let (status, body) = s
+        .post(
+            "/api/projects/demo/memory/promote",
+            json!({"text": "Always run contract tests", "source_card": "main"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(body["text"]
+        .as_str()
+        .unwrap()
+        .contains("Always run contract tests"));
+    let (status, body) = s.get("/api/projects/demo/memory").await;
+    assert_eq!(status, 200);
+    assert!(body["text"].as_str().unwrap().contains("From `main`"));
+
+    // Safe media resource streaming and path-traversal rejection.
+    let work_dir = s
+        .dir
+        .path()
+        .join("home")
+        .join("projects")
+        .join("demo")
+        .join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(work_dir.join("sample.png"), [137u8, 80, 78, 71]).unwrap();
+
+    let resp = s
+        .client
+        .get(format!("{}/api/projects/demo/resources/sample.png", s.base))
+        .bearer_auth(&s._handle.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), &[137u8, 80, 78, 71]);
+
+    let (status, _) = s
+        .get("/api/projects/demo/resources/..%2F..%2Fsecret.txt")
+        .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn card_position_and_clone_template_over_http() {
+    let s = srv().await;
+    s.demo(false).await;
+
+    // Save canvas position on main card.
+    let (status, card) = s
+        .put(
+            "/api/projects/demo/cards/main/position",
+            json!({"x": 120.5, "y": 240.0}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(card["position"], json!({"x": 120.5, "y": 240.0}));
+
+    // Write prompt and notes; cloning must keep prompt & position but drop notes.
+    assert_eq!(
+        s.put(
+            "/api/projects/demo/cards/main/files/prompt",
+            json!({"text": "You are the Grid lead."}),
+        )
+        .await
+        .0,
+        200
+    );
+    s.store
+        .write_card_file("demo", "main", aic_store::CardFile::Notes, "old chat notes")
+        .unwrap();
+
+    let (status, cloned) = s
+        .post("/api/projects/demo/clone-template", json!({"name": "Demo Copy"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(cloned["id"], "demo-copy");
+    assert_eq!(
+        cloned["cards"][0]["position"],
+        json!({"x": 120.5, "y": 240.0})
+    );
+    assert_eq!(
+        s.get("/api/projects/demo-copy/cards/main/files/prompt")
+            .await
+            .1,
+        json!({"text": "You are the Grid lead."})
+    );
+    assert_eq!(
+        s.get("/api/projects/demo-copy/cards/main/files/notes")
+            .await
+            .1,
+        json!({"text": ""})
+    );
 }

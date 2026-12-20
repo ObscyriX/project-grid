@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react'
 import type { ExternalStoreAdapter, ThreadMessageLike } from '@assistant-ui/react'
-import { Unlock } from 'lucide-react'
+import { Loader2, Square, Unlock } from 'lucide-react'
 import { toast } from 'sonner'
 import { Thread } from '@/components/assistant-ui/elements/thread.aui'
 import { Button } from '@/components/ui/button'
@@ -20,7 +20,97 @@ type Props = {
   onChangeModel: () => void
 }
 
+type ThreadPart = Exclude<ThreadMessageLike['content'], string>[number]
+
 const EMPTY_VIEW = emptyCardView()
+
+const NO_REPLY_PLACEHOLDER = '(no reply text)'
+const EMPTY_REPLY_TEXT = 'Worker finished with no text output'
+
+function toolNames(parts: readonly ThreadPart[]): string[] {
+  const names: string[] = []
+  for (const part of parts) {
+    if (part.type === 'tool-call') {
+      const record = part as unknown as { toolName?: string }
+      names.push(record.toolName ?? 'tool')
+    }
+  }
+  return names
+}
+
+function toolSummaryLine(names: string[]): string {
+  const counts = new Map<string, number>()
+  for (const name of names) {
+    counts.set(name, (counts.get(name) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
+    .join(', ')
+}
+
+function emptyReplyText(names: string[]): string {
+  if (names.length === 0) return EMPTY_REPLY_TEXT
+  return `${EMPTY_REPLY_TEXT}\n\nTools used: ${toolSummaryLine(names)}`
+}
+
+/**
+ * Replaces the engine's `(no reply text)` placeholder and gives an empty
+ * assistant reply a clear message plus a summary of the tools it ran.
+ */
+function polishMessages(messages: ThreadMessageLike[]): ThreadMessageLike[] {
+  return messages.map((message) => {
+    if (typeof message.content === 'string') {
+      if (!message.content.includes(NO_REPLY_PLACEHOLDER)) return message
+      return {
+        ...message,
+        content: message.content.replaceAll(
+          NO_REPLY_PLACEHOLDER,
+          EMPTY_REPLY_TEXT,
+        ),
+      }
+    }
+
+    const parts = message.content
+    const names = toolNames(parts)
+    const running = message.status?.type === 'running'
+    let changed = false
+    let nextParts: ThreadPart[] = parts.map((part): ThreadPart => {
+      if (part.type !== 'text') return part
+      const raw = (part as unknown as { text: string }).text
+      let text = raw.replaceAll(NO_REPLY_PLACEHOLDER, EMPTY_REPLY_TEXT)
+      if (message.role === 'assistant' && !running && text.trim() === '') {
+        text = emptyReplyText(names)
+      }
+      if (text === raw) return part
+      changed = true
+      return { ...part, text } as ThreadPart
+    })
+
+    if (
+      message.role === 'assistant' &&
+      !running &&
+      !nextParts.some(
+        (part) =>
+          part.type === 'text' &&
+          ((part as unknown as { text?: string }).text ?? '').trim() !== '',
+      )
+    ) {
+      nextParts = [{ type: 'text', text: emptyReplyText(names) } as ThreadPart, ...nextParts]
+      changed = true
+    }
+
+    return changed ? { ...message, content: nextParts } : message
+  })
+}
+
+/** The waiting row without its own stop button; the chat has one clear Stop control. */
+function WaitingWithoutStop() {
+  return (
+    <div className="[&_button]:hidden">
+      <WaitingForModel />
+    </div>
+  )
+}
 
 export function CardChat({ cardId, onChangeModel }: Props) {
   const api = useApp((state) => state.api)
@@ -33,12 +123,16 @@ export function CardChat({ cardId, onChangeModel }: Props) {
       null,
   )
   const [directChat, setDirectChat] = useState(false)
+  const [stopping, setStopping] = useState(false)
   // A worker card starts locked again whenever another card is shown.
   useEffect(() => {
     setDirectChat(false)
   }, [cardId])
   const locked = isWorker && !directChat
-  const messages = useMemo(() => toThreadMessages(view.items), [view.items])
+  const messages = useMemo(
+    () => polishMessages(toThreadMessages(view.items)),
+    [view.items],
+  )
   const retryText = lastUserText(view)
   const retry = useCallback(async () => {
     if (!retryText || !api || !projectId) return
@@ -64,6 +158,16 @@ export function CardChat({ cardId, onChangeModel }: Props) {
       throw caught
     }
   }, [api, cardId, projectId])
+  const stopFromControl = useCallback(async () => {
+    setStopping(true)
+    try {
+      await stop()
+    } catch {
+      // The error was already shown as a toast.
+    } finally {
+      setStopping(false)
+    }
+  }, [stop])
   const adapter = useMemo<ExternalStoreAdapter<ThreadMessageLike>>(() => ({
     messages,
     isRunning: view?.running ?? false,
@@ -109,17 +213,37 @@ export function CardChat({ cardId, onChangeModel }: Props) {
             // Bottom padding for the message list, so the composer never
             // overlaps the last line of a reply.
             '[&_[data-slot=aui\\_message-group]]:mb-24',
+            // The chat shows one Stop control above the thread, not one in the
+            // composer and another in the waiting row.
+            '[&_.aui-composer-cancel]:hidden',
             // A locked worker card keeps its composer out of reach.
             locked && '[&_[data-slot=aui\\_composer-shell]]:hidden',
           ]
             .filter(Boolean)
             .join(' ')}
         >
+          {view.running && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/30 px-3 py-1.5">
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin text-primary" />
+                Run in progress
+              </span>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={stopping}
+                onClick={() => void stopFromControl()}
+              >
+                <Square />
+                Stop
+              </Button>
+            </div>
+          )}
           <Thread
             autoFocus={false}
             components={{
               SystemMessage: ChatSystemMessage,
-              BeforeComposer: WaitingForModel,
+              BeforeComposer: WaitingWithoutStop,
             }}
           />
           {locked && (

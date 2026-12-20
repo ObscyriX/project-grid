@@ -102,6 +102,17 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
       }
       break
 
+    case 'session_reset':
+      next = {
+        ...next,
+        items: [],
+        running: false,
+        run_started_ms: null,
+        waiting: false,
+        last_error: null,
+      }
+      break
+
     case 'usage':
       next = {
         ...next,

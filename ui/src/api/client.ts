@@ -1,6 +1,10 @@
 import type {
+  ApprovalDecisionBody,
+  ApprovalMode,
+  ApprovalsResponse,
   Card,
   CardFileName,
+  CardPosition,
   CardStatus,
   DeviceCheck,
   Envelope,
@@ -51,12 +55,22 @@ export interface Api {
   listFolders(path?: string): Promise<FolderListing>
   /** One snapshot of the machine's CPU, RAM, disk and network use. */
   systemResources(): Promise<SystemResources>
+  /** Pending human-in-the-loop approvals across all projects plus the global mode. */
+  approvals(): Promise<ApprovalsResponse>
+  decideApproval(id: number, body: ApprovalDecisionBody): Promise<void>
+  setApprovalMode(mode: ApprovalMode): Promise<ApprovalMode>
+  /** Shared project memory (`memory.md`). */
+  projectMemory(project: string): Promise<string>
+  promoteMemory(project: string, text: string, sourceCard?: string): Promise<string>
 
   projects(): Promise<ProjectSummary[]>
   createProject(body: NewProject): Promise<Project>
   importProject(body: ImportProject): Promise<Project>
   project(id: string): Promise<ProjectDetail>
   updateProject(id: string, patch: ProjectPatch): Promise<Project>
+  /** Clones a project's cards, prompts, positions and dependencies without chat/notes. */
+  cloneTemplate(project: string, name: string): Promise<Project>
+  setCardPosition(project: string, card: string, position: CardPosition): Promise<Card>
 
   /** Adds a device to a project, or replaces the one with the same ID. */
   setDevice(project: string, id: string, body: DeviceBody): Promise<Project>
@@ -74,8 +88,8 @@ export interface Api {
   newSession(project: string, card: string): Promise<CardStatus>
   sendMessage(project: string, card: string, text: string): Promise<void>
   status(project: string, card: string): Promise<CardStatus>
-  /** The logged events after number `since`. `includeDeltas` omits the streaming deltas when false. */
-  events(project: string, card: string, since: number, includeDeltas?: boolean): Promise<StoredEvent[]>
+  /** The logged events after number `since`. `includeDeltas` omits streaming deltas when false. */
+  events(project: string, card: string, since: number, includeDeltas?: boolean, limit?: number): Promise<StoredEvent[]>
 
   cardFile(project: string, card: string, name: CardFileName): Promise<string>
   setPrompt(project: string, card: string, text: string): Promise<void>
@@ -193,12 +207,30 @@ export function createApi(_options: ApiOptions): Api {
     recommendedLimits: () => get<Limits>('/api/limits/recommended'),
     listFolders: (path) => get<FolderListing>(path === undefined ? '/api/fs' : `/api/fs?path=${encodeURIComponent(path)}`),
     systemResources: () => get<SystemResources>('/api/system/resources'),
+    approvals: () => get<ApprovalsResponse>('/api/approvals'),
+    decideApproval: (id, body) =>
+      send<void>(`/api/approvals/${encodeURIComponent(String(id))}/decide`, 'POST', body),
+    setApprovalMode: (mode) =>
+      send<{ mode: ApprovalMode }>('/api/settings/approval-mode', 'PUT', { mode }).then(
+        (answer) => answer.mode,
+      ),
+    projectMemory: (project) =>
+      get<{ text: string }>(`/api/projects/${part(project)}/memory`).then((answer) => answer.text),
+    promoteMemory: (project, text, sourceCard) =>
+      send<{ text: string }>(`/api/projects/${part(project)}/memory/promote`, 'POST', {
+        text,
+        source_card: sourceCard,
+      }).then((answer) => answer.text),
 
     projects: () => get<ProjectSummary[]>('/api/projects'),
     createProject: (body) => send<Project>('/api/projects', 'POST', body),
     importProject: (body) => send<Project>('/api/projects/import', 'POST', body),
     project: (id) => get<ProjectDetail>(`/api/projects/${part(id)}`),
     updateProject: (id, patch) => send<Project>(`/api/projects/${part(id)}`, 'PATCH', patch),
+    cloneTemplate: (project, name) =>
+      send<Project>(`/api/projects/${part(project)}/clone-template`, 'POST', { name }),
+    setCardPosition: (project, card, position) =>
+      send<Card>(`${cardPath(project, card)}/position`, 'PUT', position),
     setDevice: (project, id, body) =>
       send<Project>(`/api/projects/${part(project)}/devices/${part(id)}`, 'PUT', body),
     removeDevice: (project, id) =>
@@ -215,9 +247,10 @@ export function createApi(_options: ApiOptions): Api {
     newSession: (project, card) => send<CardStatus>(`${cardPath(project, card)}/new-session`, 'POST'),
     sendMessage: (project, card, text) => send<void>(`${cardPath(project, card)}/message`, 'POST', { text }),
     status: (project, card) => get<CardStatus>(`${cardPath(project, card)}/status`),
-    events: (project, card, since, includeDeltas) => {
+    events: (project, card, since, includeDeltas, limit) => {
       let path = `${cardPath(project, card)}/events?since=${encodeURIComponent(String(since))}`
       if (includeDeltas !== undefined) path += `&include_deltas=${includeDeltas}`
+      if (limit !== undefined) path += `&limit=${encodeURIComponent(String(limit))}`
       return get<StoredEvent[]>(path)
     },
 

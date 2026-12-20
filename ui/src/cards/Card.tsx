@@ -42,9 +42,10 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 
-import type { Card as CardData } from '../api/types'
+import type { Card as CardData, CardStatus } from '../api/types'
 import { useApp } from '../state/store'
 import { formatElapsed } from '../state/elapsed'
+import { formatTokens, formatTokensPerSec, middleTruncateModel } from '../state/format'
 import { modelLabel } from '../state/models'
 import { thinkingLabel } from '../state/thinking'
 import { CardSettingsDialog } from '../dialogs/CardSettingsDialog'
@@ -73,6 +74,20 @@ export function Card({ card }: { card: CardData }) {
   const runStartedMs = state === 'running' ? view?.run_started_ms ?? null : null
   const collapsedLine = status?.action ?? lastError ??
     status?.last_reply?.split('\n')[0] ?? 'Ready'
+  const totalTokens =
+    (status?.input_tokens ?? view?.input_tokens ?? 0) +
+    (status?.output_tokens ?? view?.output_tokens ?? 0)
+  const statusRate = (
+    status as (CardStatus & { tokens_per_sec?: number | null }) | undefined
+  )?.tokens_per_sec
+  const elapsedMs =
+    runStartedMs !== null ? Math.max(0, now - runStartedMs) : 0
+  const tokensPerSec =
+    typeof statusRate === 'number' && Number.isFinite(statusRate)
+      ? statusRate
+      : elapsedMs > 0
+        ? totalTokens / (elapsedMs / 1000)
+        : 0
 
   // While a run is in progress the elapsed time counts up each second.
   useEffect(() => {
@@ -148,7 +163,7 @@ export function Card({ card }: { card: CardData }) {
     <>
       <UiCard
         data-card={card.id}
-        className="relative w-72 cursor-pointer"
+        className="relative flex min-h-[212px] w-72 cursor-pointer flex-col"
         onClick={() => useApp.getState().expand(card.id)}
       >
         <CardHeader>
@@ -198,7 +213,7 @@ export function Card({ card }: { card: CardData }) {
             )}
           </div>
         </CardHeader>
-        <CardContent className="space-y-3">
+        <CardContent className="flex-1 space-y-3">
           {state === 'running' && liveTool ? (
             <p className="truncate text-sm text-muted-foreground">
               <span className="font-mono">{liveTool.name}</span>
@@ -215,31 +230,29 @@ export function Card({ card }: { card: CardData }) {
               {collapsedLine}
             </p>
           )}
-          {(planTotal > 0 || workers.length > 0) && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-              {planTotal > 0 && (
-                <span className="flex items-center gap-1.5">
-                  {planDone}/{planTotal} steps
+          <div className="flex min-h-4 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            {planTotal > 0 && (
+              <span className="flex items-center gap-1.5">
+                {planDone}/{planTotal} steps
+                <span
+                  className="h-1 w-12 overflow-hidden rounded-full bg-muted"
+                  aria-hidden="true"
+                >
                   <span
-                    className="h-1 w-12 overflow-hidden rounded-full bg-muted"
-                    aria-hidden="true"
-                  >
-                    <span
-                      className="block h-full rounded-full bg-primary transition-all"
-                      style={{ width: `${Math.round((planDone / planTotal) * 100)}%` }}
-                    />
-                  </span>
+                    className="block h-full rounded-full bg-primary transition-all"
+                    style={{ width: `${Math.round((planDone / planTotal) * 100)}%` }}
+                  />
                 </span>
-              )}
-              {workers.length > 0 && (
-                <span>
-                  {workers.length} {workers.length === 1 ? 'worker' : 'workers'}
-                  {workersRunning > 0 && ` · ${workersRunning} running`}
-                  {workersFailed > 0 && ` · ${workersFailed} failed`}
-                </span>
-              )}
-            </div>
-          )}
+              </span>
+            )}
+            {workers.length > 0 && (
+              <span>
+                {workers.length} {workers.length === 1 ? 'worker' : 'workers'}
+                {workersRunning > 0 && ` · ${workersRunning} running`}
+                {workersFailed > 0 && ` · ${workersFailed} failed`}
+              </span>
+            )}
+          </div>
           {state === 'failed' && (status?.detail || view?.detail) && (
             <Alert variant="destructive">
               <AlertDescription>
@@ -250,13 +263,15 @@ export function Card({ card }: { card: CardData }) {
         </CardContent>
         <CardFooter className="flex-col items-stretch gap-2 text-xs text-muted-foreground">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex gap-3">
+            <div className="flex gap-3 tabular-nums">
               <span>
-                ${(status?.cost ?? 0).toFixed(3)}
+                {formatTokens(totalTokens)} tokens
               </span>
-              <span>
-                {(status?.input_tokens ?? 0) + (status?.output_tokens ?? 0)} tokens
-              </span>
+              {state === 'running' && (
+                <span>
+                  {formatTokensPerSec(tokensPerSec)}
+                </span>
+              )}
             </div>
             <div
               className="flex items-center gap-1"
@@ -350,13 +365,12 @@ export function Card({ card }: { card: CardData }) {
               <button
                 type="button"
                 className="max-w-full cursor-pointer self-end truncate text-right text-muted-foreground"
-                style={{ direction: 'rtl' }}
                 onClick={(event) => {
                   event.stopPropagation()
                   setModelOpen(true)
                 }}
               >
-                {modelLabel(card.model)}
+                {middleTruncateModel(modelLabel(card.model), 30)}
                 {card.thinking && ` · ${thinkingLabel(card.thinking)}`}
               </button>
             </TooltipTrigger>

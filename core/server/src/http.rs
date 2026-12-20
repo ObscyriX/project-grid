@@ -27,7 +27,9 @@ use tokio::sync::{broadcast, watch, Mutex};
 use tokio::task::JoinHandle;
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::runtime::RuntimeError;
+use aic_agent::{ApprovalDecision, ApprovalMode};
+use crate::approvals::ApprovalGate;
+use crate::runtime::{CardState, RuntimeError};
 use crate::Runtime;
 
 pub struct ServeOptions {
@@ -84,6 +86,35 @@ struct AppState {
     token: Arc<String>,
     shutdown: watch::Receiver<bool>,
     network: Arc<NetworkAccess>,
+    resources: Arc<Mutex<ResourceSampler>>,
+    approvals: Arc<ApprovalGate>,
+}
+
+/// Persistent samplers so CPU and network rates are deltas between polls rather than
+/// measurements from a newly created, cold `System`.
+struct ResourceSampler {
+    system: System,
+    networks: Networks,
+    last_sample: Instant,
+    last_received: u64,
+    last_transmitted: u64,
+}
+
+impl ResourceSampler {
+    fn new() -> Result<Self, String> {
+        let mut system = System::new().map_err(|error| error.to_string())?;
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+        let networks = Networks::new_with_refreshed_list().map_err(|error| error.to_string())?;
+        let (received, transmitted) = totals(&networks);
+        Ok(Self {
+            system,
+            networks,
+            last_sample: Instant::now(),
+            last_received: received,
+            last_transmitted: transmitted,
+        })
+    }
 }
 
 struct NetworkAccess {
@@ -243,11 +274,15 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         app: OnceLock::new(),
         active: Mutex::new(NetworkListeners::default()),
     });
+    let resources = Arc::new(Mutex::new(ResourceSampler::new()?));
+    let approvals = Arc::new(ApprovalGate::new(ApprovalMode::Assisted));
     let state = AppState {
         runtime: runtime.clone(),
         token: Arc::new(token.clone()),
         shutdown: shutdown_rx,
         network: network.clone(),
+        resources,
+        approvals,
     };
 
     if let Some(info_dir) = options.info_dir {
@@ -271,6 +306,12 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route("/api/server", get(server_info).put(set_server_lan))
         .route("/api/limits/recommended", get(recommended))
         .route("/api/system/resources", get(system_resources))
+        .route("/api/approvals", get(list_approvals))
+        .route("/api/approvals/{id}/decide", post(decide_approval))
+        .route(
+            "/api/settings/approval-mode",
+            get(get_approval_mode).put(set_approval_mode),
+        )
         .route("/api/fs", get(fs_listing))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/import", post(import_project))
@@ -313,6 +354,11 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         )
         .route("/api/projects/{p}/git", get(git_status))
         .route("/api/projects/{p}/git/{action}", post(git_action))
+        .route("/api/projects/{p}/memory", get(project_memory))
+        .route("/api/projects/{p}/memory/promote", post(promote_memory))
+        .route("/api/projects/{p}/resources/{*path}", get(project_resource))
+        .route("/api/projects/{p}/clone-template", post(clone_template))
+        .route("/api/projects/{p}/cards/{c}/position", put(set_card_position))
         .route("/api/ws", get(websocket))
         .route("/api", any(api_not_found))
         .route("/api/", any(api_not_found))
@@ -618,11 +664,15 @@ async fn recommended() -> Json<Value> {
 
 /// A snapshot of this machine for the page: CPU, memory, the disk of the working folder and
 /// the network rate, measured over a short window. Works on Windows and Linux.
-async fn system_resources() -> Result<Json<Value>, Response> {
-    let mut system = System::new()
-        .map_err(|caught| error(StatusCode::INTERNAL_SERVER_ERROR, caught.to_string()))?;
-    system.refresh_cpu_usage();
-    let cpus = system.cpus();
+async fn system_resources(State(state): State<AppState>) -> Result<Json<Value>, Response> {
+    let mut sampler = state.resources.lock().await;
+    let since_last = sampler.last_sample.elapsed();
+    let minimum_gap = Duration::from_millis(250);
+    if since_last < minimum_gap {
+        tokio::time::sleep(minimum_gap - since_last).await;
+    }
+    sampler.system.refresh_cpu_usage();
+    let cpus = sampler.system.cpus();
     let cpu_percent = if cpus.is_empty() {
         0.0
     } else {
@@ -634,9 +684,9 @@ async fn system_resources() -> Result<Json<Value>, Response> {
         }
     };
 
-    system.refresh_memory();
-    let ram_used = system.used_memory();
-    let ram_total = system.total_memory();
+    sampler.system.refresh_memory();
+    let ram_used = sampler.system.used_memory();
+    let ram_total = sampler.system.total_memory();
 
     let disks = Disks::new_with_refreshed_list()
         .map_err(|caught| error(StatusCode::INTERNAL_SERVER_ERROR, caught.to_string()))?;
@@ -658,16 +708,16 @@ async fn system_resources() -> Result<Json<Value>, Response> {
         None => (0, 0),
     };
 
-    // The rate is the change of the cumulative counters over a short window.
-    let mut networks = Networks::new_with_refreshed_list()
-        .map_err(|caught| error(StatusCode::INTERNAL_SERVER_ERROR, caught.to_string()))?;
-    let (received, transmitted) = totals(&networks);
-    let started = Instant::now();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    networks.refresh(true);
-    let (now_received, now_transmitted) = totals(&networks);
-    let seconds = started.elapsed().as_secs_f64().max(0.001);
+    // The rate is the change of the cumulative counters since the previous poll.
+    sampler.networks.refresh(true);
+    let (now_received, now_transmitted) = totals(&sampler.networks);
+    let seconds = sampler.last_sample.elapsed().as_secs_f64().max(0.001);
     let rate = |delta: u64| round1(delta as f64 / seconds);
+    let net_rx = rate(now_received.saturating_sub(sampler.last_received));
+    let net_tx = rate(now_transmitted.saturating_sub(sampler.last_transmitted));
+    sampler.last_received = now_received;
+    sampler.last_transmitted = now_transmitted;
+    sampler.last_sample = Instant::now();
 
     Ok(Json(json!({
         "cpu_percent": round1(cpu_percent),
@@ -675,8 +725,8 @@ async fn system_resources() -> Result<Json<Value>, Response> {
         "ram_total_bytes": ram_total,
         "disk_used_bytes": disk_used,
         "disk_total_bytes": disk_total,
-        "net_rx_bytes_per_sec": rate(now_received.saturating_sub(received)),
-        "net_tx_bytes_per_sec": rate(now_transmitted.saturating_sub(transmitted)),
+        "net_rx_bytes_per_sec": net_rx,
+        "net_tx_bytes_per_sec": net_tx,
     })))
 }
 
@@ -748,11 +798,15 @@ async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, Res
     let projects = state.runtime.store().list_projects().map_err(map_store)?;
     let mut summaries = Vec::new();
     for project in projects {
+        let mut running = false;
         let cards = project
             .cards
             .iter()
             .map(|card| {
                 let status = state.runtime.status(&project.id, &card.id)?;
+                if status.state == CardState::Running {
+                    running = true;
+                }
                 Ok(json!({
                     "id": card.id,
                     "name": card.name,
@@ -767,7 +821,7 @@ async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, Res
             "id": project.id,
             "name": project.name,
             "group": project.group,
-            "running": state.runtime.any_running(&project.id),
+            "running": running,
             "cards": cards,
         }));
     }
@@ -1311,6 +1365,7 @@ async fn card_status(
 struct EventsQuery {
     since: Option<u64>,
     include_deltas: Option<bool>,
+    limit: Option<usize>,
 }
 
 async fn card_events(
@@ -1330,6 +1385,11 @@ async fn card_events(
                 Some("thinking_delta" | "text_delta")
             )
         });
+    }
+    if let Some(limit) = query.limit {
+        if events.len() > limit {
+            events = events.split_off(events.len() - limit);
+        }
     }
     Ok(Json(
         serde_json::to_value(events).expect("events serialize"),
@@ -1853,6 +1913,204 @@ async fn api_not_found() -> Response {
 
 async fn not_found_page() -> Response {
     not_found("page")
+}
+
+async fn list_approvals(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "mode": state.approvals.mode(),
+        "items": state.approvals.list_pending(),
+    }))
+}
+
+async fn get_approval_mode(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "mode": state.approvals.mode() }))
+}
+
+#[derive(Deserialize)]
+struct ApprovalModeBody {
+    mode: ApprovalMode,
+}
+
+async fn set_approval_mode(
+    State(state): State<AppState>,
+    body: Result<Json<ApprovalModeBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    state.approvals.set_mode(body.mode);
+    Ok(Json(json!({ "mode": state.approvals.mode() })))
+}
+
+async fn decide_approval(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<u64>,
+    body: Result<Json<ApprovalDecision>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(decision) = body.map_err(bad_json)?;
+    match state.approvals.decide(id, decision) {
+        Some(item) => Ok(Json(json!({ "ok": true, "item": item }))),
+        None => Err(not_found(&format!("approval {id}"))),
+    }
+}
+
+async fn project_memory(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, Response> {
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let path = state
+        .runtime
+        .store()
+        .root()
+        .join("projects")
+        .join(&project.id)
+        .join("memory.md");
+    let text = match tokio::fs::read_to_string(&path).await {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(io_response(err, &path)),
+    };
+    Ok(Json(json!({ "text": text })))
+}
+
+#[derive(Deserialize)]
+struct PromoteMemoryBody {
+    text: String,
+    #[serde(default)]
+    source_card: Option<String>,
+}
+
+async fn promote_memory(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<PromoteMemoryBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    if body.text.trim().is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "text cannot be empty"));
+    }
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let dir = state
+        .runtime
+        .store()
+        .root()
+        .join("projects")
+        .join(&project.id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let path = dir.join("memory.md");
+    let existing = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    let label = body
+        .source_card
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("note");
+    let entry = format!("\n\n---\n**From `{label}`**\n\n{}\n", body.text.trim());
+    let updated = format!("{existing}{entry}");
+    tokio::fs::write(&path, updated.as_bytes())
+        .await
+        .map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    Ok(Json(json!({ "ok": true, "text": updated })))
+}
+
+fn resource_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn project_resource(
+    State(state): State<AppState>,
+    AxumPath((project_id, rel_path)): AxumPath<(String, String)>,
+) -> Result<Response, Response> {
+    let rel = Path::new(&rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid resource path"));
+    }
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let root = project.working_dir.clone().unwrap_or_else(|| {
+        state
+            .runtime
+            .store()
+            .root()
+            .join("projects")
+            .join(&project.id)
+            .join("work")
+    });
+    let full = root.join(rel);
+    let bytes = tokio::fs::read(&full)
+        .await
+        .map_err(|err| io_response(err, &full))?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, resource_mime(&full))],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct CloneTemplateBody {
+    name: String,
+}
+
+async fn clone_template(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<CloneTemplateBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let cloned = state
+        .runtime
+        .store()
+        .clone_project_template(&project_id, &body.name)
+        .map_err(map_store)?;
+    Ok(Json(serde_json::to_value(cloned).unwrap_or_default()))
+}
+
+async fn set_card_position(
+    State(state): State<AppState>,
+    AxumPath((project_id, card_id)): AxumPath<(String, String)>,
+    body: Result<Json<aic_store::CardPosition>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(position) = body.map_err(bad_json)?;
+    let card = state
+        .runtime
+        .store()
+        .set_card_position(&project_id, &card_id, position)
+        .map_err(map_store)?;
+    Ok(Json(serde_json::to_value(card).unwrap_or_default()))
 }
 
 fn bad_json(rejection: axum::extract::rejection::JsonRejection) -> Response {

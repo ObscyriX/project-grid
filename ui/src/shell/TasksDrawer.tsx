@@ -20,8 +20,8 @@ import type { Assignment, PlanItem } from '../api/types'
 import { formatElapsed } from '../state/elapsed'
 import { useApp } from '../state/store'
 
-/** How many finished assignments stay in the list, newest first. */
-const RECENT_LIMIT = 10
+/** How many assignment rows render initially and load per scroll batch. */
+const PAGE_SIZE = 25
 
 function statusVariant(status: Assignment['status']): 'secondary' | 'outline' | 'destructive' {
   if (status === 'sent') return 'secondary'
@@ -165,12 +165,19 @@ export function TasksContent() {
     detail?.project.cards.find((card) => card.id === id)?.name ?? id
   const openCard = (id: string) => useApp.getState().expand(id)
 
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+
   const assignments = detail?.assignments ?? []
-  const activeAssignments = assignments.filter((assignment) => assignment.status === 'sent')
-  const recentAssignments = assignments
-    .filter((assignment) => assignment.status !== 'sent')
-    .slice(-RECENT_LIMIT)
-    .reverse()
+  const sortedAssignments = [...assignments].sort((a, b) => {
+    const aActive = a.status === 'sent' ? 1 : 0
+    const bActive = b.status === 'sent' ? 1 : 0
+    if (aActive !== bActive) return bActive - aActive
+    if (b.created_ms !== a.created_ms) return b.created_ms - a.created_ms
+    return b.id - a.id
+  })
+  const activeCount = assignments.filter((assignment) => assignment.status === 'sent').length
+  const visibleAssignments = sortedAssignments.slice(0, visibleCount)
+  const hasMore = sortedAssignments.length > visibleCount
 
   const plans: { cardId: string; done: number; total: number; items: PlanItem[] }[] = []
   const runningTools: { cardId: string; callId: string; name: string; at_ms: number }[] = []
@@ -254,22 +261,25 @@ export function TasksContent() {
           </Section>
         )}
 
-        {(activeAssignments.length > 0 || recentAssignments.length > 0) && (
-          <Section title="Assignments" count={activeAssignments.length}>
-            {activeAssignments.map((assignment) => (
+        {sortedAssignments.length > 0 && (
+          <Section title="Assignments" count={activeCount}>
+            {visibleAssignments.map((assignment) => (
               <AssignmentRow
                 key={assignment.id}
                 assignment={assignment}
                 onOpen={() => openCard(assignment.worker)}
               />
             ))}
-            {recentAssignments.map((assignment) => (
-              <AssignmentRow
-                key={assignment.id}
-                assignment={assignment}
-                onOpen={() => openCard(assignment.worker)}
-              />
-            ))}
+            {hasMore && (
+              <Button
+                size="xs"
+                variant="ghost"
+                className="w-full"
+                onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
+              >
+                Show more ({sortedAssignments.length - visibleCount} older)
+              </Button>
+            )}
           </Section>
         )}
       </div>

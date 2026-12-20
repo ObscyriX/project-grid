@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc::UnboundedReceiver, Mutex as AsyncMutex};
 
+/// How long recent token samples count toward the rolling tokens-per-second rate.
+const TOKEN_RATE_WINDOW: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CardState {
@@ -45,6 +48,9 @@ pub struct CardStatus {
     pub cost: f64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Rolling token throughput during an active run; 0.0 when not running.
+    #[serde(default)]
+    pub tokens_per_sec: f64,
     pub running_tools: Vec<RunningTool>,
     pub last_reply: Option<String>,
     /// The number of the last event in the card's log.
@@ -219,6 +225,8 @@ impl Runtime {
             parent: None,
             replace_system_prompt: false,
             created_by: "runtime".to_string(),
+            position: None,
+            depends_on: Vec::new(),
         };
         let host = self
             .inner
@@ -383,6 +391,10 @@ struct CardData {
     open_assignments: Vec<u64>,
     assignment_replies: Vec<String>,
     run_model_error: bool,
+    /// Recent actual output-token usage samples: (when, tokens).
+    token_samples: Vec<(Instant, f64)>,
+    /// Recent streamed text/thinking characters used as a live estimate: (when, chars).
+    delta_samples: Vec<(Instant, f64)>,
 }
 
 #[derive(Clone)]
@@ -589,13 +601,9 @@ impl Runtime {
 
     pub fn status(&self, project: &str, card: &str) -> Result<CardStatus, RuntimeError> {
         let slot = self.inner.slot_for(project, card)?;
-        let status = slot
-            .data
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .status
-            .clone();
-        Ok(status)
+        let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
+        update_tokens_per_sec(&mut data, Instant::now());
+        Ok(data.status.clone())
     }
 
     /// True when any card of the project has an agent process running.
@@ -712,6 +720,7 @@ impl RuntimeInner {
                     cost: 0.0,
                     input_tokens: 0,
                     output_tokens: 0,
+                    tokens_per_sec: 0.0,
                     running_tools: Vec::new(),
                     last_reply: None,
                     last_seq,
@@ -732,6 +741,8 @@ impl RuntimeInner {
                 open_assignments: Vec::new(),
                 assignment_replies: Vec::new(),
                 run_model_error: false,
+                token_samples: Vec::new(),
+                delta_samples: Vec::new(),
             }),
         });
         slots.insert(key, slot.clone());
@@ -1044,6 +1055,7 @@ impl RuntimeInner {
         // failed here, before a new task could be recorded against the worker.
         self.fail_worker_assignments(&slot, "its session was reset")
             .await;
+        self.record_event(&slot, json!({"type":"session_reset"}))?;
         self.start_locked(project, card, slot.clone()).await?;
         Ok(())
     }
@@ -1444,15 +1456,22 @@ impl RuntimeInner {
                         let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
                         data.status.last_error = None;
                         data.run_model_error = false;
+                        data.token_samples.clear();
+                        data.delta_samples.clear();
+                        data.status.tokens_per_sec = 0.0;
                     }
                     self.set_state(&slot, CardState::Running, None);
                 }
                 AgentEvent::UserMessage { .. } => {}
-                AgentEvent::TextDelta { .. } => {
+                AgentEvent::TextDelta { text } => {
                     let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
                     data.status.action = Some("replying".to_string());
+                    record_delta(&mut data, &text);
                 }
-                AgentEvent::ThinkingDelta { .. } => {}
+                AgentEvent::ThinkingDelta { text } => {
+                    let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
+                    record_delta(&mut data, &text);
+                }
                 AgentEvent::AssistantMessage { text } => {
                     {
                         let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
@@ -1502,6 +1521,13 @@ impl RuntimeInner {
                     data.status.input_tokens += input_tokens;
                     data.status.output_tokens += output_tokens;
                     data.status.cost += cost;
+                    if data.status.state == CardState::Running {
+                        let now = Instant::now();
+                        data.token_samples.push((now, output_tokens as f64));
+                        // The actual usage covers the text streamed so far in this reply.
+                        data.delta_samples.clear();
+                        update_tokens_per_sec(&mut data, now);
+                    }
                 }
                 AgentEvent::RunSettled { aborted } => {
                     let _ = self.refresh_plan(&slot).await;
@@ -1800,6 +1826,11 @@ impl RuntimeInner {
             } else {
                 None
             };
+            if state != CardState::Running {
+                data.token_samples.clear();
+                data.delta_samples.clear();
+                data.status.tokens_per_sec = 0.0;
+            }
         }
     }
 
@@ -2426,6 +2457,43 @@ impl ResolvedPaths {
         }
         result
     }
+}
+
+fn record_delta(data: &mut CardData, text: &str) {
+    if data.status.state != CardState::Running {
+        return;
+    }
+    let chars = text.chars().count();
+    if chars == 0 {
+        return;
+    }
+    let now = Instant::now();
+    data.delta_samples.push((now, chars as f64));
+    update_tokens_per_sec(data, now);
+}
+
+fn update_tokens_per_sec(data: &mut CardData, now: Instant) -> f64 {
+    if data.status.state != CardState::Running {
+        data.token_samples.clear();
+        data.delta_samples.clear();
+        data.status.tokens_per_sec = 0.0;
+        return 0.0;
+    }
+    data.token_samples
+        .retain(|(at, _)| now.saturating_duration_since(*at) < TOKEN_RATE_WINDOW);
+    data.delta_samples
+        .retain(|(at, _)| now.saturating_duration_since(*at) < TOKEN_RATE_WINDOW);
+    let usage_tokens: f64 = data.token_samples.iter().map(|(_, tokens)| *tokens).sum();
+    let delta_chars: f64 = data.delta_samples.iter().map(|(_, chars)| *chars).sum();
+    let tokens = usage_tokens + delta_chars / 4.0;
+    let rate = tokens / TOKEN_RATE_WINDOW.as_secs_f64();
+    let rate = if rate.is_finite() && rate >= 0.0 {
+        rate
+    } else {
+        0.0
+    };
+    data.status.tokens_per_sec = rate;
+    rate
 }
 
 fn map_store_error(error: aic_store::StoreError) -> RuntimeError {

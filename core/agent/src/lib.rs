@@ -140,3 +140,45 @@ pub trait Engine: Send + Sync {
         spec: AgentSpec,
     ) -> Result<(Box<dyn Agent>, UnboundedReceiver<AgentEvent>), AgentError>;
 }
+
+/// Global human-in-the-loop approval policy for agent actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Every action runs without asking.
+    Auto,
+    /// Low-risk reads run automatically; risky actions wait for confirmation.
+    #[default]
+    Assisted,
+    /// Every action waits for human confirmation.
+    Manual,
+}
+
+/// Risk level attached to an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRisk {
+    Low,
+    High,
+}
+
+/// Engine-neutral request asking the human to approve or reject an action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub project: String,
+    pub card: String,
+    pub action: String,
+    /// Pattern matched when the user chooses `allow_similar` (e.g. tool name or command prefix).
+    pub pattern: String,
+    pub risk: ApprovalRisk,
+    pub preview: Option<String>,
+}
+
+/// Human decision returned to the waiting engine/runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Allow,
+    AllowSimilar,
+    Reject { reason: Option<String> },
+}

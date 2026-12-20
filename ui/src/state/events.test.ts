@@ -340,3 +340,29 @@ describe('lastUserText', () => {
     expect(lastUserText(view)).toBe('second')
   })
 })
+
+describe('session_reset', () => {
+  it('clears chat items and run state while keeping plan, assignments and totals', () => {
+    const view = fold([
+      { type: 'run_started' },
+      { type: 'user_message', text: 'old task' },
+      { type: 'assistant_message', text: 'old reply' },
+      { type: 'usage', input_tokens: 100, output_tokens: 20, cost: 0.5 },
+      { type: 'plan', text: '- [x] done', items: [{ text: 'done', state: 'done' }] },
+      { type: 'assignment', id: 1, lead: 'main', worker: 'w1', task: 'work', status: 'reported' },
+      { type: 'model_error', text: 'boom' },
+      { type: 'session_reset' },
+    ])
+    expect(view.items).toEqual([])
+    expect(view.running).toBe(false)
+    expect(view.waiting).toBe(false)
+    expect(view.run_started_ms).toBeNull()
+    expect(view.last_error).toBeNull()
+    expect(view.seq).toBe(8)
+    expect(view.cost).toBe(0.5)
+    expect(view.input_tokens).toBe(100)
+    expect(view.output_tokens).toBe(20)
+    expect(view.plan?.items).toEqual([{ text: 'done', state: 'done' }])
+    expect(view.assignments).toHaveLength(1)
+  })
+})

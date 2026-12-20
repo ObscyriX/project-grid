@@ -14,6 +14,11 @@ export interface Device {
   engine_command?: string[] | null
 }
 
+export interface CardPosition {
+  x: number
+  y: number
+}
+
 export interface Card {
   id: string
   name: string
@@ -26,6 +31,8 @@ export interface Card {
   parent: string | null
   replace_system_prompt: boolean
   created_by: string
+  position?: CardPosition | null
+  depends_on?: string[]
 }
 
 export interface Project {
@@ -69,6 +76,7 @@ export interface CardStatus {
   cost: number
   input_tokens: number
   output_tokens: number
+  tokens_per_sec?: number
   running_tools: RunningTool[]
   last_reply: string | null
   last_seq: number
@@ -160,6 +168,7 @@ export type AgentEvent =
   | { type: 'state'; state: CardState; detail?: string | null }
   | { type: 'plan'; text: string; items: PlanItem[] }
   | { type: 'assignment'; id: number; lead: string; worker: string; task: string; status: AssignmentStatus }
+  | { type: 'session_reset' }
 
 export interface StoredEvent {
   seq: number
@@ -200,3 +209,27 @@ export interface SystemResources {
 }
 
 export type CardFileName = 'prompt' | 'notes' | 'notes-detail' | 'plan'
+
+export type ApprovalMode = 'auto' | 'assisted' | 'manual'
+export type ApprovalRisk = 'low' | 'high'
+
+export interface PendingApproval {
+  id: number
+  project: string
+  card: string
+  action: string
+  pattern: string
+  risk: ApprovalRisk
+  preview: string | null
+  created_ms: number
+}
+
+export interface ApprovalsResponse {
+  mode: ApprovalMode
+  items: PendingApproval[]
+}
+
+export type ApprovalDecisionBody =
+  | { decision: 'allow' }
+  | { decision: 'allow_similar' }
+  | { decision: 'reject'; reason?: string }

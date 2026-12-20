@@ -331,3 +331,53 @@ fn break_fences(text: &str) -> String {
     }
     safe
 }
+
+/// Validates card DAG dependencies (`depends_on` edges). Rejects self-loops,
+/// references to unknown cards, and cycles.
+pub fn validate_dependencies(nodes: &[(String, Vec<String>)]) -> Result<(), String> {
+    use std::collections::{HashMap, HashSet};
+    let graph: HashMap<&str, &[String]> = nodes
+        .iter()
+        .map(|(id, deps)| (id.as_str(), deps.as_slice()))
+        .collect();
+
+    for (id, deps) in nodes {
+        for dep in deps {
+            if dep == id {
+                return Err(format!("card '{id}' cannot depend on itself"));
+            }
+            if !graph.contains_key(dep.as_str()) {
+                return Err(format!("card '{id}' depends on unknown card '{dep}'"));
+            }
+        }
+    }
+
+    fn visit<'a>(
+        node: &'a str,
+        graph: &HashMap<&'a str, &'a [String]>,
+        visiting: &mut HashSet<&'a str>,
+        visited: &mut HashSet<&'a str>,
+    ) -> Result<(), String> {
+        if visited.contains(node) {
+            return Ok(());
+        }
+        if !visiting.insert(node) {
+            return Err(format!("dependency cycle involving card '{node}'"));
+        }
+        if let Some(deps) = graph.get(node) {
+            for dep in *deps {
+                visit(dep.as_str(), graph, visiting, visited)?;
+            }
+        }
+        visiting.remove(node);
+        visited.insert(node);
+        Ok(())
+    }
+
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for (id, _) in nodes {
+        visit(id.as_str(), &graph, &mut visiting, &mut visited)?;
+    }
+    Ok(())
+}

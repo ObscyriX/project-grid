@@ -156,3 +156,16 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 - 2026-12-19 [active] Each card's canvas view (zoom and pan) is remembered in the browser's local storage, per project, not on the server, like the model picker's favourites. The human asked for the canvas to be easier to use; no server field is needed for a per-browser view.
 - 2026-12-19 [active] Each card has its own reasoning effort, chosen in the model popup and card settings, saved on the card and separate from the model. The human asked for a high/medium/low style control; it is passed to the engine as Pi's thinking level and left to the engine's default when unset.
 - 2026-12-19 [active] On this machine Node must be started with `--use-system-ca` for the shadcn registry, because the company proxy's certificate is in the Windows store and not in Node's own list. Certificate checks stay on.
+- 2026-12-20 [active] **Grid v2 Batch G1–G5 targets:**
+  - Rename branding `aic` → `Grid` (keeping CLI compatibility during transition).
+  - Left sidebar is collapsible to an icon rail; redundant single-project group nesting removed.
+  - Card face removes `cost`, formats tokens in millions (`1.24M`, `45.2k`) + live `tokens/sec`, keeps provider visible via middle truncation + full tooltip, and shows a compact plan/todo pill beside the card on the canvas.
+  - Empty assistant replies render as `"Worker finished with no text output"` plus tool summary rather than `"(no reply text)"`.
+  - Single Stop control during a run (no duplicate checkbox/action confusion).
+  - Activity panel defaults to **closed and lazy-loaded**; when closed, shows only active background tool calls with a Stop button; expanded items show a 1-line summary (`bash: cargo test -p aic-pi`), expandable command/output, copy buttons, and syntax highlighting.
+  - Plan panel uses clear states (`pending`, `running`, `done`, `failed`, `needs review`) and expandable task text.
+  - Devices dialog lists all added devices with status dots (reachable, engine found, version), per-device Test / Edit / Remove buttons, validation hint only on invalid input, realistic `engine_command` placeholder, optional `user`/`port`/`key`/`ProxyJump` fields, clear password-prompt error, and unmistakable `Add device` button state.
+  - Header **Approvals** bell + Jira-style notification tray (see [approvals](./approvals.md)).
+  - **ContextPanel** (card notes/plan + shared `memory.md` + "Save to context" promote button) and **ResourceCard** (image/audio/video preview) (see [resources](./resources.md)).
+  - Free/draggable canvas positions persisted per project + Auto-arrange button; DAG dependency arrows and sibling validation indicators; Templates & Clone-without-chat dialogs.
+  - Performance: lazy-load closed card events, window/virtualize long message lists, and pause heavy updates when tab is hidden.

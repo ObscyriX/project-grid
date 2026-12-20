@@ -9,6 +9,7 @@ import { AlertCircle, RotateCw } from 'lucide-react'
 import { createApi } from '../api/client'
 import { useApp } from '../state/store'
 import { Board } from '../cards/Board'
+import { ApprovalsBell } from './ApprovalsBell'
 import { DevicesDialog } from './DevicesDialog'
 import { GitPanel } from './GitPanel'
 import { MainChatDrawer } from './MainChatDrawer'
@@ -60,10 +61,10 @@ export default function App() {
         <Alert className="max-w-lg">
           <AlertCircle />
           <AlertTitle>
-            Open aic from the server address
+            Open Grid from the server address
           </AlertTitle>
           <AlertDescription>
-            Start aic-server and open the address it prints. The access token is included in that address.
+            Start Grid server and open the address it prints. The access token is included in that address.
           </AlertDescription>
         </Alert>
       </main>
@@ -81,6 +82,10 @@ export default function App() {
             onNetwork={() => setNetworkOpen(true)}
           />
           <main className="flex min-w-0 flex-1 flex-col">
+            <header className="flex h-10 shrink-0 items-center justify-between border-b bg-card/50 px-3">
+              <span className="font-heading text-sm font-semibold tracking-tight">Grid</span>
+              <ApprovalsBell />
+            </header>
             {hasConnected && !connected && (
               <div className="border-b px-4 py-1 text-right text-xs text-muted-foreground">
                 Reconnecting…
