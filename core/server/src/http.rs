@@ -357,6 +357,13 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route("/api/projects/{p}/memory", get(project_memory))
         .route("/api/projects/{p}/memory/promote", post(promote_memory))
         .route("/api/projects/{p}/resources/{*path}", get(project_resource))
+        .route("/api/projects/{p}/media", get(list_project_media))
+        .route("/api/projects/{p}/media-dir", put(set_project_media_dir))
+        .route("/api/projects/{p}/media/file", get(stream_project_media_file))
+        .route(
+            "/api/projects/{p}/cards/{c}/attachments",
+            post(upload_card_attachment),
+        )
         .route("/api/projects/{p}/clone-template", post(clone_template))
         .route("/api/projects/{p}/cards/{c}/position", put(set_card_position))
         .route("/api/ws", get(websocket))
@@ -2038,8 +2045,281 @@ fn resource_mime(path: &Path) -> &'static str {
         Some("ogg") => "audio/ogg",
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("pdf") => "application/pdf",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("csv") => "text/csv; charset=utf-8",
+        Some("txt") | Some("md") => "text/plain; charset=utf-8",
+        Some("json") => "application/json",
         _ => "application/octet-stream",
     }
+}
+
+fn media_kind(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") => Some("image"),
+        Some("mp3" | "wav" | "ogg" | "m4a" | "flac") => Some("audio"),
+        Some("mp4" | "webm" | "mov" | "mkv") => Some("video"),
+        Some("pdf") => Some("pdf"),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct MediaDirQuery {
+    dir: Option<String>,
+}
+
+async fn list_project_media(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<MediaDirQuery>,
+) -> Result<Json<Value>, Response> {
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let dir = query
+        .dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| project.media_dir.clone())
+        .or_else(|| project.working_dir.clone())
+        .unwrap_or_else(|| {
+            state
+                .runtime
+                .store()
+                .root()
+                .join("projects")
+                .join(&project.id)
+                .join("work")
+        });
+
+    let mut entries = tokio::fs::read_dir(&dir)
+        .await
+        .map_err(|err| io_response(err, &dir))?;
+    let mut items = Vec::new();
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+    {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(kind) = media_kind(&path) else {
+            continue;
+        };
+        let size_bytes = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        items.push(json!({
+            "name": name,
+            "path": path.to_string_lossy(),
+            "kind": kind,
+            "size_bytes": size_bytes,
+        }));
+    }
+    items.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .cmp(&b["name"].as_str().unwrap_or("").to_ascii_lowercase())
+    });
+    Ok(Json(json!({
+        "dir": dir.to_string_lossy(),
+        "items": items,
+    })))
+}
+
+#[derive(Deserialize)]
+struct MediaDirBody {
+    dir: Option<String>,
+}
+
+async fn set_project_media_dir(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<MediaDirBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let dir = body
+        .dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let project = state
+        .runtime
+        .store()
+        .set_media_dir(&project_id, dir)
+        .map_err(map_store)?;
+    Ok(Json(json!({
+        "dir": project.media_dir.map(|p| p.to_string_lossy().into_owned()),
+    })))
+}
+
+#[derive(Deserialize)]
+struct MediaFileQuery {
+    path: String,
+}
+
+async fn stream_project_media_file(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<MediaFileQuery>,
+) -> Result<Response, Response> {
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let path = PathBuf::from(&query.path);
+    if media_kind(&path).is_none() {
+        return Err(error(StatusCode::BAD_REQUEST, "unsupported media file type"));
+    }
+    let allowed_roots: Vec<PathBuf> = [
+        project.media_dir.clone(),
+        project.working_dir.clone(),
+        Some(
+            state
+                .runtime
+                .store()
+                .root()
+                .join("projects")
+                .join(&project.id)
+                .join("work"),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| std::fs::canonicalize(p).ok())
+    .collect();
+    let canonical = std::fs::canonicalize(&path).map_err(|err| io_response(err, &path))?;
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "media file is outside allowed project folders",
+        ));
+    }
+    let bytes = tokio::fs::read(&canonical)
+        .await
+        .map_err(|err| io_response(err, &canonical))?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, resource_mime(&canonical))],
+        bytes,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct AttachmentBody {
+    name: String,
+    content_base64: String,
+}
+
+fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character".to_string()),
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+async fn upload_card_attachment(
+    State(state): State<AppState>,
+    AxumPath((project_id, card_id)): AxumPath<(String, String)>,
+    body: Result<Json<AttachmentBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    if !project.cards.iter().any(|card| card.id == card_id) {
+        return Err(not_found(&card_id));
+    }
+    let raw_name = Path::new(&body.name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if raw_name.is_empty() || raw_name.contains("..") || raw_name.contains('/') || raw_name.contains('\\') {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid attachment filename"));
+    }
+    let bytes = decode_base64_simple(&body.content_base64)
+        .map_err(|msg| error(StatusCode::BAD_REQUEST, msg))?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(error(StatusCode::BAD_REQUEST, "attachment exceeds 20 MB limit"));
+    }
+    let root = project.working_dir.clone().unwrap_or_else(|| {
+        state
+            .runtime
+            .store()
+            .root()
+            .join("projects")
+            .join(&project.id)
+            .join("work")
+    });
+    let dir = root.join("attachments");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let target = dir.join(&raw_name);
+    tokio::fs::write(&target, &bytes)
+        .await
+        .map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    Ok(Json(json!({
+        "name": raw_name,
+        "path": target.to_string_lossy(),
+        "mime": resource_mime(&target),
+        "size_bytes": bytes.len(),
+    })))
 }
 
 async fn project_resource(

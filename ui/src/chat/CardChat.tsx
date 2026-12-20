@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react'
 import type { ExternalStoreAdapter, ThreadMessageLike } from '@assistant-ui/react'
-import { Loader2, Square, Unlock } from 'lucide-react'
+import { Loader2, Paperclip, Square, Unlock, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Thread } from '@/components/assistant-ui/elements/thread.aui'
 import { Button } from '@/components/ui/button'
+import type { AttachmentInfo } from '../api/types'
 
 import { useApp } from '../state/store'
 import { emptyCardView, lastUserText } from '../state/events'
@@ -124,10 +125,39 @@ export function CardChat({ cardId, onChangeModel }: Props) {
   )
   const [directChat, setDirectChat] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const [attachments, setAttachments] = useState<AttachmentInfo[]>([])
+  const [uploading, setUploading] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
   // A worker card starts locked again whenever another card is shown.
   useEffect(() => {
     setDirectChat(false)
+    setAttachments([])
   }, [cardId])
+
+  const handleAttach = async (file: File | undefined) => {
+    if (!file || !api || !projectId) return
+    setUploading(true)
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => {
+          const result = String(reader.result ?? '')
+          const comma = result.indexOf(',')
+          resolve(comma >= 0 ? result.slice(comma + 1) : result)
+        }
+        reader.onerror = () => reject(new Error('Could not read file'))
+        reader.readAsDataURL(file)
+      })
+      const saved = await api.uploadAttachment(projectId, cardId, file.name, base64)
+      setAttachments((current) => [...current, saved])
+      toast.success(`Attached ${saved.name}`)
+    } catch (caught) {
+      toast.error(caught instanceof Error ? caught.message : 'Could not attach file')
+    } finally {
+      setUploading(false)
+      if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
   const locked = isWorker && !directChat
   const messages = useMemo(
     () => polishMessages(toThreadMessages(view.items)),
@@ -174,12 +204,20 @@ export function CardChat({ cardId, onChangeModel }: Props) {
     convertMessage: (message) => message,
     onNew: async (message) => {
       if (!api || !projectId) throw new Error('The project is not open')
-      const text = message.content
+      const rawText = message.content
         .filter((part) => part.type === 'text')
         .map((part) => part.text)
         .join('\n')
+      const attachLines = attachments.map(
+        (file) => `[Attached file: ${file.name} (${file.path})]`,
+      )
+      const text =
+        attachLines.length > 0
+          ? `${rawText}\n\n${attachLines.join('\n')}`.trim()
+          : rawText
       try {
         await api.sendMessage(projectId, cardId, text)
+        setAttachments([])
         await useApp.getState().refreshDetail()
       } catch (caught) {
         toast.error(caught instanceof Error ? caught.message : 'Could not send the message')
@@ -196,7 +234,7 @@ export function CardChat({ cardId, onChangeModel }: Props) {
         throw caught
       }
     },
-  }), [api, cardId, messages, projectId, view?.running])
+  }), [api, attachments, cardId, messages, projectId, view?.running])
   const runtime = useExternalStoreRuntime(adapter)
 
   return (
@@ -246,6 +284,44 @@ export function CardChat({ cardId, onChangeModel }: Props) {
               BeforeComposer: WaitingWithoutStop,
             }}
           />
+          {!locked && (
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t bg-muted/20 px-3 py-1.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*,.pdf,.xlsx,.xls,.csv,.txt,.md,.json,audio/*,video/*"
+                className="hidden"
+                onChange={(event) => void handleAttach(event.target.files?.[0])}
+              />
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {uploading ? <Loader2 className="size-3 animate-spin" /> : <Paperclip className="size-3" />}
+                Attach file
+              </Button>
+              {attachments.map((file, idx) => (
+                <span
+                  key={`${file.path}-${idx}`}
+                  className="inline-flex items-center gap-1 rounded border bg-background px-1.5 py-0.5 text-[11px]"
+                >
+                  <span className="max-w-36 truncate">{file.name}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${file.name}`}
+                    onClick={() =>
+                      setAttachments((current) => current.filter((_, i) => i !== idx))
+                    }
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           {locked && (
             <div className="absolute inset-x-0 bottom-0 z-10 bg-background px-4 pb-4 pt-3 md:pb-6">
               <div className="mx-auto w-full max-w-2xl rounded-2xl border bg-muted/30 px-3 py-2.5">

@@ -40,6 +40,7 @@ export interface Project {
   name: string
   group: string | null
   working_dir: string | null
+  media_dir?: string | null
   remote: string | null
   lead_can_add_cards: boolean
   limits: Limits
@@ -233,3 +234,24 @@ export type ApprovalDecisionBody =
   | { decision: 'allow' }
   | { decision: 'allow_similar' }
   | { decision: 'reject'; reason?: string }
+
+export type MediaKind = 'image' | 'audio' | 'video' | 'pdf'
+
+export interface MediaItem {
+  name: string
+  path: string
+  kind: MediaKind
+  size_bytes: number
+}
+
+export interface MediaListing {
+  dir: string
+  items: MediaItem[]
+}
+
+export interface AttachmentInfo {
+  name: string
+  path: string
+  mime: string
+  size_bytes: number
+}

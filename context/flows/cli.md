@@ -25,7 +25,9 @@ Exit codes: 0 done; 1 the server refused (its error text goes to stderr); 2 wron
    | `aic send ... --wait [--timeout SECONDS]` | As above, then waits until that run settles or the card stops or fails, and prints the card's last reply | `{"reply","state","seq","error"}` (`seq` is the `run_settled` event) |
    | `aic status <project> <card>` | State, action, cost, tokens, running tool calls (`-` when empty) and plan items | The card's status (`last_seq`, `last_error`, etc.) with a `plan` list added |
    | `aic read <project> <card>` | The card's last reply (`(no reply)` when empty) | `{"reply"}` |
-   | `aic read ... --since N [--include-deltas]` | One line per logged event after number N (omits `thinking_delta` and `text_delta` unless `--include-deltas` is given) | The events |
+   | `aic read ... --since N [--include-deltas] [--limit M] [--raw]` | One line per logged event after number N (omits `thinking_delta`/`text_delta` unless `--include-deltas`; defaults to `limit=50` and truncates large `tool_output`/`tool_finished` text to 400 chars unless `--raw`) | The events |
+   | `aic media <project> [--set DIR]` | Shows or sets the project's saved Media Viewer folder path and lists its media files | `{"dir", "items": [{"name","path","kind","size_bytes"}]}` |
+   | `aic wait <project> [--timeout SECONDS]` | Waits until no card in the project is `running` | `{"project", "settled": true, "cards": {id: state}}` |
    | `aic stop <project> <card>` | Ends the run in progress; waits briefly for `run_settled` (up to 5 s) so the returned state is settled; the agent stays running | The card's status |
 
    - `--wait` notes the card's last event number before sending, then reads the events after it every 200 ms until one is `run_settled`, or a `state` of `stopped` or `failed`. The reply is the text of the last `assistant_message` among them. The default time limit is 600 seconds.

@@ -2,6 +2,7 @@ import type {
   ApprovalDecisionBody,
   ApprovalMode,
   ApprovalsResponse,
+  AttachmentInfo,
   Card,
   CardFileName,
   CardPosition,
@@ -11,6 +12,7 @@ import type {
   FolderListing,
   GitStatus,
   Limits,
+  MediaListing,
   ModelInfo,
   Plan,
   Project,
@@ -62,6 +64,14 @@ export interface Api {
   /** Shared project memory (`memory.md`). */
   projectMemory(project: string): Promise<string>
   promoteMemory(project: string, text: string, sourceCard?: string): Promise<string>
+  /** Lists image, audio, video and PDF files in a folder. */
+  listMedia(project: string, dir?: string): Promise<MediaListing>
+  /** Saves the project's Media Viewer folder path on the server. */
+  setMediaDir(project: string, dir: string | null): Promise<string | null>
+  /** Authenticated URL for streaming a media file into <img>, <audio>, <video> or <iframe>. */
+  mediaFileUrl(project: string, path: string): string
+  /** Uploads a base64-encoded attachment into the project's `work/attachments/` folder. */
+  uploadAttachment(project: string, card: string, name: string, contentBase64: string): Promise<AttachmentInfo>
 
   projects(): Promise<ProjectSummary[]>
   createProject(body: NewProject): Promise<Project>
@@ -221,6 +231,24 @@ export function createApi(_options: ApiOptions): Api {
         text,
         source_card: sourceCard,
       }).then((answer) => answer.text),
+    listMedia: (project, dir) => {
+      const path =
+        dir && dir.trim()
+          ? `/api/projects/${part(project)}/media?dir=${encodeURIComponent(dir.trim())}`
+          : `/api/projects/${part(project)}/media`
+      return get<MediaListing>(path)
+    },
+    setMediaDir: (project, dir) =>
+      send<{ dir: string | null }>(`/api/projects/${part(project)}/media-dir`, 'PUT', { dir }).then(
+        (answer) => answer.dir,
+      ),
+    mediaFileUrl: (project, filePath) =>
+      `${httpBase()}/api/projects/${part(project)}/media/file?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(_options.token)}`,
+    uploadAttachment: (project, card, name, contentBase64) =>
+      send<AttachmentInfo>(`${cardPath(project, card)}/attachments`, 'POST', {
+        name,
+        content_base64: contentBase64,
+      }),
 
     projects: () => get<ProjectSummary[]>('/api/projects'),
     createProject: (body) => send<Project>('/api/projects', 'POST', body),

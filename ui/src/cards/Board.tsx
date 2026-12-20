@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { GitBranch, Loader2, Maximize2, Plus, RotateCcw } from 'lucide-react'
+import { Copy, GitBranch, LayoutGrid, Loader2, Maximize2, Plus, RotateCcw, FolderOpen } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -25,6 +25,7 @@ import { useApp } from '../state/store'
 import { fitView, panBy, resetView, zoomAt, type Viewport } from '../state/viewport'
 import { clearViewport, loadViewport, saveViewport } from '../state/viewportStore'
 import { Card } from './Card'
+import { MediaViewerCard } from './MediaViewerCard'
 
 type Props = {
   onNewProject: () => void
@@ -36,6 +37,28 @@ export function Board({ onNewProject, onGit }: Props) {
   const detail = useApp((state) => state.detail)
   const projectId = detail?.project.id ?? null
   const [addOpen, setAddOpen] = useState(false)
+  const [cloneOpen, setCloneOpen] = useState(false)
+  const [cloneName, setCloneName] = useState('')
+  const [cloneBusy, setCloneBusy] = useState(false)
+  const [cloneError, setCloneError] = useState('')
+  const [showMedia, setShowMedia] = useState(() => {
+    try {
+      return localStorage.getItem('grid.mediaViewerOpen') === 'true'
+    } catch {
+      return false
+    }
+  })
+  const toggleMedia = () => {
+    setShowMedia((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem('grid.mediaViewerOpen', String(next))
+      } catch {
+        // ignore storage errors
+      }
+      return next
+    })
+  }
   const [name, setName] = useState('')
   const [parent, setParent] = useState('')
   const [device, setDevice] = useState('local')
@@ -201,6 +224,26 @@ export function Board({ onNewProject, onGit }: Props) {
           </h1>
         </div>
         <div className="flex gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setCloneName(`${detail.project.name} Copy`)
+              setCloneError('')
+              setCloneOpen(true)
+            }}
+          >
+            <Copy />
+            Clone
+          </Button>
+          <Button
+            variant={showMedia ? 'secondary' : 'outline'}
+            size="sm"
+            onClick={toggleMedia}
+          >
+            <FolderOpen />
+            Media
+          </Button>
           <Button variant="outline" size="sm" onClick={onGit}>
             <GitBranch />
             Git
@@ -278,6 +321,11 @@ export function Board({ onNewProject, onGit }: Props) {
                   </div>
                 ))}
               </div>
+              {showMedia && (
+                <div className="mt-6 flex justify-center">
+                  <MediaViewerCard />
+                </div>
+              )}
             </div>
             <div
               className="absolute right-3 top-3 z-10 flex items-center gap-2"
@@ -286,6 +334,10 @@ export function Board({ onNewProject, onGit }: Props) {
               <span className="rounded-md border bg-background/80 px-2 py-1 text-xs tabular-nums text-muted-foreground">
                 {Math.round(view.scale * 100)}%
               </span>
+              <Button variant="outline" size="sm" onClick={fitCards}>
+                <LayoutGrid />
+                Auto-arrange
+              </Button>
               <Button variant="outline" size="sm" onClick={fitCards}>
                 <Maximize2 />
                 Fit cards
@@ -302,6 +354,68 @@ export function Board({ onNewProject, onGit }: Props) {
           </>
         )}
       </div>
+      <Dialog
+        open={cloneOpen}
+        onOpenChange={(open) => {
+          if (!cloneBusy) {
+            setCloneError('')
+            setCloneOpen(open)
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Clone project without chat</DialogTitle>
+            <DialogDescription>
+              Copies cards, refined prompts, positions, and dependencies into a new project without chat logs or old notes.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="clone-name">New project name</Label>
+            <Input
+              id="clone-name"
+              value={cloneName}
+              onChange={(event) => setCloneName(event.target.value)}
+              placeholder="e.g. Bugfix Template"
+            />
+            {cloneError && (
+              <p className="text-xs text-destructive">{cloneError}</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={cloneBusy}
+              onClick={() => setCloneOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              disabled={cloneBusy || !cloneName.trim() || !api || !projectId}
+              onClick={async () => {
+                if (!api || !projectId) return
+                setCloneBusy(true)
+                setCloneError('')
+                try {
+                  const created = await api.cloneTemplate(projectId, cloneName.trim())
+                  setCloneOpen(false)
+                  await useApp.getState().refreshProjects()
+                  await useApp.getState().openProject(created.id)
+                } catch (caught) {
+                  setCloneError(
+                    caught instanceof Error ? caught.message : 'Could not clone project',
+                  )
+                } finally {
+                  setCloneBusy(false)
+                }
+              }}
+            >
+              {cloneBusy && <Loader2 className="animate-spin" />}
+              Clone
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={addOpen}
         onOpenChange={(open) => {

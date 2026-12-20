@@ -12,6 +12,20 @@ export default defineConfig({
   server: {
     proxy: { '/api': { target: 'http://127.0.0.1:8790', ws: true } },
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            { name: 'vendor-assistant', test: /node_modules[\\/]@assistant-ui[\\/]/ },
+            { name: 'vendor-radix', test: /node_modules[\\/](@radix-ui|radix-ui)[\\/]/ },
+            { name: 'vendor-icons', test: /node_modules[\\/]lucide-react[\\/]/ },
+          ],
+        },
+      },
+    },
+  },
   test: {
     environment: 'node',
     include: ['src/**/*.test.ts'],

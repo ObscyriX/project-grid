@@ -14,6 +14,30 @@ import { useApp } from '../state/store'
 
 type ToolItem = Extract<ChatItem, { kind: 'tool' }>
 
+function lineClass(line: string): string {
+  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) {
+    return 'text-primary font-medium'
+  }
+  if (line.startsWith('+') && !line.startsWith('+++')) return 'text-emerald-400'
+  if (line.startsWith('-') && !line.startsWith('---')) return 'text-rose-400'
+  if (/\b(FAILED|ERROR|error:|panic|panicked)\b/.test(line)) return 'text-rose-400'
+  if (/\.\.\. ok$|\bPASS\b|\bpassed\b/.test(line)) return 'text-emerald-400'
+  return ''
+}
+
+function HighlightedOutput({ text }: { text: string }) {
+  const lines = text.split('\n')
+  return (
+    <pre className="whitespace-pre-wrap break-words font-mono text-xs">
+      {lines.map((line, idx) => (
+        <span key={idx} className={`block ${lineClass(line)}`}>
+          {line || ' '}
+        </span>
+      ))}
+    </pre>
+  )
+}
+
 /** A concise one-line summary of a tool call's arguments: its command, a path or a url, or nothing. */
 export function toolSummary(args: unknown): string {
   if (typeof args === 'string') return oneLine(args)
@@ -142,9 +166,7 @@ function ToolRow({ tool, onAbort }: { tool: ToolItem; onAbort: () => void }) {
               </Button>
             </div>
             <div className="min-w-0 max-h-48 overflow-auto rounded-md border p-2">
-              <pre className="whitespace-pre-wrap break-words font-mono text-xs">
-                {tool.output}
-              </pre>
+              <HighlightedOutput text={tool.output} />
             </div>
           </div>
         )}

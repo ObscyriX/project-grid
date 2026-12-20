@@ -14,7 +14,10 @@ struct Parsed {
     wait: bool,
     timeout: u64,
     since: Option<u64>,
+    limit: Option<u64>,
     include_deltas: bool,
+    raw: bool,
+    set_dir: Option<String>,
     args: Vec<String>,
 }
 
@@ -71,6 +74,10 @@ Commands:\n\
   aic read <project> <card>            Read the card's last reply\n\
   aic read <project> <card> --since N  Read logged events after sequence N\n\
   aic read ... --include-deltas      Include thinking_delta and text_delta events\n\
+  aic read ... --limit N             Cap returned events (default: 50)\n\
+  aic read ... --raw                 Do not truncate large tool outputs\n\
+  aic media <project> [--set DIR]    Show or set the Media Viewer folder and list files\n\
+  aic wait <project> [--timeout S]   Wait until no card in the project is running\n\
   aic stop <project> <card>            Abort the card's run and keep the agent running\n\
 \n\
 Options:\n\
@@ -105,7 +112,10 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
     let mut wait = false;
     let mut timeout = 600u64;
     let mut since = None;
+    let mut limit = None;
     let mut include_deltas = false;
+    let mut raw_output = false;
+    let mut set_dir = None;
     let mut args = Vec::new();
 
     let mut i = 0;
@@ -114,6 +124,27 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
             "--json" => json = true,
             "--wait" => wait = true,
             "--include-deltas" => include_deltas = true,
+            "--raw" => raw_output = true,
+            "--limit" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic read <project> <card> --since N [--limit M]",
+                    ));
+                }
+                limit = Some(
+                    raw[i]
+                        .parse::<u64>()
+                        .map_err(|_| AppError::usage("aic read <project> <card> --since N [--limit M]"))?,
+                );
+            }
+            "--set" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic media <project> [--set DIR]"));
+                }
+                set_dir = Some(raw[i].clone());
+            }
             "--server" => {
                 i += 1;
                 if i >= raw.len() {
@@ -226,6 +257,16 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                 ));
             }
         }
+        "media" => {
+            if args.len() != 2 {
+                return Err(AppError::usage("aic media <project> [--set DIR]"));
+            }
+        }
+        "wait" => {
+            if args.len() != 2 {
+                return Err(AppError::usage("aic wait <project> [--timeout SECONDS]"));
+            }
+        }
         "stop" => {
             if args.len() != 3 {
                 return Err(AppError::usage("aic stop <project> <card>"));
@@ -248,7 +289,10 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
         wait,
         timeout,
         since,
+        limit,
         include_deltas,
+        raw: raw_output,
+        set_dir,
         args,
     })
 }
@@ -314,6 +358,7 @@ fn http_json(
     let request = match method {
         "GET" => ureq::get(url).set("Authorization", &authorization),
         "POST" => ureq::post(url).set("Authorization", &authorization),
+        "PUT" => ureq::put(url).set("Authorization", &authorization),
         _ => {
             return Err(AppError::connection(format!(
                 "unsupported HTTP method: {method}"
@@ -495,9 +540,21 @@ fn card_events(
     since: u64,
     include_deltas: bool,
 ) -> Result<Value, AppError> {
+    card_events_limited(url, token, project_id, card_id, since, include_deltas, None)
+}
+
+fn card_events_limited(
+    url: &str,
+    token: &str,
+    project_id: &str,
+    card_id: &str,
+    since: u64,
+    include_deltas: bool,
+    limit: Option<u64>,
+) -> Result<Value, AppError> {
     let project_id = url_path_component(project_id);
     let card_id = url_path_component(card_id);
-    let endpoint = format!(
+    let mut endpoint = format!(
         "{}/api/projects/{}/cards/{}/events?since={}&include_deltas={}",
         url.trim_end_matches('/'),
         project_id,
@@ -505,7 +562,36 @@ fn card_events(
         since,
         include_deltas
     );
+    if let Some(limit) = limit {
+        endpoint.push_str(&format!("&limit={limit}"));
+    }
     http_json("GET", &endpoint, token, None)
+}
+
+fn truncate_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let kept: String = text.chars().take(max).collect();
+        format!("{kept}… [truncated]")
+    }
+}
+
+fn compact_events(mut events: Value) -> Value {
+    if let Some(arr) = events.as_array_mut() {
+        for envelope in arr {
+            if let Some(event) = envelope.get_mut("event").and_then(Value::as_object_mut) {
+                let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "tool_output" | "tool_finished") {
+                    if let Some(text) = event.get("text").and_then(Value::as_str) {
+                        let compacted = truncate_text(text, 400);
+                        event.insert("text".to_string(), Value::String(compacted));
+                    }
+                }
+            }
+        }
+    }
+    events
 }
 
 fn command_send(
@@ -693,14 +779,19 @@ fn command_read(
     card_id: &str,
 ) -> Result<(), AppError> {
     if let Some(since) = parsed.since {
-        let events = card_events(
+        let effective_limit = parsed.limit.or(Some(50));
+        let mut events = card_events_limited(
             url,
             token,
             project_id,
             card_id,
             since,
             parsed.include_deltas,
+            effective_limit,
         )?;
+        if !parsed.raw {
+            events = compact_events(events);
+        }
         if parsed.json {
             print_json(&events);
             println!();
@@ -729,6 +820,90 @@ fn command_read(
         }
     }
     Ok(())
+}
+
+fn command_media(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+) -> Result<(), AppError> {
+    let encoded = url_path_component(project_id);
+    if let Some(dir) = &parsed.set_dir {
+        let endpoint = format!("{}/api/projects/{}/media-dir", url.trim_end_matches('/'), encoded);
+        let body = json!({ "dir": dir });
+        let _ = http_json("PUT", &endpoint, token, Some(&body))?;
+    }
+    let endpoint = format!("{}/api/projects/{}/media", url.trim_end_matches('/'), encoded);
+    let listing = http_json("GET", &endpoint, token, None)?;
+    if parsed.json {
+        print_json(&listing);
+        println!();
+    } else {
+        let dir = listing.get("dir").and_then(Value::as_str).unwrap_or("-");
+        println!("dir: {dir}");
+        if let Some(items) = listing.get("items").and_then(Value::as_array) {
+            for item in items {
+                let kind = item.get("kind").and_then(Value::as_str).unwrap_or("-");
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("-");
+                println!("{kind}\t{name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn command_wait(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+) -> Result<(), AppError> {
+    let encoded = url_path_component(project_id);
+    let endpoint = format!("{}/api/projects/{}", url.trim_end_matches('/'), encoded);
+    let deadline = Instant::now() + Duration::from_secs(parsed.timeout);
+    loop {
+        let detail = http_json("GET", &endpoint, token, None)?;
+        let statuses = detail.get("status").and_then(Value::as_object);
+        let mut running_cards = Vec::new();
+        let mut summary = serde_json::Map::new();
+        if let Some(map) = statuses {
+            for (card_id, status) in map {
+                let state = status
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                if state == "running" {
+                    running_cards.push(card_id.clone());
+                }
+                summary.insert(card_id.clone(), Value::String(state.to_string()));
+            }
+        }
+        if running_cards.is_empty() {
+            let out = json!({
+                "project": project_id,
+                "settled": true,
+                "cards": summary,
+            });
+            if parsed.json {
+                print_json(&out);
+                println!();
+            } else {
+                println!("settled: {project_id}");
+                for (id, state) in summary {
+                    println!("  {id}: {}", state.as_str().unwrap_or("unknown"));
+                }
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(AppError {
+                code: 4,
+                message: format!("wait timed out; still running: {}", running_cards.join(", ")),
+            });
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 fn command_stop(
@@ -783,6 +958,8 @@ fn run(parsed: Parsed) -> Result<(), AppError> {
         }
         "status" => command_status(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         "read" => command_read(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
+        "media" => command_media(&url, &token, &parsed, &parsed.args[1]),
+        "wait" => command_wait(&url, &token, &parsed, &parsed.args[1]),
         "stop" => command_stop(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         _ => Err(AppError::usage(
             "aic <projects|cards|send|status|read|stop>",

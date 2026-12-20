@@ -2535,3 +2535,48 @@ fn tool_action(name: &str, args: &Value) -> String {
     }
     value
 }
+
+/// Detects runaway agents repeating the exact same tool call consecutively.
+#[derive(Debug, Clone, Default)]
+pub struct LoopGuard {
+    last_signature: Option<String>,
+    streak: usize,
+}
+
+impl LoopGuard {
+    /// Returns `true` when the exact same `(name, args)` has been called `limit` times in a row.
+    pub fn record(&mut self, name: &str, args: &Value, limit: usize) -> bool {
+        let sig = format!("{name}:{args}");
+        if self.last_signature.as_deref() == Some(sig.as_str()) {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.last_signature = Some(sig);
+            self.streak = 1;
+        }
+        limit > 0 && self.streak >= limit
+    }
+
+    pub fn reset(&mut self) {
+        self.last_signature = None;
+        self.streak = 0;
+    }
+}
+
+#[cfg(test)]
+mod loop_guard_tests {
+    use super::LoopGuard;
+    use serde_json::json;
+
+    #[test]
+    fn triggers_only_on_consecutive_identical_calls() {
+        let mut guard = LoopGuard::default();
+        assert!(!guard.record("bash", &json!({"command": "ls"}), 3));
+        assert!(!guard.record("bash", &json!({"command": "ls"}), 3));
+        assert!(guard.record("bash", &json!({"command": "ls"}), 3));
+
+        // Different call resets the streak.
+        assert!(!guard.record("bash", &json!({"command": "pwd"}), 3));
+        guard.reset();
+        assert!(!guard.record("bash", &json!({"command": "pwd"}), 3));
+    }
+}

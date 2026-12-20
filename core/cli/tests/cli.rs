@@ -329,3 +329,38 @@ async fn a_failed_model_call_ends_a_wait_with_its_own_exit_code() {
     assert_eq!(fine.json()["error"], Value::Null);
     assert!(c.aic(&["--help"]).await.stdout.contains('5'), "help lists the exit code");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_command_sets_dir_and_lists_files() {
+    let c = ctx().await;
+    let media_dir = c._dir.path().join("cli_media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::write(media_dir.join("shot.png"), [137u8, 80, 78, 71]).unwrap();
+    std::fs::write(media_dir.join("notes.txt"), b"ignored").unwrap();
+
+    let set_res = c
+        .aic(&[
+            "media",
+            "demo",
+            "--set",
+            media_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .await;
+    assert_eq!(set_res.code, 0, "stderr: {}", set_res.stderr);
+    let json = set_res.json();
+    assert_eq!(json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(json["items"][0]["name"], "shot.png");
+
+    // Subsequent call without --set reads the persisted folder.
+    let get_res = c.aic(&["media", "demo", "--json"]).await;
+    assert_eq!(get_res.code, 0);
+    assert_eq!(get_res.json()["items"][0]["name"], "shot.png");
+
+    // `aic wait` settles immediately when no card is running.
+    let wait_res = c.aic(&["wait", "demo", "--timeout", "10", "--json"]).await;
+    assert_eq!(wait_res.code, 0, "stderr: {}", wait_res.stderr);
+    let wait_json = wait_res.json();
+    assert_eq!(wait_json["project"], "demo");
+    assert_eq!(wait_json["settled"], true);
+}

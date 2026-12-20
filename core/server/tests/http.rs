@@ -2065,3 +2065,113 @@ async fn card_position_and_clone_template_over_http() {
         json!({"text": ""})
     );
 }
+
+#[tokio::test]
+async fn media_listing_streaming_and_card_attachments_over_http() {
+    let s = srv().await;
+    s.demo(false).await;
+
+    let work_dir = s
+        .dir
+        .path()
+        .join("home")
+        .join("projects")
+        .join("demo")
+        .join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(work_dir.join("photo.png"), [137u8, 80, 78, 71]).unwrap();
+    std::fs::write(work_dir.join("report.pdf"), b"%PDF-1.4").unwrap();
+    std::fs::write(work_dir.join("ignore.txt"), b"not media").unwrap();
+
+    // List media filters to images, audio, video and PDFs.
+    let (status, listing) = s.get("/api/projects/demo/media").await;
+    assert_eq!(status, 200);
+    let items = listing["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["name"], "photo.png");
+    assert_eq!(items[0]["kind"], "image");
+    assert_eq!(items[1]["name"], "report.pdf");
+    assert_eq!(items[1]["kind"], "pdf");
+
+    // Stream valid media file and reject unsupported file type.
+    let photo_path = items[0]["path"].as_str().unwrap();
+    let resp = s
+        .client
+        .get(format!("{}/api/projects/demo/media/file", s.base))
+        .bearer_auth(&s._handle.token)
+        .query(&[("path", photo_path)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), &[137u8, 80, 78, 71]);
+
+    let resp = s
+        .client
+        .get(format!("{}/api/projects/demo/media/file", s.base))
+        .bearer_auth(&s._handle.token)
+        .query(&[("path", work_dir.join("ignore.txt").to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+
+    // Upload attachment (base64 of "a,b\n1,2").
+    let (status, att) = s
+        .post(
+            "/api/projects/demo/cards/main/attachments",
+            json!({"name": "data.csv", "content_base64": "YSxiCjEsMg=="}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(att["name"], "data.csv");
+    assert_eq!(att["mime"], "text/csv; charset=utf-8");
+    assert_eq!(att["size_bytes"], 7);
+    let saved_path = PathBuf::from(att["path"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(saved_path).unwrap(), "a,b\n1,2");
+
+    // Reject traversal filenames.
+    let (status, _) = s
+        .post(
+            "/api/projects/demo/cards/main/attachments",
+            json!({"name": "..", "content_base64": "YQ=="}),
+        )
+        .await;
+    assert_eq!(status, 400);
+
+    // Server-persisted media_dir is used as default by GET /media.
+    let alt_dir = s.dir.path().join("alt_media");
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    std::fs::write(alt_dir.join("clip.mp4"), b"fake").unwrap();
+    let (status, body) = s
+        .put(
+            "/api/projects/demo/media-dir",
+            json!({"dir": alt_dir.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["dir"], alt_dir.to_string_lossy().as_ref());
+    let (status, listing) = s.get("/api/projects/demo/media").await;
+    assert_eq!(status, 200);
+    assert_eq!(listing["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["items"][0]["name"], "clip.mp4");
+
+    // Media file outside allowed project folders is rejected with 400.
+    let outside = s.dir.path().join("outside.png");
+    std::fs::write(&outside, [137u8, 80, 78, 71]).unwrap();
+    let resp = s
+        .client
+        .get(format!("{}/api/projects/demo/media/file", s.base))
+        .bearer_auth(&s._handle.token)
+        .query(&[("path", outside.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+}

@@ -20,6 +20,9 @@ pub struct Project {
     pub group: Option<String>,
     #[serde(default)]
     pub working_dir: Option<PathBuf>,
+    /// Optional saved folder path for the project's Media Viewer card.
+    #[serde(default)]
+    pub media_dir: Option<PathBuf>,
     #[serde(default)]
     pub remote: Option<String>,
     #[serde(default)]
@@ -266,6 +269,7 @@ impl Store {
             lead_can_add_cards: false,
             limits: recommended_limits(cpus),
             devices: Vec::new(),
+            media_dir: None,
             cards: vec![Card {
                 id: "main".to_string(),
                 name: "Main".to_string(),
@@ -351,6 +355,18 @@ impl Store {
             return Err(StoreError::NotFound(project.id.clone()));
         }
         write_project_json(&file, project)
+    }
+
+    /// Saves the project's Media Viewer folder path in `project.json`.
+    pub fn set_media_dir(
+        &self,
+        project_id: &str,
+        dir: Option<PathBuf>,
+    ) -> Result<Project, StoreError> {
+        let mut project = self.load_project(project_id)?;
+        project.media_dir = dir;
+        self.save_project(&project)?;
+        Ok(project)
     }
 
     /// Saves a card's canvas position (`x`, `y`) in `project.json`.

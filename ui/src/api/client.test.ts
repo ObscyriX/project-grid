@@ -288,4 +288,21 @@ describe('approvals, memory and event limits', () => {
       'GET http://core/api/projects/demo/cards/main/events?since=10&include_deltas=false&limit=25',
     ])
   })
+
+  it('calls media listing, media URL builder and attachment upload routes', async () => {
+    const f = fakeFetch([
+      { status: 200, body: { dir: '/media', items: [] } },
+      { status: 200, body: { name: 'doc.pdf', path: '/work/attachments/doc.pdf', mime: 'application/pdf', size_bytes: 4 } },
+    ])
+    const client = createApi({ base: 'http://core', token: 'tok', fetch: f.fetch })
+
+    await expect(client.listMedia('demo', '/media')).resolves.toEqual({ dir: '/media', items: [] })
+    expect(client.mediaFileUrl('demo', '/media/a.png')).toBe(
+      'http://core/api/projects/demo/media/file?path=%2Fmedia%2Fa.png&token=tok',
+    )
+    await expect(client.uploadAttachment('demo', 'main', 'doc.pdf', 'JVBERg==')).resolves.toMatchObject({
+      name: 'doc.pdf',
+      size_bytes: 4,
+    })
+  })
 })
