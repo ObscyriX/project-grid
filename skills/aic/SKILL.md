@@ -28,6 +28,10 @@ Add `--json` to any command to get exactly one JSON value on stdout. Use it when
 | `aic read <project> <card> --since N` | Logged events after number N (omits `thinking_delta`/`text_delta`, defaults to `--limit 50`, and truncates large tool output unless `--raw`; add `--include-deltas` for raw chunks) | The events |
 | `aic media <project> [--set DIR]` | Reads or sets the project's Media Viewer folder path on the server and lists its image/audio/video/PDF files | `{"dir", "items": [{"name","path","kind","size_bytes"}]}` |
 | `aic wait <project> [--timeout SECONDS]` | Waits until no card in the project is `running` (avoids manual polling loops) | `{"project", "settled": true, "cards": {id: state}}` |
+| `aic card-add <project> <name> [--parent ID] [--model M]` | Creates a new card in the project | The new card |
+| `aic prompt-set <project> <card> <text>` | Writes a card's system prompt | `{"ok": true}` |
+| `aic model-set <project> <card> <provider/id>` | Sets a card's model | `{"ok": true}` |
+| `aic reset <project> <card>` | Starts a fresh session while keeping notes, plan, and scripts | The card's status |
 | `aic stop <project> <card>` | Ends the run in progress and waits briefly for it to settle; the agent stays ready for another task | The status |
 
 `<project>` and `<card>` are the `id` values from `aic projects` and `aic cards`, not the display names.

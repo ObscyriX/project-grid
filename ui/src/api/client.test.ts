@@ -305,4 +305,32 @@ describe('approvals, memory and event limits', () => {
       size_bytes: 4,
     })
   })
+
+  it('calls project chat thread routes', async () => {
+    const f = fakeFetch([
+      { status: 200, body: [] },
+      { status: 200, body: { id: 'c1', title: 'Ops', created_ms: 1, updated_ms: 1, messages: [] } },
+      { status: 200, body: { id: 'c1', title: 'Ops', created_ms: 1, updated_ms: 1, messages: [] } },
+      { status: 200, body: { id: 'c1', title: 'Renamed', created_ms: 1, updated_ms: 2, messages: [] } },
+      { status: 200, body: { id: 'c1', title: 'Renamed', created_ms: 1, updated_ms: 3, messages: [{ role: 'user', text: 'status', at_ms: 3 }] } },
+      { status: 204 },
+    ])
+    const client = createApi({ base: 'http://core', token: 't', fetch: f.fetch })
+
+    await expect(client.projectChats('demo')).resolves.toEqual([])
+    await expect(client.createProjectChat('demo', 'Ops')).resolves.toMatchObject({ id: 'c1', title: 'Ops' })
+    await expect(client.projectChat('demo', 'c1')).resolves.toMatchObject({ id: 'c1' })
+    await expect(client.renameProjectChat('demo', 'c1', 'Renamed')).resolves.toMatchObject({ title: 'Renamed' })
+    await expect(client.sendProjectChatMessage('demo', 'c1', 'status')).resolves.toMatchObject({ id: 'c1' })
+    await client.deleteProjectChat('demo', 'c1')
+
+    expect(f.calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'GET http://core/api/projects/demo/chats',
+      'POST http://core/api/projects/demo/chats',
+      'GET http://core/api/projects/demo/chats/c1',
+      'PATCH http://core/api/projects/demo/chats/c1',
+      'POST http://core/api/projects/demo/chats/c1/messages',
+      'DELETE http://core/api/projects/demo/chats/c1',
+    ])
+  })
 })

@@ -18,6 +18,8 @@ struct Parsed {
     include_deltas: bool,
     raw: bool,
     set_dir: Option<String>,
+    parent: Option<String>,
+    model: Option<String>,
     args: Vec<String>,
 }
 
@@ -77,6 +79,13 @@ Commands:\n\
   aic read ... --limit N             Cap returned events (default: 50)\n\
   aic read ... --raw                 Do not truncate large tool outputs\n\
   aic media <project> [--set DIR]    Show or set the Media Viewer folder and list files\n\
+  aic card-add <project> <name> [--parent ID] [--model M]\n\
+                                     Create a new card in the project\n\
+  aic prompt-set <project> <card> <text>\n\
+                                     Write a card's system prompt\n\
+  aic model-set <project> <card> <provider/id>\n\
+                                     Set a card's model\n\
+  aic reset <project> <card>         Start a fresh session (keeps notes, plan, scripts)\n\
   aic wait <project> [--timeout S]   Wait until no card in the project is running\n\
   aic stop <project> <card>            Abort the card's run and keep the agent running\n\
 \n\
@@ -116,6 +125,8 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
     let mut include_deltas = false;
     let mut raw_output = false;
     let mut set_dir = None;
+    let mut parent = None;
+    let mut model = None;
     let mut args = Vec::new();
 
     let mut i = 0;
@@ -144,6 +155,24 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                     return Err(AppError::usage("aic media <project> [--set DIR]"));
                 }
                 set_dir = Some(raw[i].clone());
+            }
+            "--parent" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic card-add <project> <name> [--parent ID] [--model M]",
+                    ));
+                }
+                parent = Some(raw[i].clone());
+            }
+            "--model" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic card-add <project> <name> [--parent ID] [--model M]",
+                    ));
+                }
+                model = Some(raw[i].clone());
             }
             "--server" => {
                 i += 1;
@@ -267,6 +296,30 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                 return Err(AppError::usage("aic wait <project> [--timeout SECONDS]"));
             }
         }
+        "card-add" => {
+            if args.len() != 3 {
+                return Err(AppError::usage(
+                    "aic card-add <project> <name> [--parent ID] [--model M]",
+                ));
+            }
+        }
+        "prompt-set" => {
+            if args.len() != 4 {
+                return Err(AppError::usage("aic prompt-set <project> <card> <text>"));
+            }
+        }
+        "model-set" => {
+            if args.len() != 4 {
+                return Err(AppError::usage(
+                    "aic model-set <project> <card> <provider/id>",
+                ));
+            }
+        }
+        "reset" => {
+            if args.len() != 3 {
+                return Err(AppError::usage("aic reset <project> <card>"));
+            }
+        }
         "stop" => {
             if args.len() != 3 {
                 return Err(AppError::usage("aic stop <project> <card>"));
@@ -293,6 +346,8 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
         include_deltas,
         raw: raw_output,
         set_dir,
+        parent,
+        model,
         args,
     })
 }
@@ -906,6 +961,116 @@ fn command_wait(
     }
 }
 
+fn command_card_add(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    name: &str,
+) -> Result<(), AppError> {
+    let encoded = url_path_component(project_id);
+    let endpoint = format!("{}/api/projects/{}/cards", url.trim_end_matches('/'), encoded);
+    let mut body = serde_json::Map::new();
+    body.insert("name".to_string(), Value::String(name.to_string()));
+    if let Some(parent) = &parsed.parent {
+        body.insert("parent".to_string(), Value::String(parent.clone()));
+    }
+    if let Some(model) = &parsed.model {
+        body.insert("model".to_string(), Value::String(model.clone()));
+    }
+    let card = http_json("POST", &endpoint, token, Some(&Value::Object(body)))?;
+    if parsed.json {
+        print_json(&card);
+        println!();
+    } else {
+        println!(
+            "{} {}",
+            card.get("id").and_then(Value::as_str).unwrap_or("-"),
+            card.get("name").and_then(Value::as_str).unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+fn command_prompt_set(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    card_id: &str,
+    text: &str,
+) -> Result<(), AppError> {
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/files/prompt",
+        url.trim_end_matches('/'),
+        url_path_component(project_id),
+        url_path_component(card_id)
+    );
+    let body = json!({ "text": text });
+    let _ = http_json("PUT", &endpoint, token, Some(&body))?;
+    if parsed.json {
+        print_json(&json!({ "ok": true }));
+        println!();
+    } else {
+        println!("ok");
+    }
+    Ok(())
+}
+
+fn command_model_set(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    card_id: &str,
+    spec: &str,
+) -> Result<(), AppError> {
+    let (provider, id) = spec.split_once('/').ok_or_else(|| {
+        AppError::usage("aic model-set <project> <card> <provider/id>")
+    })?;
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/model",
+        url.trim_end_matches('/'),
+        url_path_component(project_id),
+        url_path_component(card_id)
+    );
+    let body = json!({ "provider": provider, "id": id });
+    let _ = http_json("PUT", &endpoint, token, Some(&body))?;
+    if parsed.json {
+        print_json(&json!({ "ok": true }));
+        println!();
+    } else {
+        println!("ok");
+    }
+    Ok(())
+}
+
+fn command_reset(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+    project_id: &str,
+    card_id: &str,
+) -> Result<(), AppError> {
+    let endpoint = format!(
+        "{}/api/projects/{}/cards/{}/new-session",
+        url.trim_end_matches('/'),
+        url_path_component(project_id),
+        url_path_component(card_id)
+    );
+    let status = http_json("POST", &endpoint, token, None)?;
+    if parsed.json {
+        print_json(&status);
+        println!();
+    } else {
+        println!(
+            "{}",
+            status.get("state").and_then(Value::as_str).unwrap_or("idle")
+        );
+    }
+    Ok(())
+}
+
 fn command_stop(
     url: &str,
     token: &str,
@@ -959,6 +1124,24 @@ fn run(parsed: Parsed) -> Result<(), AppError> {
         "status" => command_status(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         "read" => command_read(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         "media" => command_media(&url, &token, &parsed, &parsed.args[1]),
+        "card-add" => command_card_add(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
+        "prompt-set" => command_prompt_set(
+            &url,
+            &token,
+            &parsed,
+            &parsed.args[1],
+            &parsed.args[2],
+            &parsed.args[3],
+        ),
+        "model-set" => command_model_set(
+            &url,
+            &token,
+            &parsed,
+            &parsed.args[1],
+            &parsed.args[2],
+            &parsed.args[3],
+        ),
+        "reset" => command_reset(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         "wait" => command_wait(&url, &token, &parsed, &parsed.args[1]),
         "stop" => command_stop(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         _ => Err(AppError::usage(

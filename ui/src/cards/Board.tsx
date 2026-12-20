@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { Copy, GitBranch, LayoutGrid, Loader2, Maximize2, Plus, RotateCcw, FolderOpen } from 'lucide-react'
+import { BookOpen, Copy, GitBranch, LayoutGrid, Loader2, Maximize2, Plus, RotateCcw, FolderOpen } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import {
   Select,
   SelectContent,
@@ -41,6 +42,10 @@ export function Board({ onNewProject, onGit }: Props) {
   const [cloneName, setCloneName] = useState('')
   const [cloneBusy, setCloneBusy] = useState(false)
   const [cloneError, setCloneError] = useState('')
+  const [memoryOpen, setMemoryOpen] = useState(false)
+  const [memoryText, setMemoryText] = useState('')
+  const [memorySnippet, setMemorySnippet] = useState('')
+  const [memoryBusy, setMemoryBusy] = useState(false)
   const [showMedia, setShowMedia] = useState(() => {
     try {
       return localStorage.getItem('grid.mediaViewerOpen') === 'true'
@@ -227,6 +232,26 @@ export function Board({ onNewProject, onGit }: Props) {
           <Button
             variant="outline"
             size="sm"
+            onClick={async () => {
+              setMemoryOpen(true)
+              if (api && projectId) {
+                setMemoryBusy(true)
+                try {
+                  setMemoryText(await api.projectMemory(projectId))
+                } catch {
+                  setMemoryText('')
+                } finally {
+                  setMemoryBusy(false)
+                }
+              }
+            }}
+          >
+            <BookOpen />
+            Memory
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
             onClick={() => {
               setCloneName(`${detail.project.name} Copy`)
               setCloneError('')
@@ -354,6 +379,56 @@ export function Board({ onNewProject, onGit }: Props) {
           </>
         )}
       </div>
+      <Dialog open={memoryOpen} onOpenChange={setMemoryOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Project memory</DialogTitle>
+            <DialogDescription>
+              Shared per-project notes (`memory.md`) stored for {detail.project.name}.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-64 overflow-auto rounded-md border bg-muted/20 p-3">
+            {memoryBusy && !memoryText ? (
+              <p className="text-xs text-muted-foreground">Loading…</p>
+            ) : memoryText.trim() ? (
+              <pre className="whitespace-pre-wrap break-words font-mono text-xs">
+                {memoryText}
+              </pre>
+            ) : (
+              <p className="text-xs text-muted-foreground">No shared memory saved yet.</p>
+            )}
+          </div>
+          <div className="space-y-2">
+            <Textarea
+              value={memorySnippet}
+              onChange={(event) => setMemorySnippet(event.target.value)}
+              placeholder="Add an important fact or decision to remember for this project…"
+              className="min-h-16 text-xs"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setMemoryOpen(false)}>
+              Close
+            </Button>
+            <Button
+              disabled={memoryBusy || !memorySnippet.trim() || !api || !projectId}
+              onClick={async () => {
+                if (!api || !projectId || !memorySnippet.trim()) return
+                setMemoryBusy(true)
+                try {
+                  const updated = await api.promoteMemory(projectId, memorySnippet.trim(), 'human')
+                  setMemoryText(updated)
+                  setMemorySnippet('')
+                } finally {
+                  setMemoryBusy(false)
+                }
+              }}
+            >
+              Save to memory
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={cloneOpen}
         onOpenChange={(open) => {

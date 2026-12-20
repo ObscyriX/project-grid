@@ -1939,7 +1939,7 @@ async fn approvals_memory_and_resources_over_http() {
     // Approvals list, mode switching, and 404 on unknown decision ID.
     let (status, body) = s.get("/api/approvals").await;
     assert_eq!(status, 200);
-    assert_eq!(body["mode"], "assisted");
+    assert_eq!(body["mode"], "auto");
     assert_eq!(body["items"], json!([]));
 
     let (status, body) = s
@@ -2174,4 +2174,80 @@ async fn media_listing_streaming_and_card_attachments_over_http() {
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn project_chats_over_http() {
+    let s = srv().await;
+    s.demo(false).await;
+
+    let (status, list) = s.get("/api/projects/demo/chats").await;
+    assert_eq!(status, 200);
+    assert_eq!(list, json!([]));
+
+    let (status, created) = s
+        .post("/api/projects/demo/chats", json!({"title": "Ops"}))
+        .await;
+    assert_eq!(status, 200);
+    let chat_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["title"], "Ops");
+
+    let (status, updated) = s
+        .post(
+            &format!("/api/projects/demo/chats/{chat_id}/messages"),
+            json!({"text": "status"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(updated["messages"].as_array().unwrap().len(), 2);
+    assert!(updated["messages"][1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Main"));
+
+    let (status, created_card) = s
+        .post(
+            &format!("/api/projects/demo/chats/{chat_id}/messages"),
+            json!({"text": "create card Helper"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(created_card["messages"][3]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Created card"));
+
+    let (status, renamed) = s
+        .patch(
+            &format!("/api/projects/demo/chats/{chat_id}"),
+            json!({"title": "Project Ops", "model": "stub/model-1"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(renamed["title"], "Project Ops");
+    assert_eq!(renamed["model"], "stub/model-1");
+
+    let (status, ctx) = s
+        .get(&format!("/api/projects/demo/chats/{chat_id}/context"))
+        .await;
+    assert_eq!(status, 200);
+    assert!(ctx["system_prompt"]
+        .as_str()
+        .unwrap()
+        .contains("Never edit repository code"));
+    assert_eq!(ctx["snapshot"]["project"], "demo");
+
+    let status = s
+        .client
+        .delete(format!("{}/api/projects/demo/chats/{chat_id}", s.base))
+        .bearer_auth(&s._handle.token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(status, 204);
+
+    let (status, _) = s.get(&format!("/api/projects/demo/chats/{chat_id}")).await;
+    assert_eq!(status, 404);
 }

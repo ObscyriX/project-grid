@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::approvals::ApprovalGate;
 use aic_agent::{
-    Agent, AgentError, AgentEvent, AgentSpec, AgentTap, CommandWrapper, Engine, ModelInfo, TapKind,
+    Agent, AgentError, AgentEvent, AgentSpec, AgentTap, ApprovalDecision, ApprovalMode,
+    ApprovalRequest, ApprovalRisk, CommandWrapper, Engine, ModelInfo, TapKind,
 };
 use aic_coord::{problem_message, report_message, Block, WorkerInfo};
 use aic_debug::{DebugLog, Direction, Entry, Level};
@@ -362,6 +364,7 @@ struct RuntimeInner {
     live: broadcast::Sender<Envelope>,
     assignments: Mutex<Vec<Assignment>>,
     next_assignment: AtomicU64,
+    approvals: Arc<ApprovalGate>,
 }
 
 struct CardSlot {
@@ -395,6 +398,8 @@ struct CardData {
     token_samples: Vec<(Instant, f64)>,
     /// Recent streamed text/thinking characters used as a live estimate: (when, chars).
     delta_samples: Vec<(Instant, f64)>,
+    /// Detects consecutive identical tool calls and triggers an automatic abort.
+    loop_guard: LoopGuard,
 }
 
 #[derive(Clone)]
@@ -528,8 +533,13 @@ impl Runtime {
                 live,
                 assignments: Mutex::new(Vec::new()),
                 next_assignment: AtomicU64::new(1),
+                approvals: Arc::new(ApprovalGate::new(ApprovalMode::Auto)),
             }),
         })
+    }
+
+    pub fn approvals(&self) -> Arc<ApprovalGate> {
+        self.inner.approvals.clone()
     }
 
     pub fn store(&self) -> &Store {
@@ -743,6 +753,7 @@ impl RuntimeInner {
                 run_model_error: false,
                 token_samples: Vec::new(),
                 delta_samples: Vec::new(),
+                loop_guard: LoopGuard::default(),
             }),
         });
         slots.insert(key, slot.clone());
@@ -946,6 +957,7 @@ impl RuntimeInner {
     }
 
     async fn abort(&self, project: &str, card: &str) -> Result<(), RuntimeError> {
+        self.approvals.cancel_for_card(project, card);
         let slot = self.slot_for(project, card)?;
         let _lifecycle = slot.lifecycle.lock().await;
         let agent = slot.agent.lock().await;
@@ -971,6 +983,7 @@ impl RuntimeInner {
         project: &str,
         card: &str,
     ) -> Result<(), RuntimeError> {
+        self.approvals.cancel_for_card(project, card);
         if !slot
             .data
             .lock()
@@ -1459,6 +1472,7 @@ impl RuntimeInner {
                         data.token_samples.clear();
                         data.delta_samples.clear();
                         data.status.tokens_per_sec = 0.0;
+                        data.loop_guard.reset();
                     }
                     self.set_state(&slot, CardState::Running, None);
                 }
@@ -1493,14 +1507,65 @@ impl RuntimeInner {
                     args,
                 } => {
                     let tool_action = tool_action(&name, &args);
-                    let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
-                    data.status.action = Some(tool_action);
-                    data.status.running_tools.push(RunningTool {
-                        call_id,
-                        name,
-                        args,
-                        started_ms: now_ms(),
-                    });
+                    let looped = {
+                        let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
+                        data.status.action = Some(tool_action.clone());
+                        data.status.running_tools.push(RunningTool {
+                            call_id,
+                            name: name.clone(),
+                            args: args.clone(),
+                            started_ms: now_ms(),
+                        });
+                        data.loop_guard.record(&name, &args, LOOP_GUARD_LIMIT)
+                    };
+                    if looped {
+                        let _ = self.record_event(
+                            &slot,
+                            json!({
+                                "type": "notice",
+                                "text": format!(
+                                    "Loop guard: '{name}' repeated {LOOP_GUARD_LIMIT} times in a row — aborting run."
+                                ),
+                            }),
+                        );
+                        let inner = self.clone();
+                        let project_id = slot.project.clone();
+                        let card_id = slot.card.clone();
+                        tokio::spawn(async move {
+                            let _ = inner.abort(&project_id, &card_id).await;
+                        });
+                    } else if self.approvals.mode() != ApprovalMode::Auto {
+                        let req = ApprovalRequest {
+                            project: slot.project.clone(),
+                            card: slot.card.clone(),
+                            action: format!("Run tool: {tool_action}"),
+                            pattern: name.clone(),
+                            risk: classify_tool_risk(&name),
+                            preview: serde_json::to_string_pretty(&args).ok(),
+                        };
+                        let approvals = self.approvals.clone();
+                        let inner = self.clone();
+                        let abort_slot = slot.clone();
+                        let tool_name = name.clone();
+                        tokio::spawn(async move {
+                            if let ApprovalDecision::Reject { reason } = approvals.request(req).await
+                            {
+                                let msg = match reason {
+                                    Some(text) if !text.trim().is_empty() => format!(
+                                        "Approval rejected for '{tool_name}': {text} — aborting run."
+                                    ),
+                                    _ => format!(
+                                        "Approval rejected for '{tool_name}' — aborting run."
+                                    ),
+                                };
+                                let _ = inner.record_event(
+                                    &abort_slot,
+                                    json!({"type": "notice", "text": msg}),
+                                );
+                                let _ = inner.abort(&abort_slot.project, &abort_slot.card).await;
+                            }
+                        });
+                    }
                 }
                 AgentEvent::ToolOutput { .. } => {}
                 AgentEvent::ToolFinished { call_id, .. } => {
@@ -2534,6 +2599,16 @@ fn tool_action(name: &str, args: &Value) -> String {
         value.push_str("...");
     }
     value
+}
+
+/// Maximum consecutive identical tool calls allowed before LoopGuard aborts a run.
+const LOOP_GUARD_LIMIT: usize = 8;
+
+fn classify_tool_risk(name: &str) -> ApprovalRisk {
+    match name.to_ascii_lowercase().as_str() {
+        "read" | "grep" | "find" | "ls" | "list" | "search" | "glob" => ApprovalRisk::Low,
+        _ => ApprovalRisk::High,
+    }
 }
 
 /// Detects runaway agents repeating the exact same tool call consecutively.

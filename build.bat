@@ -12,7 +12,11 @@ where node >nul 2>nul
 if errorlevel 1 goto :no_node
 
 tasklist /fi "imagename eq aic-server.exe" 2>nul | find /i "aic-server.exe" >nul
-if not errorlevel 1 goto :running
+if not errorlevel 1 (
+    echo Stopping running aic-server.exe...
+    taskkill /f /im aic-server.exe >nul 2>nul
+    timeout /t 1 /nobreak >nul
+)
 
 echo [1/3] Building the core...
 cargo build --release
@@ -40,10 +44,6 @@ exit /b 1
 
 :no_node
 echo Node.js was not found. Install it from https://nodejs.org and open a new command prompt.
-exit /b 1
-
-:running
-echo aic-server is running, so its program file cannot be replaced. Stop it and run this again.
 exit /b 1
 
 :failed_ui

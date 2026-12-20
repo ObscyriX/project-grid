@@ -255,3 +255,27 @@ export interface AttachmentInfo {
   mime: string
   size_bytes: number
 }
+
+export interface ProjectChatMessage {
+  role: 'user' | 'assistant' | string
+  text: string
+  at_ms: number
+}
+
+export interface ProjectChat {
+  id: string
+  title: string
+  model?: string | null
+  created_ms: number
+  updated_ms: number
+  messages: ProjectChatMessage[]
+}
+
+export interface ProjectChatSummary {
+  id: string
+  title: string
+  model?: string | null
+  created_ms: number
+  updated_ms: number
+  message_count: number
+}

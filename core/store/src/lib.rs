@@ -33,6 +33,39 @@ pub struct Project {
     pub cards: Vec<Card>,
 }
 
+/// One message inside a project-scoped assistant chat thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectChatMessage {
+    pub role: String,
+    pub text: String,
+    pub at_ms: u64,
+}
+
+/// A saved project-scoped assistant chat thread stored in `<project>/chats/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectChat {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    #[serde(default)]
+    pub messages: Vec<ProjectChatMessage>,
+}
+
+/// Summary row for listing project chat threads without loading all messages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectChatSummary {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub message_count: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     pub max_cards: u32,
@@ -422,6 +455,169 @@ impl Store {
         }
         self.save_project(&cloned)?;
         Ok(cloned)
+    }
+
+    fn chats_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join("chats")
+    }
+
+    fn chat_file(&self, project: &str, chat_id: &str) -> PathBuf {
+        self.chats_dir(project).join(format!("{chat_id}.json"))
+    }
+
+    fn safe_chat_id(chat_id: &str) -> Result<(), StoreError> {
+        let valid = !chat_id.is_empty()
+            && chat_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if valid {
+            Ok(())
+        } else {
+            Err(StoreError::Invalid(format!("invalid chat id: {chat_id}")))
+        }
+    }
+
+    /// Lists all saved assistant chat threads for a project, newest updated first.
+    pub fn list_project_chats(&self, project: &str) -> Result<Vec<ProjectChatSummary>, StoreError> {
+        let _ = self.load_project(project)?;
+        let dir = self.chats_dir(project);
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Ok(out);
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(chat) = serde_json::from_slice::<ProjectChat>(&bytes) {
+                    out.push(ProjectChatSummary {
+                        id: chat.id,
+                        title: chat.title,
+                        model: chat.model,
+                        created_ms: chat.created_ms,
+                        updated_ms: chat.updated_ms,
+                        message_count: chat.messages.len(),
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| b.id.cmp(&a.id)));
+        Ok(out)
+    }
+
+    /// Creates a new saved assistant chat thread in `<project>/chats/<id>.json`.
+    pub fn create_project_chat(
+        &self,
+        project: &str,
+        title: Option<&str>,
+    ) -> Result<ProjectChat, StoreError> {
+        let _ = self.load_project(project)?;
+        let now = now_ms();
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = format!("chat-{now}-{seq}");
+        let title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New chat")
+            .to_string();
+        let chat = ProjectChat {
+            id: id.clone(),
+            title,
+            model: None,
+            created_ms: now,
+            updated_ms: now,
+            messages: Vec::new(),
+        };
+        let dir = self.chats_dir(project);
+        fs::create_dir_all(&dir).map_err(|err| StoreError::Io(err.to_string()))?;
+        let bytes = serde_json::to_vec_pretty(&chat)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        fs::write(self.chat_file(project, &id), bytes)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        Ok(chat)
+    }
+
+    /// Loads one saved assistant chat thread.
+    pub fn load_project_chat(&self, project: &str, chat_id: &str) -> Result<ProjectChat, StoreError> {
+        let _ = self.load_project(project)?;
+        Self::safe_chat_id(chat_id)?;
+        let file = self.chat_file(project, chat_id);
+        let bytes = fs::read(&file).map_err(|_| StoreError::NotFound(chat_id.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|_| StoreError::NotFound(chat_id.to_string()))
+    }
+
+    /// Appends a message to a saved assistant chat thread and updates `updated_ms`.
+    pub fn append_project_chat_message(
+        &self,
+        project: &str,
+        chat_id: &str,
+        role: &str,
+        text: &str,
+    ) -> Result<ProjectChat, StoreError> {
+        let mut chat = self.load_project_chat(project, chat_id)?;
+        let now = now_ms();
+        chat.messages.push(ProjectChatMessage {
+            role: role.to_string(),
+            text: text.to_string(),
+            at_ms: now,
+        });
+        chat.updated_ms = now;
+        let bytes = serde_json::to_vec_pretty(&chat)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        fs::write(self.chat_file(project, chat_id), bytes)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        Ok(chat)
+    }
+
+    /// Renames a saved assistant chat thread.
+    pub fn rename_project_chat(
+        &self,
+        project: &str,
+        chat_id: &str,
+        title: &str,
+    ) -> Result<ProjectChat, StoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Invalid("chat title cannot be empty".to_string()));
+        }
+        let mut chat = self.load_project_chat(project, chat_id)?;
+        chat.title = trimmed.to_string();
+        chat.updated_ms = now_ms();
+        let bytes = serde_json::to_vec_pretty(&chat)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        fs::write(self.chat_file(project, chat_id), bytes)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        Ok(chat)
+    }
+
+    /// Sets or clears the selected model for a saved assistant chat thread.
+    pub fn set_project_chat_model(
+        &self,
+        project: &str,
+        chat_id: &str,
+        model: Option<String>,
+    ) -> Result<ProjectChat, StoreError> {
+        let mut chat = self.load_project_chat(project, chat_id)?;
+        chat.model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        chat.updated_ms = now_ms();
+        let bytes = serde_json::to_vec_pretty(&chat)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        fs::write(self.chat_file(project, chat_id), bytes)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        Ok(chat)
+    }
+
+    /// Deletes a saved assistant chat thread.
+    pub fn delete_project_chat(&self, project: &str, chat_id: &str) -> Result<(), StoreError> {
+        let _ = self.load_project(project)?;
+        Self::safe_chat_id(chat_id)?;
+        let file = self.chat_file(project, chat_id);
+        if !file.is_file() {
+            return Err(StoreError::NotFound(chat_id.to_string()));
+        }
+        fs::remove_file(&file).map_err(|err| StoreError::Io(err.to_string()))
     }
 
     pub fn add_card(&self, project: &str, new: NewCard) -> Result<Card, StoreError> {
@@ -873,6 +1069,13 @@ fn copy_project_contents(source: &Path, destination: &Path) -> Result<(), StoreE
         }
     }
     Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), StoreError> {

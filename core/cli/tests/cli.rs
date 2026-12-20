@@ -364,3 +364,30 @@ async fn media_command_sets_dir_and_lists_files() {
     assert_eq!(wait_json["project"], "demo");
     assert_eq!(wait_json["settled"], true);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_commands_create_configure_and_reset_card() {
+    let c = ctx().await;
+
+    let add = c
+        .aic(&["card-add", "demo", "Reviewer", "--parent", "main", "--json"])
+        .await;
+    assert_eq!(add.code, 0, "stderr: {}", add.stderr);
+    assert_eq!(add.json()["id"], "reviewer");
+
+    let prompt = c
+        .aic(&[
+            "prompt-set",
+            "demo",
+            "reviewer",
+            "Review changes for bugs.",
+            "--json",
+        ])
+        .await;
+    assert_eq!(prompt.code, 0, "stderr: {}", prompt.stderr);
+    assert_eq!(prompt.json()["ok"], true);
+
+    let reset = c.aic(&["reset", "demo", "reviewer", "--json"]).await;
+    assert_eq!(reset.code, 0, "stderr: {}", reset.stderr);
+    assert_eq!(reset.json()["state"], "idle");
+}

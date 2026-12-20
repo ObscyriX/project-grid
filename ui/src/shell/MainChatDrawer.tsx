@@ -1,33 +1,15 @@
 import { useEffect, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import {
-  Bot,
-  ListTodo,
-  Loader2,
-  Maximize2,
-  MessageSquarePlus,
-  PanelRightClose,
-} from 'lucide-react'
-import { toast } from 'sonner'
+import { ListTodo, MessageSquare, PanelRightClose } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 
-import { emptyCardView } from '../state/events'
 import { useApp } from '../state/store'
-import { CardChat } from '../chat/CardChat'
-import { ModelDialog } from '../dialogs/ModelDialog'
+import { ProjectChatPanel } from './ProjectChatPanel'
 import { TasksContent, useActiveTaskCount } from './TasksDrawer'
 
 type Tab = 'chat' | 'tasks'
@@ -70,21 +52,16 @@ function loadWidth(): number {
 
 /**
  * Collapsible, resizable VS Code-style panel docked on the right side of the
- * canvas with two tabs: Chat (reusing the lead card's own CardChat session, no
- * second agent or extra token cost) and Tasks (plans for every card grouped by
- * card, assignments, and running tools).
+ * canvas with two tabs: Chat (project-scoped multi-thread Project Assistant,
+ * replacing docked Main) and Tasks (plans grouped by card, assignments, and
+ * running tools).
  */
 export function MainChatDrawer() {
-  const api = useApp((state) => state.api)
   const detail = useApp((state) => state.detail)
-  const views = useApp((state) => state.views)
   const activeTaskCount = useActiveTaskCount()
   const [open, setOpen] = useState(loadOpen)
   const [tab, setTab] = useState<Tab>(loadTab)
   const [width, setWidth] = useState(loadWidth)
-  const [modelOpen, setModelOpen] = useState(false)
-  const [confirmNew, setConfirmNew] = useState(false)
-  const [sessionBusy, setSessionBusy] = useState(false)
 
   useEffect(() => {
     try {
@@ -110,12 +87,7 @@ export function MainChatDrawer() {
     }
   }, [width])
 
-  const mainCard = detail?.project.cards.find((card) => card.parent === null) ?? null
-  const projectId = detail?.project.id ?? null
-
-  if (!mainCard || !projectId) return null
-
-  const state = views[mainCard.id]?.state ?? detail?.status[mainCard.id]?.state ?? 'stopped'
+  if (!detail?.project.id) return null
 
   const openTab = (target: Tab) => {
     setTab(target)
@@ -137,40 +109,6 @@ export function MainChatDrawer() {
     window.addEventListener('pointerup', onUp)
   }
 
-  const startNewSession = async () => {
-    if (!api) return
-    setSessionBusy(true)
-    try {
-      await api.newSession(projectId, mainCard.id)
-      useApp.setState((current) => ({
-        views: {
-          ...current.views,
-          [mainCard.id]: {
-            ...(current.views[mainCard.id] ?? emptyCardView()),
-            items: [],
-            running: false,
-            waiting: false,
-            run_started_ms: null,
-            last_error: null,
-          },
-        },
-      }))
-      await useApp.getState().refreshDetail()
-    } catch (caught) {
-      toast.error(
-        caught instanceof Error ? caught.message : 'Could not start a new session',
-      )
-    } finally {
-      setSessionBusy(false)
-      setConfirmNew(false)
-    }
-  }
-
-  const askNewSession = () => {
-    if (state === 'running') setConfirmNew(true)
-    else void startNewSession()
-  }
-
   if (!open) {
     return (
       <aside className="flex w-10 shrink-0 flex-col items-center gap-2 border-l bg-card py-2">
@@ -179,17 +117,13 @@ export function MainChatDrawer() {
             <Button
               size="icon-sm"
               variant="ghost"
-              aria-label={`Open ${mainCard.name} chat`}
+              aria-label="Open project chat"
               onClick={() => openTab('chat')}
             >
-              {state === 'running' ? (
-                <Loader2 className="size-4 animate-spin text-primary" />
-              ) : (
-                <Bot className="size-4" />
-              )}
+              <MessageSquare className="size-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="left">{mainCard.name} chat</TooltipContent>
+          <TooltipContent side="left">Project chat</TooltipContent>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -236,12 +170,8 @@ export function MainChatDrawer() {
                 : 'text-muted-foreground hover:text-foreground'
             }`}
           >
-            {state === 'running' ? (
-              <Loader2 className="size-3.5 animate-spin text-primary" />
-            ) : (
-              <Bot className="size-3.5" />
-            )}
-            <span className="truncate">{mainCard.name}</span>
+            <MessageSquare className="size-3.5" />
+            <span>Chat</span>
           </button>
           <button
             type="button"
@@ -261,79 +191,21 @@ export function MainChatDrawer() {
             )}
           </button>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          {tab === 'chat' && (
-            <>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    disabled={sessionBusy}
-                    aria-label="New session"
-                    onClick={askNewSession}
-                  >
-                    <MessageSquarePlus className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>New session</TooltipContent>
-              </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label={`Open ${mainCard.name} modal`}
-                    onClick={() => useApp.getState().expand(mainCard.id)}
-                  >
-                    <Maximize2 className="size-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Open full view</TooltipContent>
-              </Tooltip>
-            </>
-          )}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                aria-label="Collapse right panel"
-                onClick={() => setOpen(false)}
-              >
-                <PanelRightClose className="size-4" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>Collapse</TooltipContent>
-          </Tooltip>
-        </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Collapse right panel"
+              onClick={() => setOpen(false)}
+            >
+              <PanelRightClose className="size-4" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Collapse</TooltipContent>
+        </Tooltip>
       </div>
-      {tab === 'chat' ? (
-        <div className="min-h-0 flex-1 overflow-hidden">
-          <CardChat cardId={mainCard.id} onChangeModel={() => setModelOpen(true)} />
-        </div>
-      ) : (
-        <TasksContent />
-      )}
-      <ModelDialog card={mainCard} open={modelOpen} onOpenChange={setModelOpen} />
-      <Dialog open={confirmNew} onOpenChange={setConfirmNew}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Start a new session?</DialogTitle>
-            <DialogDescription>
-              {mainCard.name} is currently running. Starting a new session will stop the current run and clear the chat while keeping notes, plan, and scripts on disk.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmNew(false)}>
-              Cancel
-            </Button>
-            <Button disabled={sessionBusy} onClick={() => void startNewSession()}>
-              New session
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {tab === 'chat' ? <ProjectChatPanel /> : <TasksContent />}
     </aside>
   )
 }

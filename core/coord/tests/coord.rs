@@ -327,3 +327,28 @@ fn validate_dependencies_accepts_dag_and_rejects_cycles_and_missing() {
     ];
     assert!(validate_dependencies(&cycle).unwrap_err().contains("cycle"));
 }
+
+#[test]
+fn project_assistant_prompt_states_purpose_tools_and_boundaries() {
+    use aic_coord::project_assistant_prompt;
+    let prompt = project_assistant_prompt("Demo Project", "demo");
+    for needle in [
+        "Demo Project",
+        "demo",
+        "control plane",
+        "status",
+        "errors",
+        "plans",
+        "memory",
+        "create card <name>",
+        "stop <card>",
+        "reset <card>",
+        "aic media demo",
+        "aic wait demo",
+        "Never edit repository code",
+        "access tokens",
+    ] {
+        assert!(prompt.contains(needle), "missing {needle:?} in:\n{prompt}");
+    }
+    assert!(parse_blocks(&prompt).is_empty());
+}

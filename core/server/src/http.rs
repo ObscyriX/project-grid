@@ -275,7 +275,7 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         active: Mutex::new(NetworkListeners::default()),
     });
     let resources = Arc::new(Mutex::new(ResourceSampler::new()?));
-    let approvals = Arc::new(ApprovalGate::new(ApprovalMode::Assisted));
+    let approvals = runtime.approvals();
     let state = AppState {
         runtime: runtime.clone(),
         token: Arc::new(token.clone()),
@@ -366,6 +366,24 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         )
         .route("/api/projects/{p}/clone-template", post(clone_template))
         .route("/api/projects/{p}/cards/{c}/position", put(set_card_position))
+        .route(
+            "/api/projects/{p}/chats",
+            get(list_project_chats).post(create_project_chat),
+        )
+        .route(
+            "/api/projects/{p}/chats/{t}",
+            get(get_project_chat)
+                .patch(rename_project_chat)
+                .delete(delete_project_chat),
+        )
+        .route(
+            "/api/projects/{p}/chats/{t}/messages",
+            post(send_project_chat_message),
+        )
+        .route(
+            "/api/projects/{p}/chats/{t}/context",
+            get(get_project_chat_context),
+        )
         .route("/api/ws", get(websocket))
         .route("/api", any(api_not_found))
         .route("/api/", any(api_not_found))
@@ -2391,6 +2409,309 @@ async fn set_card_position(
         .set_card_position(&project_id, &card_id, position)
         .map_err(map_store)?;
     Ok(Json(serde_json::to_value(card).unwrap_or_default()))
+}
+
+async fn list_project_chats(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, Response> {
+    let chats = state
+        .runtime
+        .store()
+        .list_project_chats(&project_id)
+        .map_err(map_store)?;
+    Ok(Json(serde_json::to_value(chats).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectChatBody {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn create_project_chat(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    body: Result<Json<CreateProjectChatBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let title = match body {
+        Ok(Json(b)) => b.title,
+        Err(_) => None,
+    };
+    let chat = state
+        .runtime
+        .store()
+        .create_project_chat(&project_id, title.as_deref())
+        .map_err(map_store)?;
+    Ok(Json(serde_json::to_value(chat).unwrap_or_default()))
+}
+
+async fn get_project_chat(
+    State(state): State<AppState>,
+    AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let chat = state
+        .runtime
+        .store()
+        .load_project_chat(&project_id, &chat_id)
+        .map_err(map_store)?;
+    Ok(Json(serde_json::to_value(chat).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct RenameProjectChatBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    model: Option<Option<String>>,
+}
+
+async fn rename_project_chat(
+    State(state): State<AppState>,
+    AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+    body: Result<Json<RenameProjectChatBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let mut chat = state
+        .runtime
+        .store()
+        .load_project_chat(&project_id, &chat_id)
+        .map_err(map_store)?;
+    if let Some(title) = body.title {
+        chat = state
+            .runtime
+            .store()
+            .rename_project_chat(&project_id, &chat_id, &title)
+            .map_err(map_store)?;
+    }
+    if let Some(model) = body.model {
+        chat = state
+            .runtime
+            .store()
+            .set_project_chat_model(&project_id, &chat_id, model)
+            .map_err(map_store)?;
+    }
+    Ok(Json(serde_json::to_value(chat).unwrap_or_default()))
+}
+
+async fn build_project_context_snapshot(state: &AppState, project_id: &str) -> Result<Value, Response> {
+    let project = state
+        .runtime
+        .store()
+        .load_project(project_id)
+        .map_err(map_store)?;
+    let system_prompt = aic_coord::project_assistant_prompt(&project.name, &project.id);
+    let mut cards = Vec::new();
+    for card in &project.cards {
+        let st = state.runtime.status(project_id, &card.id).ok();
+        let prompt = state
+            .runtime
+            .card_file(project_id, &card.id, aic_store::CardFile::Prompt)
+            .await
+            .unwrap_or_default();
+        let plan = state
+            .runtime
+            .card_file(project_id, &card.id, aic_store::CardFile::Plan)
+            .await
+            .unwrap_or_default();
+        cards.push(json!({
+            "id": card.id,
+            "name": card.name,
+            "parent": card.parent,
+            "model": card.model,
+            "state": st.as_ref().map(|s| format!("{:?}", s.state).to_ascii_lowercase()).unwrap_or_else(|| "stopped".to_string()),
+            "last_error": st.as_ref().and_then(|s| s.last_error.clone()),
+            "prompt": prompt.trim(),
+            "plan": plan.trim(),
+        }));
+    }
+    let memory_path = state
+        .runtime
+        .store()
+        .project_dir(project_id)
+        .join("memory.md");
+    let memory = tokio::fs::read_to_string(&memory_path)
+        .await
+        .unwrap_or_default();
+    Ok(json!({
+        "system_prompt": system_prompt,
+        "snapshot": {
+            "project": project.id,
+            "name": project.name,
+            "cards": cards,
+            "memory": memory.trim(),
+        }
+    }))
+}
+
+async fn get_project_chat_context(
+    State(state): State<AppState>,
+    AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let _ = state
+        .runtime
+        .store()
+        .load_project_chat(&project_id, &chat_id)
+        .map_err(map_store)?;
+    Ok(Json(build_project_context_snapshot(&state, &project_id).await?))
+}
+
+async fn delete_project_chat(
+    State(state): State<AppState>,
+    AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+) -> Result<StatusCode, Response> {
+    state
+        .runtime
+        .store()
+        .delete_project_chat(&project_id, &chat_id)
+        .map_err(map_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ProjectChatMessageBody {
+    text: String,
+}
+
+async fn build_project_chat_reply(state: &AppState, project_id: &str, text: &str) -> String {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Ok(project) = state.runtime.store().load_project(project_id) else {
+        return format!("Project `{project_id}` was not found.");
+    };
+
+    if let Some(rest) = lower.strip_prefix("create card ") {
+        let name = trimmed[trimmed.len() - rest.len()..].trim();
+        if name.is_empty() {
+            return "Usage: `create card <name>`".to_string();
+        }
+        return match state.runtime.store().add_card(
+            project_id,
+            aic_store::NewCard {
+                name: name.to_string(),
+                created_by: "assistant".to_string(),
+                ..aic_store::NewCard::default()
+            },
+        ) {
+            Ok(card) => format!("Created card **{}** (`{}`).", card.name, card.id),
+            Err(err) => format!("Could not create card: {err}"),
+        };
+    }
+
+    if let Some(target) = lower.strip_prefix("stop ") {
+        let card_id = target.trim();
+        return match state.runtime.abort(project_id, card_id).await {
+            Ok(()) => format!("Requested stop for `{card_id}`."),
+            Err(err) => format!("Could not stop `{card_id}`: {err}"),
+        };
+    }
+
+    if let Some(target) = lower.strip_prefix("reset ") {
+        let card_id = target.trim();
+        return match state.runtime.new_session(project_id, card_id).await {
+            Ok(()) => format!("Started a fresh session for `{card_id}` (notes, plan and scripts kept)."),
+            Err(err) => format!("Could not reset `{card_id}`: {err}"),
+        };
+    }
+
+    if lower.contains("error") || lower.contains("fail") || lower.contains("debug") {
+        let mut lines = Vec::new();
+        for card in &project.cards {
+            if let Ok(st) = state.runtime.status(project_id, &card.id) {
+                if st.state == CardState::Failed || st.last_error.is_some() {
+                    lines.push(format!(
+                        "- **{}** (`{}`): {:?} — {}",
+                        card.name,
+                        card.id,
+                        st.state,
+                        st.last_error
+                            .or(st.detail)
+                            .unwrap_or_else(|| "no error text".to_string())
+                    ));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return "No failed cards or model errors right now.".to_string();
+        }
+        return format!("Errors in **{}**:\n{}", project.name, lines.join("\n"));
+    }
+
+    if lower.contains("memory") {
+        let path = state
+            .runtime
+            .store()
+            .project_dir(project_id)
+            .join("memory.md");
+        let content = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+        if content.trim().is_empty() {
+            return "No shared project memory saved yet.".to_string();
+        }
+        return format!("Shared memory for **{}**:\n\n{}", project.name, content.trim());
+    }
+
+    if lower.contains("plan") {
+        let mut lines = Vec::new();
+        for card in &project.cards {
+            let text = state
+                .runtime
+                .card_file(project_id, &card.id, aic_store::CardFile::Plan)
+                .await
+                .unwrap_or_default();
+            if !text.trim().is_empty() {
+                lines.push(format!("**{}** (`{}`):\n{}", card.name, card.id, text.trim()));
+            }
+        }
+        if lines.is_empty() {
+            return "No cards have a plan written yet.".to_string();
+        }
+        return lines.join("\n\n");
+    }
+
+    // Default: concise live status summary of all cards in the project.
+    let mut lines = Vec::new();
+    for card in &project.cards {
+        let (state_text, action_text) = match state.runtime.status(project_id, &card.id) {
+            Ok(st) => (
+                format!("{:?}", st.state).to_ascii_lowercase(),
+                st.action.unwrap_or_else(|| "ready".to_string()),
+            ),
+            Err(_) => ("stopped".to_string(), "ready".to_string()),
+        };
+        lines.push(format!(
+            "- **{}** (`{}`) — `{}` · {}",
+            card.name, card.id, state_text, action_text
+        ));
+    }
+    format!(
+        "Status for **{}** ({} cards):\n{}\n\nCommands: `status`, `errors`, `plans`, `memory`, `create card <name>`, `stop <card>`, `reset <card>`.",
+        project.name,
+        project.cards.len(),
+        lines.join("\n")
+    )
+}
+
+async fn send_project_chat_message(
+    State(state): State<AppState>,
+    AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+    body: Result<Json<ProjectChatMessageBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    if body.text.trim().is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "message cannot be empty"));
+    }
+    let _ = state
+        .runtime
+        .store()
+        .append_project_chat_message(&project_id, &chat_id, "user", body.text.trim())
+        .map_err(map_store)?;
+    let reply = build_project_chat_reply(&state, &project_id, body.text.trim()).await;
+    let updated = state
+        .runtime
+        .store()
+        .append_project_chat_message(&project_id, &chat_id, "assistant", &reply)
+        .map_err(map_store)?;
+    Ok(Json(serde_json::to_value(updated).unwrap_or_default()))
 }
 
 fn bad_json(rejection: axum::extract::rejection::JsonRejection) -> Response {

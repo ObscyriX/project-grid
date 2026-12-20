@@ -16,6 +16,8 @@ import type {
   ModelInfo,
   Plan,
   Project,
+  ProjectChat,
+  ProjectChatSummary,
   ProjectDetail,
   ProjectSummary,
   Script,
@@ -72,6 +74,15 @@ export interface Api {
   mediaFileUrl(project: string, path: string): string
   /** Uploads a base64-encoded attachment into the project's `work/attachments/` folder. */
   uploadAttachment(project: string, card: string, name: string, contentBase64: string): Promise<AttachmentInfo>
+  /** Project-scoped multi-thread assistant chats (VS Code style, separate from canvas cards). */
+  projectChats(project: string): Promise<ProjectChatSummary[]>
+  createProjectChat(project: string, title?: string): Promise<ProjectChat>
+  projectChat(project: string, chatId: string): Promise<ProjectChat>
+  renameProjectChat(project: string, chatId: string, title: string): Promise<ProjectChat>
+  setProjectChatModel(project: string, chatId: string, model: string | null): Promise<ProjectChat>
+  projectChatContext(project: string, chatId: string): Promise<{ system_prompt: string; snapshot: unknown }>
+  deleteProjectChat(project: string, chatId: string): Promise<void>
+  sendProjectChatMessage(project: string, chatId: string, text: string): Promise<ProjectChat>
 
   projects(): Promise<ProjectSummary[]>
   createProject(body: NewProject): Promise<Project>
@@ -249,6 +260,23 @@ export function createApi(_options: ApiOptions): Api {
         name,
         content_base64: contentBase64,
       }),
+    projectChats: (project) => get<ProjectChatSummary[]>(`/api/projects/${part(project)}/chats`),
+    createProjectChat: (project, title) =>
+      send<ProjectChat>(`/api/projects/${part(project)}/chats`, 'POST', title ? { title } : {}),
+    projectChat: (project, chatId) =>
+      get<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`),
+    renameProjectChat: (project, chatId, title) =>
+      send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'PATCH', { title }),
+    setProjectChatModel: (project, chatId, model) =>
+      send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'PATCH', { model }),
+    projectChatContext: (project, chatId) =>
+      get<{ system_prompt: string; snapshot: unknown }>(
+        `/api/projects/${part(project)}/chats/${part(chatId)}/context`,
+      ),
+    deleteProjectChat: (project, chatId) =>
+      send<void>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'DELETE'),
+    sendProjectChatMessage: (project, chatId, text) =>
+      send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}/messages`, 'POST', { text }),
 
     projects: () => get<ProjectSummary[]>('/api/projects'),
     createProject: (body) => send<Project>('/api/projects', 'POST', body),

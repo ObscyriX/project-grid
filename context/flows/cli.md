@@ -28,6 +28,10 @@ Exit codes: 0 done; 1 the server refused (its error text goes to stderr); 2 wron
    | `aic read ... --since N [--include-deltas] [--limit M] [--raw]` | One line per logged event after number N (omits `thinking_delta`/`text_delta` unless `--include-deltas`; defaults to `limit=50` and truncates large `tool_output`/`tool_finished` text to 400 chars unless `--raw`) | The events |
    | `aic media <project> [--set DIR]` | Shows or sets the project's saved Media Viewer folder path and lists its media files | `{"dir", "items": [{"name","path","kind","size_bytes"}]}` |
    | `aic wait <project> [--timeout SECONDS]` | Waits until no card in the project is `running` | `{"project", "settled": true, "cards": {id: state}}` |
+   | `aic card-add <project> <name> [--parent ID] [--model M]` | Creates a new card in the project | The new card |
+   | `aic prompt-set <project> <card> <text>` | Writes a card's system prompt | `{"ok": true}` |
+   | `aic model-set <project> <card> <provider/id>` | Sets a card's model | `{"ok": true}` |
+   | `aic reset <project> <card>` | Starts a fresh session (keeps notes, plan, scripts) | The card's status |
    | `aic stop <project> <card>` | Ends the run in progress; waits briefly for `run_settled` (up to 5 s) so the returned state is settled; the agent stays running | The card's status |
 
    - `--wait` notes the card's last event number before sending, then reads the events after it every 200 ms until one is `run_settled`, or a `state` of `stopped` or `failed`. The reply is the text of the last `assistant_message` among them. The default time limit is 600 seconds.

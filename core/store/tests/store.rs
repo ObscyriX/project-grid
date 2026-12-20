@@ -351,3 +351,45 @@ fn a_script_is_described_by_its_skill_file() {
     let plain = script_from_skill("lint", PathBuf::from("l"), "no header here", false);
     assert_eq!((plain.name.as_str(), plain.description.as_str(), plain.shared), ("lint", "", false));
 }
+
+#[test]
+fn project_chats_crud_and_persistence() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::new(dir.path());
+    store
+        .create_project(NewProject {
+            name: "Demo".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert!(store.list_project_chats("demo").unwrap().is_empty());
+
+    let chat = store.create_project_chat("demo", Some("Debug session")).unwrap();
+    assert_eq!(chat.title, "Debug session");
+    assert!(chat.messages.is_empty());
+
+    let chat = store
+        .append_project_chat_message("demo", &chat.id, "user", "status")
+        .unwrap();
+    assert_eq!(chat.messages.len(), 1);
+    assert_eq!(chat.messages[0].role, "user");
+
+    let renamed = store
+        .rename_project_chat("demo", &chat.id, "Status check")
+        .unwrap();
+    assert_eq!(renamed.title, "Status check");
+
+    let list = store.list_project_chats("demo").unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title, "Status check");
+    assert_eq!(list[0].message_count, 1);
+
+    // Survives reopening a fresh Store instance.
+    let reloaded = Store::new(dir.path()).load_project_chat("demo", &chat.id).unwrap();
+    assert_eq!(reloaded.title, "Status check");
+    assert_eq!(reloaded.messages[0].text, "status");
+
+    store.delete_project_chat("demo", &chat.id).unwrap();
+    assert!(store.list_project_chats("demo").unwrap().is_empty());
+}
