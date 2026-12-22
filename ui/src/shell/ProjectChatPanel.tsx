@@ -434,6 +434,8 @@ export function ProjectChatPanel() {
   const abortControllerRef = useRef<AbortController | null>(null)
   const activeStreamChatIdRef = useRef<string | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
   const chatThinking = activeChat?.thinking ?? null
 
   useEffect(() => {
@@ -505,8 +507,29 @@ export function ProjectChatPanel() {
   }, [sending])
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [activeChat?.id, activeChat?.messages.length, pendingUserText, streamingThinking, streamingText])
+    const viewport =
+      scrollContainerRef.current?.querySelector<HTMLElement>(
+        '[data-slot="scroll-area-viewport"], [data-radix-scroll-area-viewport]',
+      ) ?? null
+    if (!viewport) return
+    const onScroll = () => {
+      const distanceFromBottom =
+        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
+      stickToBottomRef.current = distanceFromBottom < 64
+    }
+    viewport.addEventListener('scroll', onScroll, { passive: true })
+    return () => viewport.removeEventListener('scroll', onScroll)
+  }, [activeChat?.id])
+
+  useEffect(() => {
+    stickToBottomRef.current = true
+    bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+  }, [activeChat?.id, pendingUserText])
+
+  useEffect(() => {
+    if (!stickToBottomRef.current) return
+    bottomRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' })
+  }, [activeChat?.messages.length, streamingThinking, streamingText])
 
   if (!api || !projectId) return null
 
@@ -910,7 +933,8 @@ export function ProjectChatPanel() {
         )}
       </div>
 
-      <ScrollArea className="min-h-0 flex-1 px-3 py-3">
+      <div ref={scrollContainerRef} className="flex min-h-0 flex-1 flex-col">
+        <ScrollArea className="min-h-0 flex-1 px-3 py-3">
         {!hasMessages ? (
           <div className="space-y-3 py-6 text-center text-xs text-muted-foreground">
             <p className="font-medium text-foreground">User Chat</p>
@@ -1080,6 +1104,7 @@ export function ProjectChatPanel() {
           </div>
         )}
       </ScrollArea>
+      </div>
 
       <form
         className="flex shrink-0 flex-col gap-1.5 border-t p-2"
