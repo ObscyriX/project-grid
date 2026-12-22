@@ -1,6 +1,6 @@
 use aic_host::{
-    ssh_home_command, ssh_list_dirs_command, ssh_read_command, ssh_wrap, ssh_write_commands, Host, HostCommand, HostError,
-    LocalHost, Os, SshHost, SshTarget,
+    ssh_home_command, ssh_list_dirs_command, ssh_mkdir_command, ssh_read_command, ssh_wrap, ssh_write_commands, Host,
+    HostCommand, HostError, LocalHost, Os, SshHost, SshTarget,
 };
 use tempfile::TempDir;
 
@@ -217,4 +217,36 @@ async fn local_folders_are_listed_and_a_missing_one_is_empty() {
     assert_eq!(LocalHost.list_dirs(&path).await, Ok(vec!["Alpha".to_string(), "beta".to_string(), "gamma".to_string()]));
     let missing = dir.path().join("nope").to_string_lossy().into_owned();
     assert_eq!(LocalHost.list_dirs(&missing).await, Ok(Vec::new()));
+}
+
+#[test]
+fn remote_folder_creation_commands() {
+    assert_eq!(
+        ssh_mkdir_command("/home/dev/.aic/it's/work", &linux()).unwrap(),
+        ssh("dev@build-box", "mkdir -p -- '/home/dev/.aic/it'\\''s/work'")
+    );
+    assert_eq!(
+        ssh_mkdir_command("C:\\Users\\dev\\.aic\\work", &windows()).unwrap(),
+        ssh(
+            "winbox",
+            "if not exist \"C:\\Users\\dev\\.aic\\work\" mkdir \"C:\\Users\\dev\\.aic\\work\""
+        )
+    );
+    assert!(matches!(
+        ssh_mkdir_command("C:\\a&b", &windows()),
+        Err(HostError::Unsafe(_))
+    ));
+}
+
+#[tokio::test]
+async fn local_ensure_dir_creates_missing_parents() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("projects").join("demo").join("work");
+    let target_str = target.to_string_lossy().into_owned();
+
+    assert!(!target.exists());
+    LocalHost.ensure_dir(&target_str).await.unwrap();
+    assert!(target.is_dir());
+    LocalHost.ensure_dir(&target_str).await.unwrap();
+    assert!(target.is_dir());
 }

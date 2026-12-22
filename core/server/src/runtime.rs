@@ -365,6 +365,7 @@ struct RuntimeInner {
     assignments: Mutex<Vec<Assignment>>,
     next_assignment: AtomicU64,
     approvals: Arc<ApprovalGate>,
+    active_chats: Mutex<HashMap<(String, String), tokio::sync::oneshot::Sender<()>>>,
 }
 
 struct CardSlot {
@@ -522,6 +523,21 @@ impl CommandWrapper for HostWrapper {
     }
 }
 
+/// A live chunk emitted while a project chat turn is running.
+#[derive(Debug, Clone)]
+pub enum AskOnceEvent {
+    ThinkingDelta(String),
+    TextDelta(String),
+}
+
+/// The final outcome of a single project chat turn.
+#[derive(Debug, Clone)]
+pub struct AskOnceResult {
+    pub reply: String,
+    pub thinking: String,
+    pub aborted: bool,
+}
+
 impl Runtime {
     pub fn new(store: Arc<Store>, options: RuntimeOptions) -> Arc<Runtime> {
         let (live, _) = broadcast::channel(4096);
@@ -534,12 +550,215 @@ impl Runtime {
                 assignments: Mutex::new(Vec::new()),
                 next_assignment: AtomicU64::new(1),
                 approvals: Arc::new(ApprovalGate::new(ApprovalMode::Auto)),
+                active_chats: Mutex::new(HashMap::new()),
             }),
         })
     }
 
     pub fn approvals(&self) -> Arc<ApprovalGate> {
         self.inner.approvals.clone()
+    }
+
+    /// Signals an active project chat turn to abort its engine run immediately.
+    pub fn abort_project_chat(&self, project: &str, chat_id: &str) -> bool {
+        let sender = self
+            .inner
+            .active_chats
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&(project.to_string(), chat_id.to_string()));
+        if let Some(tx) = sender {
+            let _ = tx.send(());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Runs a single conversational turn on the configured engine without creating
+    /// a canvas card (used by the right-side Project Assistant chat).
+    pub async fn ask_once(
+        &self,
+        project: &str,
+        chat_id: &str,
+        model: Option<String>,
+        thinking: Option<String>,
+        system_prompt: &str,
+        message: &str,
+    ) -> Result<AskOnceResult, RuntimeError> {
+        self.ask_once_streaming(
+            project,
+            chat_id,
+            model,
+            thinking,
+            system_prompt,
+            message,
+            None,
+        )
+        .await
+    }
+
+    /// Same as [`Self::ask_once`], optionally forwarding live thinking and text deltas
+    /// and supporting immediate cancellation via [`Self::abort_project_chat`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_once_streaming(
+        &self,
+        project: &str,
+        chat_id: &str,
+        model: Option<String>,
+        thinking: Option<String>,
+        system_prompt: &str,
+        message: &str,
+        on_event: Option<tokio::sync::mpsc::UnboundedSender<AskOnceEvent>>,
+    ) -> Result<AskOnceResult, RuntimeError> {
+        let project_data = self
+            .inner
+            .store
+            .load_project(project)
+            .map_err(|err| RuntimeError::Store(err.to_string()))?;
+        let engine_name = project_data
+            .cards
+            .first()
+            .map(|c| c.engine.as_str())
+            .unwrap_or("pi");
+        let engine = self
+            .inner
+            .options
+            .engines
+            .get(engine_name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::NotFound(format!("engine '{engine_name}'")))?;
+        let engine_command = self
+            .inner
+            .options
+            .engine_commands
+            .get(engine_name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::NotFound(format!("command for engine '{engine_name}'")))?;
+
+        let chats_dir = self.inner.store.project_dir(project).join("chats");
+        std::fs::create_dir_all(&chats_dir)
+            .map_err(|err| RuntimeError::Agent(err.to_string()))?;
+        let prompt_file = chats_dir.join(format!("{chat_id}.system-prompt.md"));
+        std::fs::write(&prompt_file, system_prompt)
+            .map_err(|err| RuntimeError::Agent(err.to_string()))?;
+
+        let working_dir = project_data
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| self.inner.store.project_dir(project).join("work"));
+        std::fs::create_dir_all(&working_dir)
+            .map_err(|err| RuntimeError::Agent(err.to_string()))?;
+
+        let spec = AgentSpec {
+            engine_command,
+            working_dir,
+            session_id: format!("assistant-{chat_id}-{}", now_ms()),
+            session_dir: chats_dir,
+            model,
+            tools: None,
+            thinking,
+            system_prompt_file: Some(prompt_file),
+            replace_system_prompt: true,
+            skill_dirs: Vec::new(),
+            env: Vec::new(),
+            wrapper: None,
+            tap: None,
+        };
+
+        let (agent, mut events) = engine
+            .start(spec)
+            .await
+            .map_err(|err| map_agent_error("start", err))?;
+
+        let chat_key = (project.to_string(), chat_id.to_string());
+        let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut active = self
+                .inner
+                .active_chats
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(prev) = active.insert(chat_key.clone(), abort_tx) {
+                let _ = prev.send(());
+            }
+        }
+
+        if let Err(err) = agent.send(message).await {
+            self.inner
+                .active_chats
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&chat_key);
+            let _ = agent.stop(self.inner.options.stop_grace).await;
+            return Err(map_agent_error("send", err));
+        }
+
+        let mut reply = String::new();
+        let mut thinking_text = String::new();
+        let mut model_error: Option<String> = None;
+        let mut aborted = false;
+
+        let result = tokio::time::timeout(Duration::from_secs(180), async {
+            loop {
+                tokio::select! {
+                    _ = &mut abort_rx => {
+                        aborted = true;
+                        let _ = agent.abort().await;
+                        break;
+                    }
+                    maybe_event = events.recv() => {
+                        let Some(event) = maybe_event else {
+                            break;
+                        };
+                        match event {
+                            AgentEvent::ThinkingDelta { text } => {
+                                thinking_text.push_str(&text);
+                                if let Some(tx) = &on_event {
+                                    let _ = tx.send(AskOnceEvent::ThinkingDelta(text));
+                                }
+                            }
+                            AgentEvent::TextDelta { text } => {
+                                reply.push_str(&text);
+                                if let Some(tx) = &on_event {
+                                    let _ = tx.send(AskOnceEvent::TextDelta(text));
+                                }
+                            }
+                            AgentEvent::AssistantMessage { text } => reply = text,
+                            AgentEvent::ModelError { text } => model_error = Some(text),
+                            AgentEvent::RunSettled { aborted: was_aborted } => {
+                                if was_aborted {
+                                    aborted = true;
+                                }
+                                break;
+                            }
+                            AgentEvent::Exited { .. } => break,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        self.inner
+            .active_chats
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&chat_key);
+        let _ = agent.stop(self.inner.options.stop_grace).await;
+
+        if result.is_err() {
+            return Err(RuntimeError::Agent("assistant reply timed out".to_string()));
+        }
+        if let Some(err) = model_error {
+            return Err(RuntimeError::Agent(err));
+        }
+        Ok(AskOnceResult {
+            reply,
+            thinking: thinking_text,
+            aborted,
+        })
     }
 
     pub fn store(&self) -> &Store {
@@ -593,6 +812,69 @@ impl Runtime {
         for card in cards {
             let _ = self.inner.stop_card(project, &card.id).await;
         }
+    }
+
+    /// Clears stopped/failed/aborted display state and stale open assignments on all
+    /// non-running cards in `project`, leaving chat history and files on disk untouched.
+    pub async fn reset_project_status(&self, project: &str) -> Result<Vec<String>, RuntimeError> {
+        let project_data = self
+            .inner
+            .store
+            .load_project(project)
+            .map_err(|error| RuntimeError::Store(error.to_string()))?;
+        let mut cleared = Vec::new();
+        for card in &project_data.cards {
+            let slot = self.inner.slot_for(project, &card.id)?;
+            let (is_running, next_state, open_ids) = {
+                let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
+                if data.status.state == CardState::Running {
+                    continue;
+                }
+                let next_state = if data.active {
+                    CardState::Idle
+                } else {
+                    CardState::Stopped
+                };
+                data.status.state = next_state;
+                data.status.detail = None;
+                data.status.action = None;
+                data.status.last_error = None;
+                data.status.last_reply = None;
+                data.status.running_tools.clear();
+                data.pending_restart = false;
+                let open_ids = std::mem::take(&mut data.open_assignments);
+                data.assignment_replies.clear();
+                (false, next_state, open_ids)
+            };
+            if !is_running {
+                for id in open_ids {
+                    self.inner
+                        .finish_assignment(id, AssignmentStatus::Failed);
+                }
+                let _ = self.inner.record_event(
+                    &slot,
+                    json!({"type": "state", "state": next_state, "detail": Value::Null}),
+                );
+                cleared.push(card.id.clone());
+            }
+        }
+        Ok(cleared)
+    }
+
+    /// Resets every card's chat session in `project` (`new_session`), keeping notes, plan,
+    /// and scripts on disk.
+    pub async fn reset_project_chats(&self, project: &str) -> Result<Vec<String>, RuntimeError> {
+        let project_data = self
+            .inner
+            .store
+            .load_project(project)
+            .map_err(|error| RuntimeError::Store(error.to_string()))?;
+        let mut reset = Vec::new();
+        for card in &project_data.cards {
+            self.inner.new_session(project, &card.id).await?;
+            reset.push(card.id.clone());
+        }
+        Ok(reset)
     }
 
     pub async fn shutdown(&self) {
@@ -837,6 +1119,14 @@ impl RuntimeInner {
                 .write_file(&paths.system_prompt, &prompt)
                 .await
                 .map_err(|error| RuntimeError::Store(error))?;
+            if let Some(host) = paths.host.as_ref() {
+                host.ensure_dir(&paths.working_dir.to_string_lossy())
+                    .await
+                    .map_err(|error| RuntimeError::Agent(error.to_string()))?;
+                host.ensure_dir(&paths.chat_dir.to_string_lossy())
+                    .await
+                    .map_err(|error| RuntimeError::Agent(error.to_string()))?;
+            }
             let engine_command = device
                 .as_ref()
                 .and_then(|device: &Device| device.engine_command.clone())
@@ -1217,9 +1507,15 @@ impl RuntimeInner {
             &paths.plan.to_string_lossy(),
             &paths.scripts.to_string_lossy(),
         );
-        let lead_text = aic_coord::lead_rules(
+        let device_ids: Vec<String> = project
+            .devices
+            .iter()
+            .map(|device| device.id.clone())
+            .collect();
+        let lead_text = aic_coord::lead_rules_with_devices(
             &workers,
             project.lead_can_add_cards && card.parent.is_none(),
+            &device_ids,
         );
         let mut result = prompt;
         if !result.is_empty() && !result.ends_with('\n') {
@@ -1961,13 +2257,18 @@ impl RuntimeInner {
                         )
                         .await;
                 }
-                Ok(Block::Assign { to, session, task }) => {
+                Ok(Block::Assign {
+                    to,
+                    session,
+                    device,
+                    task,
+                }) => {
                     let worker = project.cards.iter().find(|worker| {
                         worker.parent.as_deref() == Some(lead.id.as_str())
                             && (worker.id.eq_ignore_ascii_case(&to)
                                 || worker.name.eq_ignore_ascii_case(&to))
                     });
-                    let Some(worker) = worker.cloned() else {
+                    let Some(mut worker) = worker.cloned() else {
                         self.debug_handoff_rejected(&slot, &to, &format!("unknown worker '{to}'"));
                         let _ = self
                             .send_internal(
@@ -1978,6 +2279,34 @@ impl RuntimeInner {
                             .await;
                         continue;
                     };
+                    if let Some(target_device) = device {
+                        let valid_device = target_device == "local"
+                            || project.devices.iter().any(|item| item.id == target_device);
+                        if !valid_device {
+                            let message = format!("unknown device '{target_device}'");
+                            self.debug_handoff_rejected(&slot, &to, &message);
+                            let _ = self
+                                .send_internal(
+                                    &slot.project,
+                                    &slot.card,
+                                    &problem_message(&message),
+                                )
+                                .await;
+                            continue;
+                        }
+                        if worker.device != target_device {
+                            let _ = self.stop_card(&slot.project, &worker.id).await;
+                            if let Ok(mut latest) = self.store.load_project(&slot.project) {
+                                if let Some(saved) =
+                                    latest.cards.iter_mut().find(|item| item.id == worker.id)
+                                {
+                                    saved.device = target_device.clone();
+                                    let _ = self.store.save_project(&latest);
+                                    worker.device = target_device;
+                                }
+                            }
+                        }
+                    }
                     let allowed = {
                         let mut data = slot.data.lock().unwrap_or_else(|error| error.into_inner());
                         if data.chain_count >= self.options.max_chain {
@@ -2098,6 +2427,7 @@ impl RuntimeInner {
                     name,
                     model,
                     tools,
+                    device,
                     prompt,
                 }) => {
                     if !project.lead_can_add_cards {
@@ -2110,6 +2440,22 @@ impl RuntimeInner {
                             )
                             .await;
                         continue;
+                    }
+                    if let Some(ref target_device) = device {
+                        let valid_device = target_device == "local"
+                            || project.devices.iter().any(|item| item.id == *target_device);
+                        if !valid_device {
+                            let message = format!("unknown device '{target_device}'");
+                            self.debug_handoff_rejected(&slot, &name, &message);
+                            let _ = self
+                                .send_internal(
+                                    &slot.project,
+                                    &slot.card,
+                                    &problem_message(&message),
+                                )
+                                .await;
+                            continue;
+                        }
                     }
                     let created = self.store.add_card(
                         &slot.project,
@@ -2124,6 +2470,20 @@ impl RuntimeInner {
                     );
                     match created {
                         Ok(new_card) => {
+                            if let Some(target_device) = device {
+                                if target_device != "local" {
+                                    if let Ok(mut latest) = self.store.load_project(&slot.project) {
+                                        if let Some(saved) = latest
+                                            .cards
+                                            .iter_mut()
+                                            .find(|item| item.id == new_card.id)
+                                        {
+                                            saved.device = target_device;
+                                            let _ = self.store.save_project(&latest);
+                                        }
+                                    }
+                                }
+                            }
                             if let Err(error) = self.store.write_card_file(
                                 &slot.project,
                                 &new_card.id,

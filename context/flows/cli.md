@@ -33,6 +33,16 @@ Exit codes: 0 done; 1 the server refused (its error text goes to stderr); 2 wron
    | `aic model-set <project> <card> <provider/id>` | Sets a card's model | `{"ok": true}` |
    | `aic reset <project> <card>` | Starts a fresh session (keeps notes, plan, scripts) | The card's status |
    | `aic stop <project> <card>` | Ends the run in progress; waits briefly for `run_settled` (up to 5 s) so the returned state is settled; the agent stays running | The card's status |
+   | `aic chat list <project>` | Lists User Chat threads (newest updated first) | The thread summaries |
+   | `aic chat new <project> [title]` | Creates a new User Chat thread | The new thread |
+   | `aic chat read <project> <chat> [--limit N] [--no-thinking]` | Prints messages (and saved thinking unless `--no-thinking`) in a User Chat thread; `--limit N` returns only the last N messages | The thread |
+   | `aic chat send <project> <chat> <message>` | Sends a message to a User Chat thread and prints the assistant reply | The updated thread |
+   | `aic chat rename <project> <chat> <title>` | Renames a User Chat thread | The updated thread |
+   | `aic chat model-set <project> <chat> <provider/id\|default>` | Sets or clears a User Chat thread's model | The updated thread |
+   | `aic chat thinking-set <project> <chat> <level\|default>` | Sets or clears a User Chat thread's reasoning effort | The updated thread |
+   | `aic chat stop <project> <chat>` | Aborts an active run on a User Chat thread | `{"aborted": true/false}` |
+   | `aic chat context <project> <chat>` | Shows the User Chat system prompt and project snapshot | `{"system_prompt","snapshot"}` |
+   | `aic chat delete <project> <chat>` | Deletes a User Chat thread | `{"ok": true}` |
 
    - `--wait` notes the card's last event number before sending, then reads the events after it every 200 ms until one is `run_settled`, or a `state` of `stopped` or `failed`. The reply is the text of the last `assistant_message` among them. The default time limit is 600 seconds.
    - When the run a `--wait` is waiting for has a `model_error` event, the model call failed: the error text goes to stderr as `aic: the model call failed: <text>`, the exit code is 5, and with `--json` the answer is `{"reply", "state", "seq", "error"}`, where `reply` is `null` unless some text arrived first. Without a failure, `error` is `null`.

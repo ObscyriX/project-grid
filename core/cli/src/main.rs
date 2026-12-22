@@ -16,6 +16,7 @@ struct Parsed {
     since: Option<u64>,
     limit: Option<u64>,
     include_deltas: bool,
+    no_thinking: bool,
     raw: bool,
     set_dir: Option<String>,
     parent: Option<String>,
@@ -88,6 +89,16 @@ Commands:\n\
   aic reset <project> <card>         Start a fresh session (keeps notes, plan, scripts)\n\
   aic wait <project> [--timeout S]   Wait until no card in the project is running\n\
   aic stop <project> <card>            Abort the card's run and keep the agent running\n\
+  aic chat list <project>              List User Chat threads\n\
+  aic chat new <project> [title]       Create a User Chat thread\n\
+  aic chat read <project> <chat>       Read messages and thinking from a User Chat thread\n\
+  aic chat send <project> <chat> <msg> Send a message to a User Chat thread\n\
+  aic chat rename <project> <chat> <t> Rename a User Chat thread\n\
+  aic chat model-set <p> <chat> <m>    Set a User Chat thread's model (or 'default')\n\
+  aic chat thinking-set <p> <chat> <l> Set a User Chat thread's thinking level (or 'default')\n\
+  aic chat stop <project> <chat>       Abort an active run on a User Chat thread\n\
+  aic chat context <project> <chat>    Show User Chat system prompt and snapshot\n\
+  aic chat delete <project> <chat>     Delete a User Chat thread\n\
 \n\
 Options:\n\
   --help, -h             Print this help\n\
@@ -96,6 +107,7 @@ Options:\n\
   --timeout SECONDS      Set the wait timeout\n\
   --since N              Read events after sequence N\n\
   --include-deltas       Include thinking_delta and text_delta events in --since\n\
+  --no-thinking          Omit saved thinking text in 'aic chat read'\n\
   --server URL           Use this server address\n\
   --token TOKEN          Use this access token\n\
 \n\
@@ -123,6 +135,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
     let mut since = None;
     let mut limit = None;
     let mut include_deltas = false;
+    let mut no_thinking = false;
     let mut raw_output = false;
     let mut set_dir = None;
     let mut parent = None;
@@ -135,6 +148,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
             "--json" => json = true,
             "--wait" => wait = true,
             "--include-deltas" => include_deltas = true,
+            "--no-thinking" => no_thinking = true,
             "--raw" => raw_output = true,
             "--limit" => {
                 i += 1;
@@ -328,6 +342,62 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                 return Err(AppError::usage("aic stop <project> <card>"));
             }
         }
+        "chat" => {
+            if args.len() < 3 {
+                return Err(AppError::usage(
+                    "aic chat <list|new|read|send|rename|model-set|thinking-set|stop|context|delete> <project> ...",
+                ));
+            }
+            match args[1].as_str() {
+                "list" => {
+                    if args.len() != 3 {
+                        return Err(AppError::usage("aic chat list <project>"));
+                    }
+                }
+                "new" => {
+                    if args.len() < 3 {
+                        return Err(AppError::usage("aic chat new <project> [title]"));
+                    }
+                }
+                "read" | "stop" | "context" | "delete" => {
+                    if args.len() != 4 {
+                        return Err(AppError::usage(&format!(
+                            "aic chat {} <project> <chat>",
+                            args[1]
+                        )));
+                    }
+                }
+                "send" => {
+                    if args.len() < 5 {
+                        return Err(AppError::usage("aic chat send <project> <chat> <message>"));
+                    }
+                }
+                "rename" => {
+                    if args.len() < 5 {
+                        return Err(AppError::usage("aic chat rename <project> <chat> <title>"));
+                    }
+                }
+                "model-set" => {
+                    if args.len() != 5 {
+                        return Err(AppError::usage(
+                            "aic chat model-set <project> <chat> <provider/id|default>",
+                        ));
+                    }
+                }
+                "thinking-set" => {
+                    if args.len() != 5 {
+                        return Err(AppError::usage(
+                            "aic chat thinking-set <project> <chat> <level|default>",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(AppError::usage(
+                        "aic chat <list|new|read|send|rename|model-set|thinking-set|stop|context|delete> <project> ...",
+                    ));
+                }
+            }
+        }
         _ => {
             return Err(AppError::usage(
                 "aic <projects|cards|send|status|read|stop>",
@@ -344,6 +414,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
         since,
         limit,
         include_deltas,
+        no_thinking,
         raw: raw_output,
         set_dir,
         parent,
@@ -414,6 +485,8 @@ fn http_json(
         "GET" => ureq::get(url).set("Authorization", &authorization),
         "POST" => ureq::post(url).set("Authorization", &authorization),
         "PUT" => ureq::put(url).set("Authorization", &authorization),
+        "PATCH" => ureq::request("PATCH", url).set("Authorization", &authorization),
+        "DELETE" => ureq::delete(url).set("Authorization", &authorization),
         _ => {
             return Err(AppError::connection(format!(
                 "unsupported HTTP method: {method}"
@@ -1144,8 +1217,240 @@ fn run(parsed: Parsed) -> Result<(), AppError> {
         "reset" => command_reset(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         "wait" => command_wait(&url, &token, &parsed, &parsed.args[1]),
         "stop" => command_stop(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
+        "chat" => command_chat(&url, &token, &parsed),
         _ => Err(AppError::usage(
-            "aic <projects|cards|send|status|read|stop>",
+            "aic <projects|cards|send|status|read|stop|chat>",
+        )),
+    }
+}
+
+fn command_chat(url: &str, token: &str, parsed: &Parsed) -> Result<(), AppError> {
+    let base = url.trim_end_matches('/');
+    let sub = parsed.args[1].as_str();
+    let project = url_path_component(&parsed.args[2]);
+
+    match sub {
+        "list" => {
+            let endpoint = format!("{base}/api/projects/{project}/chats");
+            let value = http_json("GET", &endpoint, token, None)?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else if let Some(threads) = value.as_array() {
+                println!("ID TITLE MESSAGES MODEL THINKING");
+                for thread in threads {
+                    let id = thread.get("id").and_then(Value::as_str).unwrap_or("-");
+                    let title = thread.get("title").and_then(Value::as_str).unwrap_or("-");
+                    let count = thread
+                        .get("message_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let model = thread
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let thinking = thread
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    println!("{id} {title} {count} {model} {thinking}");
+                }
+            }
+            Ok(())
+        }
+        "new" => {
+            let endpoint = format!("{base}/api/projects/{project}/chats");
+            let title = if parsed.args.len() > 3 {
+                Some(parsed.args[3..].join(" "))
+            } else {
+                None
+            };
+            let body = match title {
+                Some(title) => json!({ "title": title }),
+                None => json!({}),
+            };
+            let value = http_json("POST", &endpoint, token, Some(&body))?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else {
+                let id = value.get("id").and_then(Value::as_str).unwrap_or("-");
+                let title = value.get("title").and_then(Value::as_str).unwrap_or("-");
+                println!("{id} {title}");
+            }
+            Ok(())
+        }
+        "read" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let mut params: Vec<String> = Vec::new();
+            if let Some(limit) = parsed.limit {
+                params.push(format!("limit={limit}"));
+            }
+            if parsed.no_thinking {
+                params.push("include_thinking=false".to_string());
+            }
+            let query = if params.is_empty() {
+                String::new()
+            } else {
+                format!("?{}", params.join("&"))
+            };
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}{query}");
+            let value = http_json("GET", &endpoint, token, None)?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+                if messages.is_empty() {
+                    println!("(no messages)");
+                }
+                for msg in messages {
+                    let role = msg.get("role").and_then(Value::as_str).unwrap_or("unknown");
+                    let text = msg.get("text").and_then(Value::as_str).unwrap_or("");
+                    println!("[{role}]");
+                    if let Some(thinking) = msg.get("thinking").and_then(Value::as_str) {
+                        if !thinking.trim().is_empty() {
+                            println!("  (thinking) {}", thinking.replace('\n', "\n  "));
+                        }
+                    }
+                    println!("{text}");
+                    println!();
+                }
+            }
+            Ok(())
+        }
+        "send" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let message = parsed.args[4..].join(" ");
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}/messages");
+            let body = json!({ "text": message });
+            let value = http_json("POST", &endpoint, token, Some(&body))?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else {
+                let reply = value
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|msgs| msgs.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("assistant")))
+                    .and_then(|m| m.get("text").and_then(Value::as_str))
+                    .unwrap_or("(no reply)");
+                println!("{reply}");
+            }
+            Ok(())
+        }
+        "rename" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let title = parsed.args[4..].join(" ");
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}");
+            let body = json!({ "title": title });
+            let value = http_json("PATCH", &endpoint, token, Some(&body))?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else {
+                let title = value.get("title").and_then(Value::as_str).unwrap_or("-");
+                println!("renamed to: {title}");
+            }
+            Ok(())
+        }
+        "model-set" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let raw = parsed.args[4].trim();
+            let model: Option<&str> = if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(raw)
+            };
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}");
+            let body = json!({ "model": model });
+            let value = http_json("PATCH", &endpoint, token, Some(&body))?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else {
+                let shown = value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                println!("model: {shown}");
+            }
+            Ok(())
+        }
+        "thinking-set" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let raw = parsed.args[4].trim();
+            let thinking: Option<&str> = if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(raw)
+            };
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}");
+            let body = json!({ "thinking": thinking });
+            let value = http_json("PATCH", &endpoint, token, Some(&body))?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else {
+                let shown = value
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                println!("thinking: {shown}");
+            }
+            Ok(())
+        }
+        "stop" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}/abort");
+            let value = http_json("POST", &endpoint, token, None)?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else {
+                let aborted = value
+                    .get("aborted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                println!("{}", if aborted { "stopped" } else { "idle" });
+            }
+            Ok(())
+        }
+        "context" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}/context");
+            let value = http_json("GET", &endpoint, token, None)?;
+            if parsed.json {
+                print_json(&value);
+                println!();
+            } else {
+                let prompt = value
+                    .get("system_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                println!("{prompt}");
+                if let Some(snapshot) = value.get("snapshot") {
+                    println!(
+                        "\n{}",
+                        serde_json::to_string_pretty(snapshot).unwrap_or_default()
+                    );
+                }
+            }
+            Ok(())
+        }
+        "delete" => {
+            let chat = url_path_component(&parsed.args[3]);
+            let endpoint = format!("{base}/api/projects/{project}/chats/{chat}");
+            let _ = http_json("DELETE", &endpoint, token, None)?;
+            if parsed.json {
+                print_json(&json!({ "ok": true }));
+                println!();
+            } else {
+                println!("deleted");
+            }
+            Ok(())
+        }
+        _ => Err(AppError::usage(
+            "aic chat <list|new|read|send|rename|model-set|thinking-set|stop|context|delete> <project> ...",
         )),
     }
 }

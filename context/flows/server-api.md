@@ -30,6 +30,8 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `PUT .../cards/{c}/thinking` | Body `{"thinking": "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null}`. Sets the card's reasoning effort; null returns to the engine's default. Unknown words are 400. Returns `{"ok": true}`. |
 | `DELETE /api/projects/{p}/cards/{c}` | Stops the card and removes it. 204. Refused with 409 for the project's only card and for a card that has workers. |
 | `POST .../cards/{c}/start`, `/stop`, `/abort`, `/new-session` | Returns the card's status. `/new-session` clears the chat session while keeping notes, plan and scripts on disk. |
+| `POST /api/projects/{p}/reset-status` | Clears stopped/failed/aborted task status (`detail`, `last_error`, `last_reply`, `action`) on non-running cards and clears stale open assignments without touching chat history or files. Returns `{"ok": true, "cards": [ids]}`. |
+| `POST /api/projects/{p}/reset-chats` | Resets every card's chat session in the project (`new_session`), keeping notes, plan and scripts on disk. Returns `{"ok": true, "cards": [ids]}`. |
 | `POST .../cards/{c}/message` | Body `{"text"}`. 202 once the message is accepted. |
 | `GET .../cards/{c}/status` | CardStatus |
 | `GET .../cards/{c}/events?since=n[&include_deltas=true|false][&limit=m]` | The logged events after number `n`. `include_deltas` defaults to `true`; when `false`, `thinking_delta` and `text_delta` events are omitted. `limit` caps the returned tail so closed cards stay fast to load. |

@@ -324,6 +324,8 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
             put(put_device).delete(delete_device),
         )
         .route("/api/projects/{p}/devices/{d}/check", post(check_device))
+        .route("/api/projects/{p}/reset-status", post(reset_project_status))
+        .route("/api/projects/{p}/reset-chats", post(reset_project_chats))
         .route("/api/projects/{p}/cards", post(create_card))
         .route(
             "/api/projects/{p}/cards/{c}",
@@ -379,6 +381,14 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route(
             "/api/projects/{p}/chats/{t}/messages",
             post(send_project_chat_message),
+        )
+        .route(
+            "/api/projects/{p}/chats/{t}/messages/stream",
+            post(send_project_chat_message_stream),
+        )
+        .route(
+            "/api/projects/{p}/chats/{t}/abort",
+            post(abort_project_chat),
         )
         .route(
             "/api/projects/{p}/chats/{t}/context",
@@ -1117,6 +1127,30 @@ async fn check_device(
     Ok(Json(
         serde_json::to_value(check).expect("device check serializes"),
     ))
+}
+
+async fn reset_project_status(
+    State(state): State<AppState>,
+    AxumPath(project): AxumPath<String>,
+) -> Result<Json<Value>, Response> {
+    let cards = state
+        .runtime
+        .reset_project_status(&project)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(json!({ "ok": true, "cards": cards })))
+}
+
+async fn reset_project_chats(
+    State(state): State<AppState>,
+    AxumPath(project): AxumPath<String>,
+) -> Result<Json<Value>, Response> {
+    let cards = state
+        .runtime
+        .reset_project_chats(&project)
+        .await
+        .map_err(map_runtime)?;
+    Ok(Json(json!({ "ok": true, "cards": cards })))
 }
 
 #[derive(Deserialize)]
@@ -2446,15 +2480,36 @@ async fn create_project_chat(
     Ok(Json(serde_json::to_value(chat).unwrap_or_default()))
 }
 
+#[derive(Deserialize, Default)]
+struct ProjectChatQuery {
+    limit: Option<usize>,
+    after_ms: Option<u64>,
+    include_thinking: Option<bool>,
+}
+
 async fn get_project_chat(
     State(state): State<AppState>,
     AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+    Query(query): Query<ProjectChatQuery>,
 ) -> Result<Json<Value>, Response> {
-    let chat = state
+    let mut chat = state
         .runtime
         .store()
         .load_project_chat(&project_id, &chat_id)
         .map_err(map_store)?;
+    if let Some(after_ms) = query.after_ms {
+        chat.messages.retain(|m| m.at_ms > after_ms);
+    }
+    if let Some(limit) = query.limit {
+        if chat.messages.len() > limit {
+            chat.messages = chat.messages.split_off(chat.messages.len() - limit);
+        }
+    }
+    if !query.include_thinking.unwrap_or(true) {
+        for msg in &mut chat.messages {
+            msg.thinking = None;
+        }
+    }
     Ok(Json(serde_json::to_value(chat).unwrap_or_default()))
 }
 
@@ -2464,6 +2519,8 @@ struct RenameProjectChatBody {
     title: Option<String>,
     #[serde(default)]
     model: Option<Option<String>>,
+    #[serde(default)]
+    thinking: Option<Option<String>>,
 }
 
 async fn rename_project_chat(
@@ -2489,6 +2546,13 @@ async fn rename_project_chat(
             .runtime
             .store()
             .set_project_chat_model(&project_id, &chat_id, model)
+            .map_err(map_store)?;
+    }
+    if let Some(thinking) = body.thinking {
+        chat = state
+            .runtime
+            .store()
+            .set_project_chat_thinking(&project_id, &chat_id, thinking)
             .map_err(map_store)?;
     }
     Ok(Json(serde_json::to_value(chat).unwrap_or_default()))
@@ -2573,122 +2637,141 @@ struct ProjectChatMessageBody {
     text: String,
 }
 
-async fn build_project_chat_reply(state: &AppState, project_id: &str, text: &str) -> String {
-    let trimmed = text.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let Ok(project) = state.runtime.store().load_project(project_id) else {
-        return format!("Project `{project_id}` was not found.");
-    };
+async fn abort_project_chat(
+    State(state): State<AppState>,
+    AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, Response> {
+    let _ = state
+        .runtime
+        .store()
+        .load_project_chat(&project_id, &chat_id)
+        .map_err(map_store)?;
+    let aborted = state.runtime.abort_project_chat(&project_id, &chat_id);
+    Ok(Json(json!({ "aborted": aborted })))
+}
 
-    if let Some(rest) = lower.strip_prefix("create card ") {
-        let name = trimmed[trimmed.len() - rest.len()..].trim();
-        if name.is_empty() {
-            return "Usage: `create card <name>`".to_string();
-        }
-        return match state.runtime.store().add_card(
-            project_id,
-            aic_store::NewCard {
-                name: name.to_string(),
-                created_by: "assistant".to_string(),
-                ..aic_store::NewCard::default()
-            },
-        ) {
-            Ok(card) => format!("Created card **{}** (`{}`).", card.name, card.id),
-            Err(err) => format!("Could not create card: {err}"),
-        };
-    }
-
-    if let Some(target) = lower.strip_prefix("stop ") {
-        let card_id = target.trim();
-        return match state.runtime.abort(project_id, card_id).await {
-            Ok(()) => format!("Requested stop for `{card_id}`."),
-            Err(err) => format!("Could not stop `{card_id}`: {err}"),
-        };
-    }
-
-    if let Some(target) = lower.strip_prefix("reset ") {
-        let card_id = target.trim();
-        return match state.runtime.new_session(project_id, card_id).await {
-            Ok(()) => format!("Started a fresh session for `{card_id}` (notes, plan and scripts kept)."),
-            Err(err) => format!("Could not reset `{card_id}`: {err}"),
-        };
-    }
-
-    if lower.contains("error") || lower.contains("fail") || lower.contains("debug") {
-        let mut lines = Vec::new();
-        for card in &project.cards {
-            if let Ok(st) = state.runtime.status(project_id, &card.id) {
-                if st.state == CardState::Failed || st.last_error.is_some() {
-                    lines.push(format!(
-                        "- **{}** (`{}`): {:?} — {}",
-                        card.name,
-                        card.id,
-                        st.state,
-                        st.last_error
-                            .or(st.detail)
-                            .unwrap_or_else(|| "no error text".to_string())
-                    ));
+fn finalize_project_chat_reply(
+    state: &AppState,
+    project_id: &str,
+    chat_id: &str,
+    result: crate::runtime::AskOnceResult,
+) -> Result<aic_store::ProjectChat, StoreError> {
+    let mut reply = result.reply;
+    let mut created_names = Vec::new();
+    if !result.aborted {
+        for block in aic_coord::parse_blocks(&reply) {
+            if let Ok(aic_coord::Block::NewCard {
+                name,
+                model,
+                tools,
+                device: _,
+                prompt,
+            }) = block
+            {
+                if let Ok(card) = state.runtime.store().add_card(
+                    project_id,
+                    aic_store::NewCard {
+                        name: name.clone(),
+                        model,
+                        tools,
+                        thinking: None,
+                        parent: Some("main".to_string()),
+                        created_by: "assistant".to_string(),
+                    },
+                ) {
+                    let _ = state.runtime.store().write_card_file(
+                        project_id,
+                        &card.id,
+                        aic_store::CardFile::Prompt,
+                        &prompt,
+                    );
+                    created_names.push(format!("{} (`{}`)", card.name, card.id));
                 }
             }
         }
-        if lines.is_empty() {
-            return "No failed cards or model errors right now.".to_string();
-        }
-        return format!("Errors in **{}**:\n{}", project.name, lines.join("\n"));
     }
-
-    if lower.contains("memory") {
-        let path = state
-            .runtime
-            .store()
-            .project_dir(project_id)
-            .join("memory.md");
-        let content = tokio::fs::read_to_string(&path).await.unwrap_or_default();
-        if content.trim().is_empty() {
-            return "No shared project memory saved yet.".to_string();
-        }
-        return format!("Shared memory for **{}**:\n\n{}", project.name, content.trim());
+    if !created_names.is_empty() {
+        reply.push_str(&format!("\n\nCreated cards: {}", created_names.join(", ")));
     }
-
-    if lower.contains("plan") {
-        let mut lines = Vec::new();
-        for card in &project.cards {
-            let text = state
-                .runtime
-                .card_file(project_id, &card.id, aic_store::CardFile::Plan)
-                .await
-                .unwrap_or_default();
-            if !text.trim().is_empty() {
-                lines.push(format!("**{}** (`{}`):\n{}", card.name, card.id, text.trim()));
-            }
-        }
-        if lines.is_empty() {
-            return "No cards have a plan written yet.".to_string();
-        }
-        return lines.join("\n\n");
-    }
-
-    // Default: concise live status summary of all cards in the project.
-    let mut lines = Vec::new();
-    for card in &project.cards {
-        let (state_text, action_text) = match state.runtime.status(project_id, &card.id) {
-            Ok(st) => (
-                format!("{:?}", st.state).to_ascii_lowercase(),
-                st.action.unwrap_or_else(|| "ready".to_string()),
-            ),
-            Err(_) => ("stopped".to_string(), "ready".to_string()),
+    if reply.trim().is_empty() {
+        reply = if result.aborted {
+            "(stopped)".to_string()
+        } else {
+            "Done.".to_string()
         };
-        lines.push(format!(
-            "- **{}** (`{}`) — `{}` · {}",
-            card.name, card.id, state_text, action_text
-        ));
     }
-    format!(
-        "Status for **{}** ({} cards):\n{}\n\nCommands: `status`, `errors`, `plans`, `memory`, `create card <name>`, `stop <card>`, `reset <card>`.",
-        project.name,
-        project.cards.len(),
-        lines.join("\n")
+    let thinking_opt = if result.thinking.trim().is_empty() {
+        None
+    } else {
+        Some(result.thinking.as_str())
+    };
+    state.runtime.store().append_project_chat_message_with_thinking(
+        project_id,
+        chat_id,
+        "assistant",
+        &reply,
+        thinking_opt,
     )
+}
+
+async fn prepare_project_chat_turn(
+    state: &AppState,
+    project_id: &str,
+    chat_id: &str,
+    text: &str,
+) -> Result<(Option<String>, Option<String>, String, String), Response> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "message cannot be empty"));
+    }
+    let chat = state
+        .runtime
+        .store()
+        .append_project_chat_message(project_id, chat_id, "user", trimmed)
+        .map_err(map_store)?;
+
+    let project = state
+        .runtime
+        .store()
+        .load_project(project_id)
+        .map_err(map_store)?;
+    let chosen_model = chat.model.clone().or_else(|| {
+        project
+            .cards
+            .iter()
+            .find(|c| c.parent.is_none())
+            .and_then(|c| c.model.clone())
+    });
+    let chosen_thinking = chat.thinking.clone();
+
+    let ctx = build_project_context_snapshot(state, project_id).await?;
+    let base_prompt = ctx["system_prompt"].as_str().unwrap_or("");
+    let system_prompt = format!(
+        "{base_prompt}\n\n\
+         Creating cards:\n\
+         When the user asks you to create cards or build a workflow, emit fenced blocks starting at column 1:\n\
+         ```aic-new-card\n\
+         name: <Card Name>\n\
+         prompt: <Detailed system prompt for this card>\n\
+         ```\n\
+         They will be created automatically and shown on the canvas.\n\n\
+         Live project snapshot:\n{}",
+        serde_json::to_string_pretty(&ctx["snapshot"]).unwrap_or_default()
+    );
+
+    let history_lines: Vec<String> = chat
+        .messages
+        .iter()
+        .rev()
+        .take(12)
+        .rev()
+        .map(|m| {
+            let role = if m.role == "user" { "User" } else { "Assistant" };
+            format!("{role}: {}", m.text)
+        })
+        .collect();
+    let conversation = history_lines.join("\n\n");
+    Ok((chosen_model, chosen_thinking, system_prompt, conversation))
 }
 
 async fn send_project_chat_message(
@@ -2697,21 +2780,102 @@ async fn send_project_chat_message(
     body: Result<Json<ProjectChatMessageBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, Response> {
     let Json(body) = body.map_err(bad_json)?;
-    if body.text.trim().is_empty() {
-        return Err(error(StatusCode::BAD_REQUEST, "message cannot be empty"));
-    }
-    let _ = state
+    let (chosen_model, chosen_thinking, system_prompt, conversation) =
+        prepare_project_chat_turn(&state, &project_id, &chat_id, &body.text).await?;
+
+    let result = state
         .runtime
-        .store()
-        .append_project_chat_message(&project_id, &chat_id, "user", body.text.trim())
-        .map_err(map_store)?;
-    let reply = build_project_chat_reply(&state, &project_id, body.text.trim()).await;
-    let updated = state
-        .runtime
-        .store()
-        .append_project_chat_message(&project_id, &chat_id, "assistant", &reply)
+        .ask_once(
+            &project_id,
+            &chat_id,
+            chosen_model,
+            chosen_thinking,
+            &system_prompt,
+            &conversation,
+        )
+        .await
+        .map_err(map_runtime)?;
+
+    let updated = finalize_project_chat_reply(&state, &project_id, &chat_id, result)
         .map_err(map_store)?;
     Ok(Json(serde_json::to_value(updated).unwrap_or_default()))
+}
+
+async fn send_project_chat_message_stream(
+    State(state): State<AppState>,
+    AxumPath((project_id, chat_id)): AxumPath<(String, String)>,
+    body: Result<Json<ProjectChatMessageBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Response> {
+    let Json(body) = body.map_err(bad_json)?;
+    let (chosen_model, chosen_thinking, system_prompt, conversation) =
+        prepare_project_chat_turn(&state, &project_id, &chat_id, &body.text).await?;
+
+    let (sse_tx, sse_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (evt_tx, mut evt_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::runtime::AskOnceEvent>();
+
+    let sse_tx_events = sse_tx.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(evt) = evt_rx.recv().await {
+            let payload = match evt {
+                crate::runtime::AskOnceEvent::ThinkingDelta(text) => {
+                    json!({ "type": "thinking_delta", "text": text })
+                }
+                crate::runtime::AskOnceEvent::TextDelta(text) => {
+                    json!({ "type": "text_delta", "text": text })
+                }
+            };
+            let _ = sse_tx_events.send(format!("data: {payload}\n\n"));
+        }
+    });
+
+    let task_state = state.clone();
+    let task_project = project_id.clone();
+    let task_chat = chat_id.clone();
+    tokio::spawn(async move {
+        let outcome = task_state
+            .runtime
+            .ask_once_streaming(
+                &task_project,
+                &task_chat,
+                chosen_model,
+                chosen_thinking,
+                &system_prompt,
+                &conversation,
+                Some(evt_tx),
+            )
+            .await;
+        // Wait for all deltas to be flushed into sse_tx before emitting done/error.
+        let _ = forwarder.await;
+
+        let final_payload = match outcome {
+            Ok(result) => {
+                let aborted = result.aborted;
+                match finalize_project_chat_reply(&task_state, &task_project, &task_chat, result) {
+                    Ok(updated) => {
+                        json!({ "type": "done", "aborted": aborted, "chat": updated })
+                    }
+                    Err(err) => json!({ "type": "error", "error": err.to_string() }),
+                }
+            }
+            Err(err) => json!({ "type": "error", "error": err.to_string() }),
+        };
+        let _ = sse_tx.send(format!("data: {final_payload}\n\n"));
+    });
+
+    let stream = futures_util::stream::unfold(sse_rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<_, std::convert::Infallible>(chunk), rx))
+    });
+
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(axum::body::Body::from_stream(stream))
+        .map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    Ok(response)
 }
 
 fn bad_json(rejection: axum::extract::rejection::JsonRejection) -> Response {

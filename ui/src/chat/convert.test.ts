@@ -5,6 +5,7 @@ import type { ChatItem } from '../state/events'
 import { toThreadMessages } from './convert'
 
 const user = (id: string, text: string): ChatItem => ({ kind: 'user', id, at_ms: 1000, text })
+const thinking = (id: string, text: string, streaming = false): ChatItem => ({ kind: 'thinking', id, at_ms: 1000, text, streaming })
 const reply = (id: string, text: string, streaming = false): ChatItem => ({ kind: 'assistant', id, at_ms: 1000, text, streaming })
 const notice = (id: string, text: string, level: 'info' | 'warning' = 'warning'): ChatItem => ({ kind: 'notice', id, at_ms: 1000, text, level })
 const failure = (id: string, text: string): ChatItem => ({ kind: 'error', id, at_ms: 1000, text })
@@ -97,6 +98,26 @@ describe('toThreadMessages', () => {
     ])
     expect(text(messages[2])).toBe('404 model not available')
     expect(messages[0].metadata?.custom).toBeUndefined()
+  })
+
+  it('turns thinking items into reasoning parts inside the assistant message', () => {
+    const messages = toThreadMessages([
+      user('1', 'Plan this'),
+      thinking('2', 'Let me reason first.', false),
+      reply('3', 'Here is the plan.'),
+    ])
+    expect(messages.map((m) => m.role)).toEqual(['user', 'assistant'])
+    const content = parts(messages[1])
+    expect(content.map((p) => p.type)).toEqual(['reasoning', 'text'])
+    expect(content[0].text).toBe('Let me reason first.')
+    expect(content[1].text).toBe('Here is the plan.')
+
+    const hidden = toThreadMessages([
+      user('1', 'Plan this'),
+      thinking('2', 'Hidden thought', false),
+      reply('3', 'Visible reply'),
+    ], { showThinking: false })
+    expect(parts(hidden[1]).map((p) => p.type)).toEqual(['text'])
   })
 
   it('gives every message a stable id of its own', () => {

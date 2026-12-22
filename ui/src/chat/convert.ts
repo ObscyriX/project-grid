@@ -6,6 +6,7 @@ type ThreadPart = Exclude<ThreadMessageLike['content'], string>[number]
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
 
 const textPart = (text: string): ThreadPart => ({ type: 'text', text })
+const reasoningPart = (text: string): ThreadPart => ({ type: 'reasoning', text })
 
 const jsonArgs = (args: unknown): { [key: string]: JsonValue } => {
   try {
@@ -17,28 +18,47 @@ const jsonArgs = (args: unknown): { [key: string]: JsonValue } => {
   }
 }
 
+export interface ConvertOptions {
+  showThinking?: boolean
+}
+
 /** Turns a card's chat items into the messages the assistant-ui thread draws. Pure. */
-export function toThreadMessages(items: ChatItem[]): ThreadMessageLike[] {
+export function toThreadMessages(items: ChatItem[], options?: ConvertOptions): ThreadMessageLike[] {
+  const showThinking = options?.showThinking ?? true
   const messages: ThreadMessageLike[] = []
-  let assistant: Extract<ChatItem, { kind: 'assistant' | 'tool' }>[] = []
+  let assistant: Extract<ChatItem, { kind: 'thinking' | 'assistant' | 'tool' }>[] = []
 
   const flushAssistant = () => {
     if (assistant.length === 0) return
-    const content: ThreadPart[] = assistant.map((item) => {
-      if (item.kind === 'assistant') return textPart(item.text)
+    const content: ThreadPart[] = []
+    for (const item of assistant) {
+      if (item.kind === 'thinking') {
+        if (showThinking && item.text.length > 0) {
+          content.push(reasoningPart(item.text))
+        }
+        continue
+      }
+      if (item.kind === 'assistant') {
+        content.push(textPart(item.text))
+        continue
+      }
       const args = jsonArgs(item.args)
-      return {
+      content.push({
         type: 'tool-call',
         toolCallId: item.call_id,
         toolName: item.name,
         args,
         argsText: JSON.stringify(args),
         ...(item.status !== 'running' && { result: item.output, isError: item.status === 'error' }),
-      }
-    })
+      })
+    }
+    if (content.length === 0) {
+      assistant = []
+      return
+    }
     const running = assistant.some(
       (item) =>
-        (item.kind === 'assistant' && item.streaming) ||
+        ((item.kind === 'assistant' || item.kind === 'thinking') && item.streaming) ||
         (item.kind === 'tool' && item.status === 'running'),
     )
     messages.push({
@@ -51,7 +71,7 @@ export function toThreadMessages(items: ChatItem[]): ThreadMessageLike[] {
   }
 
   for (const item of items) {
-    if (item.kind === 'assistant' || item.kind === 'tool') {
+    if (item.kind === 'thinking' || item.kind === 'assistant' || item.kind === 'tool') {
       assistant.push(item)
       continue
     }

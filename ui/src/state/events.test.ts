@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AgentEvent, StoredEvent } from '../api/types'
-import { applyEvent, applyEvents, emptyCardView, lastUserText, type CardView, type ChatItem } from './events'
+import { applyEvent, applyEvents, emptyCardView, lastUserText, streamTokensPerSec, type CardView, type ChatItem } from './events'
 
 /** Numbers events after the view's last one, 10 ms apart. */
 function fold(events: AgentEvent[], from: CardView = emptyCardView()): CardView {
@@ -39,6 +39,9 @@ describe('emptyCardView', () => {
       cost: 0,
       input_tokens: 0,
       output_tokens: 0,
+      stream_started_ms: null,
+      stream_last_ms: null,
+      stream_chars: 0,
       assignments: [],
     })
   })
@@ -83,8 +86,28 @@ describe('applyEvent', () => {
     expect(shape(view.items)).toEqual(['user:Hi', 'assistant:Done.'])
   })
 
-  it('ignores thinking', () => {
-    expect(fold([{ type: 'thinking_delta', text: 'hmm' }]).items).toEqual([])
+  it('accumulates thinking deltas and finishes thinking when reply or run ends', () => {
+    const view = fold([
+      { type: 'run_started' },
+      { type: 'thinking_delta', text: 'First, ' },
+      { type: 'thinking_delta', text: 'check files.' },
+      { type: 'text_delta', text: 'Done.' },
+      { type: 'assistant_message', text: 'Done.' },
+      { type: 'run_settled', aborted: false },
+    ])
+    expect(shape(view.items)).toEqual(['thinking:First, check files.', 'assistant:Done.'])
+    const thinking = view.items[0]
+    expect(thinking.kind).toBe('thinking')
+    if (thinking.kind === 'thinking') {
+      expect(thinking.streaming).toBe(false)
+    }
+
+    const aborted = fold([
+      { type: 'run_started' },
+      { type: 'thinking_delta', text: 'still thinking' },
+      { type: 'run_settled', aborted: true },
+    ])
+    expect(aborted.items[0]).toMatchObject({ kind: 'thinking', text: 'still thinking', streaming: false })
   })
 
   it('follows a tool call from start to finish', () => {
@@ -364,5 +387,26 @@ describe('session_reset', () => {
     expect(view.output_tokens).toBe(20)
     expect(view.plan?.items).toEqual([{ text: 'done', state: 'done' }])
     expect(view.assignments).toHaveLength(1)
+  })
+})
+
+describe('streamTokensPerSec', () => {
+  it('estimates streaming tokens per second from deltas and keeps it after settling', () => {
+    const base = fold([
+      { type: 'run_started' },
+      { type: 'thinking_delta', text: 'a'.repeat(40) },
+    ])
+    const grown = applyEvent(base, {
+      seq: base.seq + 1,
+      at_ms: (base.stream_started_ms ?? 0) + 2000,
+      event: { type: 'text_delta', text: 'b'.repeat(40) },
+    })
+    expect(streamTokensPerSec(grown)).toBeCloseTo(10, 1)
+    const settled = applyEvent(grown, {
+      seq: grown.seq + 1,
+      at_ms: (base.stream_started_ms ?? 0) + 3000,
+      event: { type: 'run_settled', aborted: false },
+    })
+    expect(streamTokensPerSec(settled)).toBeCloseTo(10, 1)
   })
 })

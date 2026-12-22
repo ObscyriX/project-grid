@@ -32,12 +32,18 @@ All code is `core/host/src/lib.rs`. It is the only package that knows how to quo
    - Out: the names; an empty list when the folder does not exist.
    - Fails: `Failed` with what SSH wrote when the device cannot be reached.
 
-5. **Find the home folder and join paths** — (`ssh_home_command`, `Host::home`, `Host::join`)
+5. **Ensure a folder exists** — (`ssh_mkdir_command`, `Host::ensure_dir`)
+   - In: a folder path.
+   - Does: locally, creates the folder and any missing parent folders. Over SSH, runs a command that creates the folder and any missing parents (`mkdir -p -- '<path>'` on Linux; `if not exist "<path>" mkdir "<path>"` on Windows).
+   - Out: nothing on success.
+   - Fails: `Unsafe` for a value that cannot be quoted; `Failed` with what the command wrote.
+
+6. **Find the home folder and join paths** — (`ssh_home_command`, `Host::home`, `Host::join`)
    - Does: `home` returns the user's home folder on the card's device, trimmed. `join` joins with `/` for Linux and `\` for Windows; `LocalHost` joins the way this system does.
 
 ## Tests
 
-- `core/host/tests/host.rs`: the exact command for Linux and Windows targets; every refused value; local file read and write; listing folders locally and the command built for a remote one; an unreachable host failing without hanging.
+- `core/host/tests/host.rs`: the exact command for Linux and Windows targets; every refused value; local file read and write; local folder creation and the command built for a remote one; listing folders locally and the command built for a remote one; an unreachable host failing without hanging.
 
 ## Decisions
 

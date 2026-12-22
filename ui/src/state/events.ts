@@ -3,6 +3,7 @@ import type { AssignmentStatus, CardState, PlanItem, StoredEvent } from '../api/
 /** One thing shown in a card's chat. `id` is unique within the card and stable across updates. */
 export type ChatItem =
   | { kind: 'user'; id: string; at_ms: number; text: string }
+  | { kind: 'thinking'; id: string; at_ms: number; text: string; streaming: boolean }
   | { kind: 'assistant'; id: string; at_ms: number; text: string; streaming: boolean }
   | {
       kind: 'tool'
@@ -46,6 +47,12 @@ export interface CardView {
   cost: number
   input_tokens: number
   output_tokens: number
+  /** Timestamp of first streamed delta in the current or last run. */
+  stream_started_ms: number | null
+  /** Timestamp of most recent streamed delta in the current or last run. */
+  stream_last_ms: number | null
+  /** Characters received across thinking_delta and text_delta in the current or last run. */
+  stream_chars: number
   assignments: AssignmentView[]
 }
 
@@ -63,6 +70,9 @@ export function emptyCardView(): CardView {
     cost: 0,
     input_tokens: 0,
     output_tokens: 0,
+    stream_started_ms: null,
+    stream_last_ms: null,
+    stream_chars: 0,
     assignments: [],
   }
 }
@@ -83,6 +93,12 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
       : null,
   }
 
+  const closeStreamingThinking = () => {
+    next.items = next.items.map((item) =>
+      item.kind === 'thinking' && item.streaming ? { ...item, streaming: false } : item,
+    )
+  }
+
   switch (event.type) {
     case 'run_started':
       next = {
@@ -91,6 +107,9 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
         run_started_ms: _stored.at_ms,
         waiting: true,
         last_error: null,
+        stream_started_ms: null,
+        stream_last_ms: null,
+        stream_chars: 0,
       }
       break
 
@@ -110,6 +129,9 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
         run_started_ms: null,
         waiting: false,
         last_error: null,
+        stream_started_ms: null,
+        stream_last_ms: null,
+        stream_chars: 0,
       }
       break
 
@@ -130,7 +152,14 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
       break
 
     case 'text_delta': {
-      next = { ...next, waiting: false }
+      next = {
+        ...next,
+        waiting: false,
+        stream_started_ms: next.stream_started_ms ?? _stored.at_ms,
+        stream_last_ms: _stored.at_ms,
+        stream_chars: next.stream_chars + event.text.length,
+      }
+      closeStreamingThinking()
       let index = -1
       for (let i = next.items.length - 1; i >= 0; i -= 1) {
         const item = next.items[i]
@@ -165,6 +194,7 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
 
     case 'assistant_message': {
       next = { ...next, waiting: false }
+      closeStreamingThinking()
       let index = -1
       for (let i = next.items.length - 1; i >= 0; i -= 1) {
         const item = next.items[i]
@@ -196,6 +226,7 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
 
     case 'tool_started':
       next = { ...next, waiting: false }
+      closeStreamingThinking()
       next.items = [
         ...next.items,
         {
@@ -270,6 +301,7 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
 
     case 'model_error':
       next = { ...next, waiting: false, last_error: event.text }
+      closeStreamingThinking()
       next.items = next.items.map((item) =>
         item.kind === 'assistant' && item.streaming ? { ...item, streaming: false } : item,
       )
@@ -281,6 +313,7 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
 
     case 'run_settled':
       next = { ...next, running: false, waiting: false, run_started_ms: null }
+      closeStreamingThinking()
       if (event.aborted) {
         next.items = next.items.map((item) => {
           if (item.kind === 'assistant' && item.streaming) return { ...item, streaming: false }
@@ -296,6 +329,7 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
 
     case 'exited':
       next = { ...next, running: false, waiting: false, run_started_ms: null }
+      closeStreamingThinking()
       next.items = next.items.map((item) => {
         if (item.kind === 'assistant' && item.streaming) return { ...item, streaming: false }
         if (item.kind === 'tool' && item.status === 'running') return { ...item, status: 'error' }
@@ -303,9 +337,45 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
       })
       break
 
-    case 'thinking_delta':
-      next = { ...next, waiting: false }
+    case 'thinking_delta': {
+      next = {
+        ...next,
+        waiting: false,
+        stream_started_ms: next.stream_started_ms ?? _stored.at_ms,
+        stream_last_ms: _stored.at_ms,
+        stream_chars: next.stream_chars + event.text.length,
+      }
+      let index = -1
+      for (let i = next.items.length - 1; i >= 0; i -= 1) {
+        const item = next.items[i]
+        if (item.kind === 'thinking' && item.streaming) {
+          index = i
+          break
+        }
+      }
+      if (index >= 0) {
+        const item = next.items[index]
+        if (item.kind === 'thinking') {
+          next.items = next.items.map((current, i) =>
+            i === index && current.kind === 'thinking'
+              ? { ...item, text: item.text + event.text }
+              : current,
+          )
+        }
+      } else {
+        next.items = [
+          ...next.items,
+          {
+            kind: 'thinking',
+            id: `thinking-${seq}`,
+            at_ms: _stored.at_ms,
+            text: event.text,
+            streaming: true,
+          },
+        ]
+      }
       break
+    }
   }
 
   return next
@@ -324,4 +394,16 @@ export function lastUserText(_view: CardView): string | null {
     if (item.kind === 'user') return item.text
   }
   return null
+}
+
+/** Approximate streamed tokens/sec (~4 chars/token) for a card's current or last run. */
+export function streamTokensPerSec(_view: CardView, _nowMs?: number): number {
+  if (_view.stream_chars <= 0 || _view.stream_started_ms === null) return 0
+  const endMs = _view.running && _nowMs !== undefined
+    ? Math.max(_view.stream_last_ms ?? _view.stream_started_ms, _nowMs)
+    : (_view.stream_last_ms ?? _view.stream_started_ms)
+  const seconds = Math.max(0.25, (endMs - _view.stream_started_ms) / 1000)
+  const tokens = _view.stream_chars / 4
+  const rate = tokens / seconds
+  return Number.isFinite(rate) && rate > 0 ? rate : 0
 }

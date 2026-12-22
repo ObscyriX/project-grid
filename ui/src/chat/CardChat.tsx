@@ -1,14 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react'
 import type { ExternalStoreAdapter, ThreadMessageLike } from '@assistant-ui/react'
-import { Loader2, Paperclip, Square, Unlock, X } from 'lucide-react'
+import { Brain, Eye, EyeOff, Loader2, Paperclip, Square, Unlock, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Thread } from '@/components/assistant-ui/elements/thread.aui'
 import { Button } from '@/components/ui/button'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import type { AttachmentInfo } from '../api/types'
 
 import { useApp } from '../state/store'
 import { emptyCardView, lastUserText } from '../state/events'
+import { THINKING_LEVELS } from '../state/thinking'
 import {
   ChatRowsProvider,
   ChatSystemMessage,
@@ -113,26 +127,66 @@ function WaitingWithoutStop() {
   )
 }
 
+const SHOW_THINKING_KEY = 'aic.showThinking'
+
+function loadShowThinking(): boolean {
+  try {
+    return localStorage.getItem(SHOW_THINKING_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
+
 export function CardChat({ cardId, onChangeModel }: Props) {
   const api = useApp((state) => state.api)
   const projectId = useApp((state) => state.detail?.project.id)
   const storedView = useApp((state) => state.views[cardId])
   const view = storedView ?? EMPTY_VIEW
-  const isWorker = useApp(
-    (state) =>
-      state.detail?.project.cards.find((card) => card.id === cardId)?.parent !=
-      null,
+  const card = useApp((state) =>
+    state.detail?.project.cards.find((item) => item.id === cardId) ?? null,
   )
+  const isWorker = card?.parent != null
+  const savedThinking = card?.thinking ?? null
   const [directChat, setDirectChat] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const [savingThinking, setSavingThinking] = useState(false)
+  const [showThinking, setShowThinking] = useState(loadShowThinking)
+  const lastActiveThinkingRef = useRef<string>('medium')
   const [attachments, setAttachments] = useState<AttachmentInfo[]>([])
   const [uploading, setUploading] = useState(false)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    if (savedThinking && savedThinking !== 'off') {
+      lastActiveThinkingRef.current = savedThinking
+    }
+  }, [savedThinking])
+  useEffect(() => {
+    try {
+      localStorage.setItem(SHOW_THINKING_KEY, String(showThinking))
+    } catch {
+      // ignore storage errors
+    }
+  }, [showThinking])
   // A worker card starts locked again whenever another card is shown.
   useEffect(() => {
     setDirectChat(false)
     setAttachments([])
   }, [cardId])
+
+  const changeThinking = async (level: string | null) => {
+    if (!api || !projectId) return
+    setSavingThinking(true)
+    try {
+      await api.setThinking(projectId, cardId, level)
+      await useApp.getState().refreshDetail()
+    } catch (caught) {
+      toast.error(
+        caught instanceof Error ? caught.message : 'Could not update thinking level',
+      )
+    } finally {
+      setSavingThinking(false)
+    }
+  }
 
   const handleAttach = async (file: File | undefined) => {
     if (!file || !api || !projectId) return
@@ -160,8 +214,8 @@ export function CardChat({ cardId, onChangeModel }: Props) {
   }
   const locked = isWorker && !directChat
   const messages = useMemo(
-    () => polishMessages(toThreadMessages(view.items)),
-    [view.items],
+    () => polishMessages(toThreadMessages(view.items, { showThinking })),
+    [showThinking, view.items],
   )
   const retryText = lastUserText(view)
   const retry = useCallback(async () => {
@@ -302,6 +356,62 @@ export function CardChat({ cardId, onChangeModel }: Props) {
                 {uploading ? <Loader2 className="size-3 animate-spin" /> : <Paperclip className="size-3" />}
                 Attach file
               </Button>
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <Brain className="size-3.5" />
+                  <span>Thinking</span>
+                  <Switch
+                    checked={savedThinking !== 'off'}
+                    disabled={savingThinking}
+                    aria-label="Enable thinking"
+                    onCheckedChange={(checked) => {
+                      void changeThinking(
+                        checked ? lastActiveThinkingRef.current : 'off',
+                      )
+                    }}
+                  />
+                </label>
+                <Select
+                  value={savedThinking ?? 'default'}
+                  disabled={savingThinking}
+                  onValueChange={(value) => {
+                    void changeThinking(value === 'default' ? null : value)
+                  }}
+                >
+                  <SelectTrigger
+                    aria-label="Thinking level"
+                    className="h-6 w-28 text-[11px]"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {THINKING_LEVELS.map((item) => (
+                      <SelectItem
+                        key={item.value ?? 'default'}
+                        value={item.value ?? 'default'}
+                        className="text-xs"
+                      >
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      size="icon-xs"
+                      variant={showThinking ? 'secondary' : 'ghost'}
+                      aria-label={showThinking ? 'Hide thinking in chat' : 'Show thinking in chat'}
+                      onClick={() => setShowThinking((current) => !current)}
+                    >
+                      {showThinking ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {showThinking ? 'Hide thinking in chat' : 'Show thinking in chat'}
+                  </TooltipContent>
+                </Tooltip>
+              </div>
               {attachments.map((file, idx) => (
                 <span
                   key={`${file.path}-${idx}`}

@@ -45,6 +45,7 @@ import {
 import type { Card as CardData, CardStatus } from '../api/types'
 import { useApp } from '../state/store'
 import { formatElapsed } from '../state/elapsed'
+import { streamTokensPerSec } from '../state/events'
 import { formatTokens, formatTokensPerSec, middleTruncateModel } from '../state/format'
 import { modelLabel } from '../state/models'
 import { thinkingLabel } from '../state/thinking'
@@ -80,14 +81,15 @@ export function Card({ card }: { card: CardData }) {
   const statusRate = (
     status as (CardStatus & { tokens_per_sec?: number | null }) | undefined
   )?.tokens_per_sec
-  const elapsedMs =
-    runStartedMs !== null ? Math.max(0, now - runStartedMs) : 0
+  const liveDeltaRate = view ? streamTokensPerSec(view, state === 'running' ? now : undefined) : 0
   const tokensPerSec =
-    typeof statusRate === 'number' && Number.isFinite(statusRate)
+    state === 'running' && typeof statusRate === 'number' && Number.isFinite(statusRate) && statusRate > 0
       ? statusRate
-      : elapsedMs > 0
-        ? totalTokens / (elapsedMs / 1000)
-        : 0
+      : liveDeltaRate > 0
+        ? liveDeltaRate
+        : typeof statusRate === 'number' && Number.isFinite(statusRate)
+          ? statusRate
+          : 0
 
   // While a run is in progress the elapsed time counts up each second.
   useEffect(() => {
@@ -206,11 +208,45 @@ export function Card({ card }: { card: CardData }) {
                 model error
               </Badge>
             )}
-            {card.device !== 'local' && (
-              <Badge variant="secondary">
-                {card.device}
-              </Badge>
-            )}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={(event) => event.stopPropagation()}
+                  className="inline-flex h-5 items-center rounded-md border border-border bg-secondary px-1.5 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                  title="Switch device"
+                >
+                  {card.device}
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <DropdownMenuItem
+                  disabled={card.device === 'local'}
+                  onSelect={() => {
+                    if (!api || !projectId || card.device === 'local') return
+                    void mutate(() => api.updateCard(projectId, card.id, { device: 'local' }))
+                  }}
+                >
+                  local (This machine)
+                </DropdownMenuItem>
+                {(detail?.project.devices ?? []).map((item) => (
+                  <DropdownMenuItem
+                    key={item.id}
+                    disabled={card.device === item.id}
+                    onSelect={() => {
+                      if (!api || !projectId || card.device === item.id) return
+                      void mutate(() => api.updateCard(projectId, card.id, { device: item.id }))
+                    }}
+                  >
+                    {item.id}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </CardHeader>
         <CardContent className="flex-1 space-y-3">
@@ -267,10 +303,19 @@ export function Card({ card }: { card: CardData }) {
               <span>
                 {formatTokens(totalTokens)} tokens
               </span>
-              {state === 'running' && (
-                <span>
-                  {formatTokensPerSec(tokensPerSec)}
-                </span>
+              {(state === 'running' || tokensPerSec > 0) && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className={state === 'running' ? 'text-foreground' : ''}>
+                      {formatTokensPerSec(tokensPerSec)}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {state === 'running'
+                      ? 'Live response speed (estimated ~4 chars/token when streaming)'
+                      : 'Last response speed (~4 chars/token)'}
+                  </TooltipContent>
+                </Tooltip>
               )}
             </div>
             <div

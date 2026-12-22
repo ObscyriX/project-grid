@@ -80,9 +80,21 @@ export interface Api {
   projectChat(project: string, chatId: string): Promise<ProjectChat>
   renameProjectChat(project: string, chatId: string, title: string): Promise<ProjectChat>
   setProjectChatModel(project: string, chatId: string, model: string | null): Promise<ProjectChat>
+  setProjectChatThinking(project: string, chatId: string, thinking: string | null): Promise<ProjectChat>
+  abortProjectChat(project: string, chatId: string): Promise<{ aborted: boolean }>
   projectChatContext(project: string, chatId: string): Promise<{ system_prompt: string; snapshot: unknown }>
   deleteProjectChat(project: string, chatId: string): Promise<void>
   sendProjectChatMessage(project: string, chatId: string, text: string): Promise<ProjectChat>
+  sendProjectChatMessageStream(
+    project: string,
+    chatId: string,
+    text: string,
+    handlers: {
+      onThinkingDelta?: (text: string) => void
+      onTextDelta?: (text: string) => void
+    },
+    signal?: AbortSignal,
+  ): Promise<{ chat: ProjectChat; aborted: boolean }>
 
   projects(): Promise<ProjectSummary[]>
   createProject(body: NewProject): Promise<Project>
@@ -98,6 +110,10 @@ export interface Api {
   removeDevice(project: string, id: string): Promise<void>
   /** Checks that the engine answers on a device. `id` may be 'local'. */
   checkDevice(project: string, id: string): Promise<DeviceCheck>
+  /** Clears stopped/failed/aborted status and stale open assignments on non-running cards. */
+  resetProjectStatus(project: string): Promise<{ ok: boolean; cards: string[] }>
+  /** Starts a fresh chat session on every card in the project (keeps notes, plan and scripts). */
+  resetProjectChats(project: string): Promise<{ ok: boolean; cards: string[] }>
 
   addCard(project: string, body: NewCard): Promise<Card>
   updateCard(project: string, card: string, patch: CardPatch): Promise<Card>
@@ -269,6 +285,10 @@ export function createApi(_options: ApiOptions): Api {
       send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'PATCH', { title }),
     setProjectChatModel: (project, chatId, model) =>
       send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'PATCH', { model }),
+    setProjectChatThinking: (project, chatId, thinking) =>
+      send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'PATCH', { thinking }),
+    abortProjectChat: (project, chatId) =>
+      send<{ aborted: boolean }>(`/api/projects/${part(project)}/chats/${part(chatId)}/abort`, 'POST'),
     projectChatContext: (project, chatId) =>
       get<{ system_prompt: string; snapshot: unknown }>(
         `/api/projects/${part(project)}/chats/${part(chatId)}/context`,
@@ -277,6 +297,85 @@ export function createApi(_options: ApiOptions): Api {
       send<void>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'DELETE'),
     sendProjectChatMessage: (project, chatId, text) =>
       send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}/messages`, 'POST', { text }),
+    sendProjectChatMessageStream: async (project, chatId, text, handlers, signal) => {
+      const response = await fetchImpl(
+        `${httpBase()}/api/projects/${part(project)}/chats/${part(chatId)}/messages/stream`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${_options.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ text }),
+          signal,
+        },
+      )
+      if (!response.ok) {
+        let message = response.statusText || `HTTP ${response.status}`
+        try {
+          const parsed = (await response.json()) as { error?: unknown }
+          if (typeof parsed.error === 'string' && parsed.error.length > 0) {
+            message = parsed.error
+          }
+        } catch {
+          // ignore invalid error body
+        }
+        throw new ApiError(response.status, message)
+      }
+      if (!response.body) {
+        throw new ApiError(500, 'Streaming response body missing')
+      }
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let doneResult: { chat: ProjectChat; aborted: boolean } | null = null
+
+      const handleLine = (line: string) => {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('data:')) return
+        const payloadText = trimmed.slice(5).trim()
+        if (!payloadText) return
+        const payload = JSON.parse(payloadText) as {
+          type?: string
+          text?: string
+          error?: string
+          aborted?: boolean
+          chat?: ProjectChat
+        }
+        if (payload.type === 'thinking_delta' && typeof payload.text === 'string') {
+          handlers.onThinkingDelta?.(payload.text)
+        } else if (payload.type === 'text_delta' && typeof payload.text === 'string') {
+          handlers.onTextDelta?.(payload.text)
+        } else if (payload.type === 'done' && payload.chat) {
+          doneResult = { chat: payload.chat, aborted: Boolean(payload.aborted) }
+        } else if (payload.type === 'error') {
+          throw new ApiError(500, payload.error ?? 'Streaming error')
+        }
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const parts = buffer.split('\n\n')
+        buffer = parts.pop() ?? ''
+        for (const chunk of parts) {
+          for (const line of chunk.split('\n')) {
+            handleLine(line)
+          }
+        }
+      }
+      if (buffer.trim()) {
+        for (const line of buffer.split('\n')) {
+          handleLine(line)
+        }
+      }
+      if (!doneResult) {
+        throw new ApiError(500, 'Stream ended before completion')
+      }
+      return doneResult
+    },
 
     projects: () => get<ProjectSummary[]>('/api/projects'),
     createProject: (body) => send<Project>('/api/projects', 'POST', body),
@@ -293,6 +392,10 @@ export function createApi(_options: ApiOptions): Api {
       send<void>(`/api/projects/${part(project)}/devices/${part(id)}`, 'DELETE'),
     checkDevice: (project, id) =>
       send<DeviceCheck>(`/api/projects/${part(project)}/devices/${part(id)}/check`, 'POST'),
+    resetProjectStatus: (project) =>
+      send<{ ok: boolean; cards: string[] }>(`/api/projects/${part(project)}/reset-status`, 'POST'),
+    resetProjectChats: (project) =>
+      send<{ ok: boolean; cards: string[] }>(`/api/projects/${part(project)}/reset-chats`, 'POST'),
 
     addCard: (project, body) => send<Card>(`/api/projects/${part(project)}/cards`, 'POST', body),
     updateCard: (project, card, patch) => send<Card>(`${cardPath(project, card)}`, 'PATCH', patch),

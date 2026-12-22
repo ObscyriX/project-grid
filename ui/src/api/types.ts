@@ -259,6 +259,7 @@ export interface AttachmentInfo {
 export interface ProjectChatMessage {
   role: 'user' | 'assistant' | string
   text: string
+  thinking?: string | null
   at_ms: number
 }
 
@@ -266,6 +267,7 @@ export interface ProjectChat {
   id: string
   title: string
   model?: string | null
+  thinking?: string | null
   created_ms: number
   updated_ms: number
   messages: ProjectChatMessage[]
@@ -275,6 +277,7 @@ export interface ProjectChatSummary {
   id: string
   title: string
   model?: string | null
+  thinking?: string | null
   created_ms: number
   updated_ms: number
   message_count: number

@@ -38,6 +38,8 @@ pub struct Project {
 pub struct ProjectChatMessage {
     pub role: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     pub at_ms: u64,
 }
 
@@ -48,6 +50,8 @@ pub struct ProjectChat {
     pub title: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
     #[serde(default)]
@@ -61,6 +65,8 @@ pub struct ProjectChatSummary {
     pub title: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
     pub message_count: usize,
@@ -496,6 +502,7 @@ impl Store {
                         id: chat.id,
                         title: chat.title,
                         model: chat.model,
+                        thinking: chat.thinking,
                         created_ms: chat.created_ms,
                         updated_ms: chat.updated_ms,
                         message_count: chat.messages.len(),
@@ -526,6 +533,7 @@ impl Store {
             id: id.clone(),
             title,
             model: None,
+            thinking: None,
             created_ms: now,
             updated_ms: now,
             messages: Vec::new(),
@@ -556,11 +564,28 @@ impl Store {
         role: &str,
         text: &str,
     ) -> Result<ProjectChat, StoreError> {
+        self.append_project_chat_message_with_thinking(project, chat_id, role, text, None)
+    }
+
+    /// Appends a message (with optional assistant thinking text) to a saved assistant chat thread.
+    pub fn append_project_chat_message_with_thinking(
+        &self,
+        project: &str,
+        chat_id: &str,
+        role: &str,
+        text: &str,
+        thinking: Option<&str>,
+    ) -> Result<ProjectChat, StoreError> {
         let mut chat = self.load_project_chat(project, chat_id)?;
         let now = now_ms();
+        let thinking = thinking
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         chat.messages.push(ProjectChatMessage {
             role: role.to_string(),
             text: text.to_string(),
+            thinking,
             at_ms: now,
         });
         chat.updated_ms = now;
@@ -601,6 +626,33 @@ impl Store {
     ) -> Result<ProjectChat, StoreError> {
         let mut chat = self.load_project_chat(project, chat_id)?;
         chat.model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        chat.updated_ms = now_ms();
+        let bytes = serde_json::to_vec_pretty(&chat)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        fs::write(self.chat_file(project, chat_id), bytes)
+            .map_err(|err| StoreError::Io(err.to_string()))?;
+        Ok(chat)
+    }
+
+    /// Sets or clears the reasoning effort (`thinking`) for a saved assistant chat thread.
+    pub fn set_project_chat_thinking(
+        &self,
+        project: &str,
+        chat_id: &str,
+        thinking: Option<String>,
+    ) -> Result<ProjectChat, StoreError> {
+        let thinking = thinking
+            .map(|level| level.trim().to_string())
+            .filter(|level| !level.is_empty());
+        if let Some(level) = &thinking {
+            if !is_thinking_level(level) {
+                return Err(StoreError::Invalid(format!(
+                    "unknown thinking level: {level}"
+                )));
+            }
+        }
+        let mut chat = self.load_project_chat(project, chat_id)?;
+        chat.thinking = thinking;
         chat.updated_ms = now_ms();
         let bytes = serde_json::to_vec_pretty(&chat)
             .map_err(|err| StoreError::Io(err.to_string()))?;

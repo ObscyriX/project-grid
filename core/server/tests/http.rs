@@ -2195,27 +2195,24 @@ async fn project_chats_over_http() {
     let (status, updated) = s
         .post(
             &format!("/api/projects/demo/chats/{chat_id}/messages"),
-            json!({"text": "status"}),
+            json!({"text": "plan a bugfix workflow"}),
         )
         .await;
     assert_eq!(status, 200);
     assert_eq!(updated["messages"].as_array().unwrap().len(), 2);
-    assert!(updated["messages"][1]["text"]
+    assert!(!updated["messages"][1]["text"]
         .as_str()
         .unwrap()
-        .contains("Main"));
+        .is_empty());
 
-    let (status, created_card) = s
+    let (status, second) = s
         .post(
             &format!("/api/projects/demo/chats/{chat_id}/messages"),
-            json!({"text": "create card Helper"}),
+            json!({"text": "now create the helper card"}),
         )
         .await;
     assert_eq!(status, 200);
-    assert!(created_card["messages"][3]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Created card"));
+    assert_eq!(second["messages"].as_array().unwrap().len(), 4);
 
     let (status, renamed) = s
         .patch(

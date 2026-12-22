@@ -117,13 +117,13 @@ export function MainChatDrawer() {
             <Button
               size="icon-sm"
               variant="ghost"
-              aria-label="Open project chat"
+              aria-label="Open User Chat"
               onClick={() => openTab('chat')}
             >
               <MessageSquare className="size-4" />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="left">Project chat</TooltipContent>
+          <TooltipContent side="left">User Chat</TooltipContent>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -171,7 +171,7 @@ export function MainChatDrawer() {
             }`}
           >
             <MessageSquare className="size-3.5" />
-            <span>Chat</span>
+            <span>User Chat</span>
           </button>
           <button
             type="button"

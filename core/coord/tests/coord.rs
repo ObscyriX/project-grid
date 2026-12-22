@@ -6,6 +6,7 @@ fn assign(to: &str, task: &str) -> Block {
     Block::Assign {
         to: to.into(),
         session: "fresh".into(),
+        device: None,
         task: task.into(),
     }
 }
@@ -86,6 +87,7 @@ fn session_continue_parses() {
         [Block::Assign {
             to: "a".into(),
             session: "continue".into(),
+            device: None,
             task: "fix the last one".into(),
         }]
     );
@@ -112,6 +114,7 @@ fn a_new_card_block() {
             name: "Tester".into(),
             model: Some("gw/small".into()),
             tools: Some(vec!["read".into(), "bash".into(), "grep".into()]),
+            device: None,
             prompt: "You test things.\nBe brief.".into(),
         }]
     );
@@ -123,7 +126,33 @@ fn a_new_card_block() {
             name: "Helper".into(),
             model: None,
             tools: None,
+            device: None,
             prompt: "Help.".into()
+        }]
+    );
+
+    let with_device =
+        "```aic-new-card\nname: Remote\ndevice: obs-box\nprompt: Run remotely.\n```";
+    assert_eq!(
+        ok(with_device),
+        [Block::NewCard {
+            name: "Remote".into(),
+            model: None,
+            tools: None,
+            device: Some("obs-box".into()),
+            prompt: "Run remotely.".into(),
+        }]
+    );
+
+    let assign_device =
+        "```aic-assign\nto: worker-a\ndevice: obs-box\ntask: Check linux.\n```";
+    assert_eq!(
+        ok(assign_device),
+        [Block::Assign {
+            to: "worker-a".into(),
+            session: "fresh".into(),
+            device: Some("obs-box".into()),
+            task: "Check linux.".into(),
         }]
     );
 }
@@ -351,4 +380,18 @@ fn project_assistant_prompt_states_purpose_tools_and_boundaries() {
         assert!(prompt.contains(needle), "missing {needle:?} in:\n{prompt}");
     }
     assert!(parse_blocks(&prompt).is_empty());
+}
+
+#[test]
+fn lead_rules_with_devices_list_configured_devices() {
+    use aic_coord::lead_rules_with_devices;
+    let workers = [WorkerInfo {
+        name: "worker-a".into(),
+        about: "runs tasks".into(),
+    }];
+    let rules = lead_rules_with_devices(&workers, true, &["obs-box".into()]);
+    assert!(rules.contains("## Devices"));
+    assert!(rules.contains("- local"));
+    assert!(rules.contains("- obs-box"));
+    assert!(rules.contains("device:"));
 }

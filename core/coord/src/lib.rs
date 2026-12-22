@@ -8,6 +8,8 @@ pub enum Block {
         to: String,
         /// "fresh" (the default) or "continue".
         session: String,
+        /// Optional device ID (`local` or a configured project device).
+        device: Option<String>,
         task: String,
     },
     /// Create a new worker card.
@@ -15,6 +17,8 @@ pub enum Block {
         name: String,
         model: Option<String>,
         tools: Option<Vec<String>>,
+        /// Optional device ID (`local` or a configured project device).
+        device: Option<String>,
         prompt: String,
     },
 }
@@ -98,11 +102,29 @@ pub fn problem_message(problem: &str) -> String {
 
 /// The part of a lead's system prompt that explains how to hand out work.
 pub fn lead_rules(workers: &[WorkerInfo], can_add_cards: bool) -> String {
+    lead_rules_with_devices(workers, can_add_cards, &[])
+}
+
+/// Same as `lead_rules`, also listing configured devices when remote devices exist.
+pub fn lead_rules_with_devices(
+    workers: &[WorkerInfo],
+    can_add_cards: bool,
+    devices: &[String],
+) -> String {
     if workers.is_empty() && !can_add_cards {
         return String::new();
     }
 
     let mut rules = String::new();
+    if !devices.is_empty() {
+        rules.push_str("## Devices\n- local\n");
+        for device in devices {
+            rules.push_str(&format!("- {device}\n"));
+        }
+        rules.push_str(
+            "You may add an optional `device: <id>` line to `aic-assign` or `aic-new-card` to choose where a worker runs.\n\n",
+        );
+    }
     if let Some(first) = workers.first() {
         rules.push_str("## Workers\n");
         for worker in workers {
@@ -210,6 +232,7 @@ fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
     let mut model = None;
     let mut tools = None;
     let mut session = None;
+    let mut device = None;
 
     for line in &lines[..final_index] {
         if line.trim().is_empty() {
@@ -245,6 +268,8 @@ fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
             tools = Some(parsed);
         } else if key.eq_ignore_ascii_case("session") {
             session = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case("device") {
+            device = Some(value.to_string());
         }
     }
 
@@ -274,6 +299,7 @@ fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
             Ok(Block::Assign {
                 to,
                 session,
+                device,
                 task: final_value,
             })
         }
@@ -285,6 +311,7 @@ fn parse_block(kind: &str, lines: &[&str]) -> Result<Block, BlockError> {
                 name,
                 model,
                 tools,
+                device,
                 prompt: final_value,
             })
         }
@@ -303,11 +330,13 @@ fn allowed_key(kind: &str, key: &str) -> bool {
             key.eq_ignore_ascii_case("to")
                 || key.eq_ignore_ascii_case("task")
                 || key.eq_ignore_ascii_case("session")
+                || key.eq_ignore_ascii_case("device")
         }
         "aic-new-card" => {
             key.eq_ignore_ascii_case("name")
                 || key.eq_ignore_ascii_case("model")
                 || key.eq_ignore_ascii_case("tools")
+                || key.eq_ignore_ascii_case("device")
                 || key.eq_ignore_ascii_case("prompt")
         }
         _ => false,

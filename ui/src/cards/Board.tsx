@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { BookOpen, Copy, GitBranch, LayoutGrid, Loader2, Maximize2, Plus, RotateCcw, FolderOpen } from 'lucide-react'
+import { BookOpen, Copy, GitBranch, LayoutGrid, Loader2, Maximize2, MessageSquareOff, Plus, RotateCcw, FolderOpen } from 'lucide-react'
+import { toast } from 'sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -46,6 +47,8 @@ export function Board({ onNewProject, onGit }: Props) {
   const [memoryText, setMemoryText] = useState('')
   const [memorySnippet, setMemorySnippet] = useState('')
   const [memoryBusy, setMemoryBusy] = useState(false)
+  const [resetChatsOpen, setResetChatsOpen] = useState(false)
+  const [resetBusy, setResetBusy] = useState(false)
   const [showMedia, setShowMedia] = useState(() => {
     try {
       return localStorage.getItem('grid.mediaViewerOpen') === 'true'
@@ -269,6 +272,37 @@ export function Board({ onNewProject, onGit }: Props) {
             <FolderOpen />
             Media
           </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={resetBusy}
+            onClick={() => {
+              if (!api || !projectId) return
+              setResetBusy(true)
+              void api
+                .resetProjectStatus(projectId)
+                .then(async (res) => {
+                  await useApp.getState().refreshDetail()
+                  toast.success(`Reset status on ${res.cards.length} card${res.cards.length === 1 ? '' : 's'}`)
+                })
+                .catch((caught) => {
+                  toast.error(caught instanceof Error ? caught.message : 'Could not reset status')
+                })
+                .finally(() => setResetBusy(false))
+            }}
+          >
+            <RotateCcw />
+            Reset status
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={resetBusy}
+            onClick={() => setResetChatsOpen(true)}
+          >
+            <MessageSquareOff />
+            Reset chats
+          </Button>
           <Button variant="outline" size="sm" onClick={onGit}>
             <GitBranch />
             Git
@@ -379,6 +413,42 @@ export function Board({ onNewProject, onGit }: Props) {
           </>
         )}
       </div>
+      <Dialog open={resetChatsOpen} onOpenChange={setResetChatsOpen}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Reset all chats?</DialogTitle>
+            <DialogDescription>
+              This stops running agents and starts a fresh chat session on every card in {detail.project.name}. Notes, plans, and scripts stay on disk.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setResetChatsOpen(false)} disabled={resetBusy}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={resetBusy}
+              onClick={() => {
+                if (!api || !projectId) return
+                setResetBusy(true)
+                void api
+                  .resetProjectChats(projectId)
+                  .then(async (res) => {
+                    setResetChatsOpen(false)
+                    await useApp.getState().refreshDetail()
+                    toast.success(`Reset chats on ${res.cards.length} card${res.cards.length === 1 ? '' : 's'}`)
+                  })
+                  .catch((caught) => {
+                    toast.error(caught instanceof Error ? caught.message : 'Could not reset chats')
+                  })
+                  .finally(() => setResetBusy(false))
+              }}
+            >
+              Reset chats
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={memoryOpen} onOpenChange={setMemoryOpen}>
         <DialogContent className="max-w-xl">
           <DialogHeader>

@@ -45,6 +45,7 @@ export const useApp = create<AppState>()((set, get) => {
   let pendingDetailReload = false
   let pendingProjectsReload = false
   const liveBuffer = new Map<string, Envelope[]>()
+  const fullLoadedCards = new Set<string>()
   let prefsStorage: PrefsStorage
   if (typeof window !== 'undefined') {
     try {
@@ -141,13 +142,14 @@ export const useApp = create<AppState>()((set, get) => {
     if (!api) return
 
     loadingProjectId = id
+    fullLoadedCards.clear()
     try {
       const detail = await api.project(id)
       const ids = cardIds(detail)
       const entries = await Promise.all(
         ids.map(async (card) => ({
           card,
-          events: await api.events(id, card, 0),
+          events: await api.events(id, card, 0, false, 100),
         })),
       )
 
@@ -431,6 +433,38 @@ export const useApp = create<AppState>()((set, get) => {
     openProject,
     refreshDetail,
     handleEvent,
-    expand: (card) => set({ expanded: card }),
+    expand: (card) => {
+      set({ expanded: card })
+      if (!card) return
+      const state = get()
+      const api = state.api
+      const projectId = state.openId
+      if (!api || !projectId) return
+      const key = bufferKey(projectId, card)
+      if (fullLoadedCards.has(key)) return
+      fullLoadedCards.add(key)
+      void api
+        .events(projectId, card, 0, true)
+        .then((events) => {
+          const latest = get()
+          if (latest.openId !== projectId) return
+          const status = latest.detail?.status[card]
+          let view = statusView(status, applyEvents(emptyCardView(), events))
+          const current = latest.views[card]
+          if (current && current.seq > view.seq) {
+            // Preserve live events that arrived after the snapshot started.
+            view = current
+          }
+          set({
+            views: {
+              ...latest.views,
+              [card]: view,
+            },
+          })
+        })
+        .catch(() => {
+          fullLoadedCards.delete(key)
+        })
+    },
   }
 })

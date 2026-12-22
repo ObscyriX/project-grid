@@ -155,6 +155,19 @@ pub fn ssh_write_commands(
     ])
 }
 
+/// The local command that ensures a remote folder (and its parents) exists.
+pub fn ssh_mkdir_command(path: &str, target: &SshTarget) -> Result<HostCommand, HostError> {
+    validate_target(target)?;
+    let remote = match target.os {
+        Os::Linux => format!("mkdir -p -- {}", quote(path, Os::Linux)?),
+        Os::Windows => {
+            let quoted = quote(path, Os::Windows)?;
+            format!("if not exist {quoted} mkdir {quoted}")
+        }
+    };
+    Ok(ssh_command(&target.host, &remote))
+}
+
 /// The local command that prints the remote user's home folder.
 pub fn ssh_home_command(target: &SshTarget) -> HostCommand {
     let remote = match target.os {
@@ -179,6 +192,8 @@ pub trait Host: Send + Sync {
     async fn write_file(&self, path: &str, text: &str) -> Result<(), HostError>;
     /// The names of the folders inside `path`, sorted. Empty when `path` does not exist.
     async fn list_dirs(&self, path: &str) -> Result<Vec<String>, HostError>;
+    /// Creates `path` and any missing parent folders on the card's device.
+    async fn ensure_dir(&self, path: &str) -> Result<(), HostError>;
 }
 
 pub struct LocalHost;
@@ -265,6 +280,11 @@ impl Host for LocalHost {
         }
         sort_case_insensitive(&mut names);
         Ok(names)
+    }
+    async fn ensure_dir(&self, path: &str) -> Result<(), HostError> {
+        tokio::fs::create_dir_all(path)
+            .await
+            .map_err(|error| HostError::Io(error.to_string()))
     }
 }
 
@@ -353,6 +373,11 @@ impl Host for SshHost {
             .collect();
         sort_case_insensitive(&mut names);
         Ok(names)
+    }
+    async fn ensure_dir(&self, path: &str) -> Result<(), HostError> {
+        let command = ssh_mkdir_command(path, &self.target)?;
+        let output = run_command(&command).await?;
+        require_success(&output)
     }
 }
 

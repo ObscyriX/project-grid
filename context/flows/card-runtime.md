@@ -18,7 +18,7 @@ Besides the agent's own events, the runtime writes three of its own into a card'
 
 1. **Start a card** — (`Runtime::start_card`)
    - In: a project and a card.
-   - Does: nothing when the card's agent is already running. Otherwise finds the card's device, writes the full system prompt (step 8) to `system-prompt.md` in the card's folder on that device, and starts the card's engine with: the card ID as session ID, the chat folder as session folder, the card's model, tools and reasoning effort (`thinking`, when set), the script folders that exist, and the working folder (the card's, else the project's, else the project's `work` folder). For a card on another device the paths are that device's, under `<home>/.aic/projects/<project>/`, and the engine is given a wrapper that runs its command there.
+   - Does: nothing when the card's agent is already running. Otherwise finds the card's device, writes the full system prompt (step 8) to `system-prompt.md` in the card's folder on that device, ensures the card's working folder and chat folder exist on that device (for another device, through `Host::ensure_dir`), and starts the card's engine with: the card ID as session ID, the chat folder as session folder, the card's model, tools and reasoning effort (`thinking`, when set), the script folders that exist, and the working folder (the card's, else the project's, else the project's `work` folder). For a card on another device the paths are that device's, under `<home>/.aic/projects/<project>/`, and the engine is given a wrapper that runs its command there.
    - Out: state `idle`.
    - Fails: `NotFound` for an unknown project, card, engine or device; `Limit` when the project already has `max_running` agents running; `Agent` when the engine does not start.
 
@@ -34,8 +34,8 @@ Besides the agent's own events, the runtime writes three of its own into a card'
    - Does: starts the card first when it is not running, then sends the text. A message sent during a run is handled after it. A human message resets the count used by step 6's cap.
    - Fails: as step 1; `Agent` when the agent refuses.
 
-4. **Abort, stop, restart, new session** — (`Runtime::abort`, `stop_card`, `restart_card`, `new_session`, `shutdown`)
-   - Does: abort ends the run in progress, drops its queued follow-ups, and leaves the agent running. Stop ends the agent's process and is not a failure. Restart is stop then start, on the same session. `new_session` stops the card if running, starts a fresh chat session (keeping notes, plan and scripts on disk), writes a `state` event, and clears `last_reply`/`last_error`. Shutdown stops every card.
+4. **Abort, stop, restart, new session, project resets** — (`Runtime::abort`, `stop_card`, `restart_card`, `new_session`, `reset_project_status`, `reset_project_chats`, `shutdown`)
+   - Does: abort ends the run in progress, drops its queued follow-ups, and leaves the agent running. Stop ends the agent's process and is not a failure. Restart is stop then start, on the same session. `new_session` stops the card if running, starts a fresh chat session (keeping notes, plan and scripts on disk), writes a `state` event, and clears `last_reply`/`last_error`. `reset_project_status` clears stopped/failed/aborted display state (`detail`, `last_error`, `last_reply`, `action`, `running_tools`) on non-running cards, writes a `state` event (`idle` if its agent is alive, `stopped` otherwise, with `detail: null`), and marks stale open assignments cleared while leaving chat history and files on disk untouched. `reset_project_chats` calls `new_session` on every card in the project. Shutdown stops every card.
 
 5. **Refresh the plan** — (`refresh_plan`)
    - In: a tool call finishing, or a run settling.

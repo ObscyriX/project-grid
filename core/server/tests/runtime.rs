@@ -850,6 +850,26 @@ async fn shutdown_stops_every_card() {
     assert_eq!(env.state("worker-a"), CardState::Stopped);
 }
 
+#[tokio::test]
+async fn reset_project_status_and_chats() {
+    let env = env();
+    let project = env.project("echo");
+    env.rt.send(&project.id, "main", "hello world").await.unwrap();
+    env.runs("main", 1).await;
+    assert!(env.rt.status(&project.id, "main").unwrap().last_reply.is_some());
+
+    let cleared = env.rt.reset_project_status(&project.id).await.unwrap();
+    assert_eq!(cleared, vec!["main".to_string()]);
+    let status = env.rt.status(&project.id, "main").unwrap();
+    assert_eq!(status.last_reply, None);
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.detail, None);
+
+    let reset = env.rt.reset_project_chats(&project.id).await.unwrap();
+    assert_eq!(reset, vec!["main".to_string()]);
+    assert!(!env.of_type("main", "session_reset").is_empty());
+}
+
 /// Stands in for another device: commands still run here, but its files live under `root`.
 struct StandIn {
     root: PathBuf,
@@ -881,6 +901,9 @@ impl Host for StandIn {
     }
     async fn list_dirs(&self, path: &str) -> Result<Vec<String>, HostError> {
         LocalHost.list_dirs(path).await
+    }
+    async fn ensure_dir(&self, path: &str) -> Result<(), HostError> {
+        LocalHost.ensure_dir(path).await
     }
 }
 
