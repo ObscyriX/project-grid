@@ -79,9 +79,24 @@ export function CardModal({
 }: Props) {
   const canStart = state === 'stopped' || state === 'failed'
   const api = useApp((state) => state.api)
-  const projectId = useApp((state) => state.detail?.project.id)
+  const detail = useApp((state) => state.detail)
+  const projectId = detail?.project.id
   const [confirmNew, setConfirmNew] = useState(false)
   const [sessionBusy, setSessionBusy] = useState(false)
+  const [deviceBusy, setDeviceBusy] = useState(false)
+
+  const switchDevice = async (nextDevice: string) => {
+    if (!api || !projectId || card.device === nextDevice) return
+    setDeviceBusy(true)
+    try {
+      await api.updateCard(projectId, card.id, { device: nextDevice })
+      await useApp.getState().refreshDetail()
+    } catch (caught) {
+      toast.error(caught instanceof Error ? caught.message : 'Could not switch device')
+    } finally {
+      setDeviceBusy(false)
+    }
+  }
 
   const startNewSession = async () => {
     if (!api || !projectId) return
@@ -147,11 +162,35 @@ export function CardModal({
                 model error
               </Badge>
             )}
-            {card.device !== 'local' && (
-              <Badge variant="secondary">
-                {card.device}
-              </Badge>
-            )}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  disabled={busy || deviceBusy}
+                  className="inline-flex h-5 items-center rounded-md border border-border bg-secondary px-1.5 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-accent disabled:opacity-50"
+                  title="Switch device"
+                >
+                  {card.device}
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                <DropdownMenuItem
+                  disabled={card.device === 'local'}
+                  onSelect={() => void switchDevice('local')}
+                >
+                  local (This machine)
+                </DropdownMenuItem>
+                {(detail?.project.devices ?? []).map((item) => (
+                  <DropdownMenuItem
+                    key={item.id}
+                    disabled={card.device === item.id}
+                    onSelect={() => void switchDevice(item.id)}
+                  >
+                    {item.id}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
           </DialogTitle>
           <DialogDescription className="sr-only">
             The card's chat, plan, activity and scripts.

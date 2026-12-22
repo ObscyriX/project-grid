@@ -26,7 +26,9 @@ Exit codes: 0 done; 1 the server refused (its error text goes to stderr); 2 wron
    | `aic status <project> <card>` | State, action, cost, tokens, running tool calls (`-` when empty) and plan items | The card's status (`last_seq`, `last_error`, etc.) with a `plan` list added |
    | `aic read <project> <card>` | The card's last reply (`(no reply)` when empty) | `{"reply"}` |
    | `aic read ... --since N [--include-deltas] [--limit M] [--raw]` | One line per logged event after number N (omits `thinking_delta`/`text_delta` unless `--include-deltas`; defaults to `limit=50` and truncates large `tool_output`/`tool_finished` text to 400 chars unless `--raw`) | The events |
-   | `aic media <project> [--set DIR]` | Shows or sets the project's saved Media Viewer folder path and lists its media files | `{"dir", "items": [{"name","path","kind","size_bytes"}]}` |
+   | `aic media <project> [--set DIR]` | Shows or sets the project's saved Media Viewer folder path and lists its media/HTML/text files | `{"dir", "items": [{"name","path","kind","size_bytes"}]}` |
+   | `aic media <project> add <name> <file>` | Writes a media, HTML, or text file into the project's Media Viewer folder | `{"name","path","kind","size_bytes"}` |
+   | `aic media <project> rm <path>` | Removes a file inside the project's allowed media folders | `removed: <path>` |
    | `aic wait <project> [--timeout SECONDS]` | Waits until no card in the project is `running` | `{"project", "settled": true, "cards": {id: state}}` |
    | `aic card-add <project> <name> [--parent ID] [--model M]` | Creates a new card in the project | The new card |
    | `aic prompt-set <project> <card> <text>` | Writes a card's system prompt | `{"ok": true}` |

@@ -430,8 +430,12 @@ pub fn project_assistant_prompt(project_name: &str, project_id: &str) -> String 
          - `create card <name>`: add a new card to this project.\n\
          - `stop <card>`: abort a running card without killing its agent.\n\
          - `reset <card>`: start a fresh session for a card while keeping its notes, plan, and scripts.\n\
-         - `aic media {project_id} [--set DIR]`: view or set the project's Media Viewer folder.\n\
+         - `aic media {project_id} [--set DIR]`: view or set the project's Media Viewer folder and list image, audio, video, PDF, HTML, and text files.\n\
+         - `aic media {project_id} add <name> <file>`: publish a media, HTML, or text file into the project's Media Viewer folder.\n\
+         - `aic media {project_id} rm <path>`: remove a file from the project's Media Viewer folder.\n\
          - `aic wait {project_id}`: wait until no card in this project is running.\n\
+         - Devices: cards run on `local` or any configured project device; leads may pass an optional `device: <id>` line in `aic-assign` or `aic-new-card`.\n\
+         - Global resets: the board toolbar provides **Reset status** (clears stopped/failed/aborted display state without clearing chats) and **Reset chats** (starts fresh sessions on every card, keeping notes/plans/scripts on disk).\n\
          \n\
          Rules:\n\
          - Never edit repository code files directly behind Main's back; delegate coding work to cards.\n\
