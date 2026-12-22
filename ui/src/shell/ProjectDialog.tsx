@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Folder, GitFork, Loader2, Plus } from 'lucide-react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -54,6 +54,25 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
   const [dirs, setDirs] = useState<string[]>([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [homeDir, setHomeDir] = useState('')
+
+  useEffect(() => {
+    if (!open || !api || homeDir) return
+    void api
+      .listFolders()
+      .then((listing) => setHomeDir(listing.path))
+      .catch(() => {})
+  }, [open, api, homeDir])
+
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'project-name'
+  const sep = homeDir.includes('\\') ? '\\' : '/'
+  const defaultWorkingDir = homeDir
+    ? `${homeDir.replace(/[\\/]+$/, '')}${sep}.aic${sep}projects${sep}${slug}${sep}work`
+    : `~/.aic/projects/${slug}/work`
 
   const browse = async (path?: string) => {
     if (!api) return
@@ -163,13 +182,17 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
             </div>
             <div className="space-y-1">
               <Label htmlFor="project-dir">
-                Working folder
+                Working folder (optional)
               </Label>
               <Input
                 id="project-dir"
                 value={workingDir}
+                placeholder={defaultWorkingDir}
                 onChange={(event) => setWorkingDir(event.target.value)}
               />
+              <p className="text-xs text-muted-foreground">
+                Leave empty to use {defaultWorkingDir}
+              </p>
             </div>
             <div className="flex items-center justify-between">
               <Label htmlFor="project-git">
