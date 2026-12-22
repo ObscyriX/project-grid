@@ -33,6 +33,7 @@ import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
 
 import type { MediaItem } from '../api/types'
+import { FolderPickerDialog } from '../dialogs/FolderPickerDialog'
 import { useApp } from '../state/store'
 
 function kindIcon(kind: MediaItem['kind']) {
@@ -66,6 +67,7 @@ export function MediaViewerCard() {
   const [open, setOpen] = useState(false)
   const [textPreview, setTextPreview] = useState<string | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   const load = useCallback(
     async (requestedDir?: string) => {
@@ -184,6 +186,16 @@ export function MediaViewerCard() {
               placeholder="Folder path…"
               className="h-7 font-mono text-[11px]"
             />
+            <Button
+              size="icon-xs"
+              variant="outline"
+              type="button"
+              disabled={loading}
+              onClick={() => setPickerOpen(true)}
+              title="Browse folder"
+            >
+              <FolderOpen className="size-3" />
+            </Button>
             <Button size="icon-xs" variant="outline" type="submit" disabled={loading}>
               <RefreshCw className={`size-3 ${loading ? 'animate-spin' : ''}`} />
             </Button>
@@ -194,7 +206,7 @@ export function MediaViewerCard() {
           <ScrollArea className="max-h-28 min-h-0 flex-1 rounded border bg-muted/20 p-1">
             {items.length === 0 ? (
               <p className="p-2 text-center text-xs text-muted-foreground">
-                No images, audio, video or PDFs found.
+                No media, HTML, or text files found.
               </p>
             ) : (
               <div className="space-y-0.5">
@@ -389,6 +401,16 @@ export function MediaViewerCard() {
           </div>
         </DialogContent>
       </Dialog>
+      <FolderPickerDialog
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
+        initialPath={activeDir || dirInput}
+        title="Select media folder"
+        onSelect={(selectedDir) => {
+          setDirInput(selectedDir)
+          void load(selectedDir)
+        }}
+      />
     </>
   )
 }

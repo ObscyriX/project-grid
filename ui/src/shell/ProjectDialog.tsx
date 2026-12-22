@@ -28,6 +28,7 @@ import {
   TabsTrigger,
 } from '@/components/ui/tabs'
 import type { Project } from '../api/types'
+import { FolderPickerDialog } from '../dialogs/FolderPickerDialog'
 import { useApp } from '../state/store'
 
 type Props = {
@@ -55,6 +56,7 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [homeDir, setHomeDir] = useState('')
+  const [pickerTarget, setPickerTarget] = useState<'new' | 'local' | null>(null)
 
   useEffect(() => {
     if (!open || !api || homeDir) return
@@ -184,12 +186,21 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
               <Label htmlFor="project-dir">
                 Working folder (optional)
               </Label>
-              <Input
-                id="project-dir"
-                value={workingDir}
-                placeholder={defaultWorkingDir}
-                onChange={(event) => setWorkingDir(event.target.value)}
-              />
+              <div className="flex gap-2">
+                <Input
+                  id="project-dir"
+                  value={workingDir}
+                  placeholder={defaultWorkingDir}
+                  onChange={(event) => setWorkingDir(event.target.value)}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setPickerTarget('new')}
+                >
+                  Browse
+                </Button>
+              </div>
               <p className="text-xs text-muted-foreground">
                 Leave empty to use {defaultWorkingDir}
               </p>
@@ -229,7 +240,7 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
                 <Button
                   type="button"
                   variant="outline"
-                  onClick={() => void browse()}
+                  onClick={() => setPickerTarget('local')}
                 >
                   Browse
                 </Button>
@@ -337,6 +348,18 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
           </Button>
         </DialogFooter>
       </DialogContent>
+      <FolderPickerDialog
+        open={pickerTarget !== null}
+        onOpenChange={(next) => {
+          if (!next) setPickerTarget(null)
+        }}
+        initialPath={pickerTarget === 'local' ? localPath : workingDir}
+        title={pickerTarget === 'local' ? 'Open project folder' : 'Select working folder'}
+        onSelect={(selectedDir) => {
+          if (pickerTarget === 'local') setLocalPath(selectedDir)
+          else setWorkingDir(selectedDir)
+        }}
+      />
     </Dialog>
   )
 }
