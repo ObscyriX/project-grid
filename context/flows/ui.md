@@ -125,7 +125,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 22. **Docked right-side panel (Project Chat & Tasks)** — `ui/src/shell/MainChatDrawer.tsx`, `ui/src/shell/ProjectChatPanel.tsx`
     - Model: mai-code-2
-    - Does: a collapsible, resizable VS Code-style panel docked on the right side of the canvas. When collapsed, the slim right rail shows two clickable icons: `Chat` on top and `Tasks` below it (with an active count badge). When open, header tabs switch between the project's multi-thread **Project Chat** (see [project-chats](./project-chats.md), replacing docked `Main`) and `TasksContent` (step 20). Open state, active tab, and width are remembered in `localStorage` (`aic.mainDrawerOpen`, `aic.mainDrawerTab`, `aic.mainDrawerWidth`).
+    - Does: a collapsible, resizable VS Code-style panel docked on the right side of the canvas. When collapsed, the slim right rail shows two clickable icons: `Chat` on top and `Tasks` below it (with an active count badge). When open, header tabs switch between the project's multi-thread **Project Chat** (see [project-chats](./project-chats.md), replacing docked `Main`) and `TasksContent` (step 20). `ProjectChatPanel` stays mounted and hidden via CSS when collapsed or when the `Tasks` tab is active, so an in-flight reply stream is not lost when toggling the panel. Open state, active tab, and width are remembered in `localStorage` (`aic.mainDrawerOpen`, `aic.mainDrawerTab`, `aic.mainDrawerWidth`).
 
 ## Tests
 

@@ -109,103 +109,107 @@ export function MainChatDrawer() {
     window.addEventListener('pointerup', onUp)
   }
 
-  if (!open) {
-    return (
-      <aside className="flex w-10 shrink-0 flex-col items-center gap-2 border-l bg-card py-2">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Open User Chat"
-              onClick={() => openTab('chat')}
-            >
-              <MessageSquare className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="left">User Chat</TooltipContent>
-        </Tooltip>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Open tasks"
-              onClick={() => openTab('tasks')}
-            >
-              <ListTodo className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="left">Tasks &amp; plans</TooltipContent>
-        </Tooltip>
-        {activeTaskCount > 0 && (
-          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-            {activeTaskCount}
-          </Badge>
-        )}
-      </aside>
-    )
-  }
-
   return (
-    <aside
-      style={{ width }}
-      className="relative flex h-full min-h-0 shrink-0 flex-col border-l bg-card"
-    >
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize right panel"
-        onPointerDown={startResize}
-        className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-primary/20"
-      />
-      <div className="flex items-center justify-between gap-2 border-b px-2 py-1.5">
-        <div className="flex min-w-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setTab('chat')}
-            className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium ${
-              tab === 'chat'
-                ? 'bg-muted text-foreground'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <MessageSquare className="size-3.5" />
-            <span>User Chat</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('tasks')}
-            className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium ${
-              tab === 'tasks'
-                ? 'bg-muted text-foreground'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <ListTodo className="size-3.5" />
-            <span>Tasks</span>
-            {activeTaskCount > 0 && (
-              <Badge variant="secondary" className="px-1 py-0 text-[10px]">
-                {activeTaskCount}
-              </Badge>
-            )}
-          </button>
-        </div>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Collapse right panel"
-              onClick={() => setOpen(false)}
+    <>
+      {!open && (
+        <aside className="flex w-10 shrink-0 flex-col items-center gap-2 border-l bg-card py-2">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Open User Chat"
+                onClick={() => openTab('chat')}
+              >
+                <MessageSquare className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="left">User Chat</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Open tasks"
+                onClick={() => openTab('tasks')}
+              >
+                <ListTodo className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="left">Tasks &amp; plans</TooltipContent>
+          </Tooltip>
+          {activeTaskCount > 0 && (
+            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+              {activeTaskCount}
+            </Badge>
+          )}
+        </aside>
+      )}
+      <aside
+        style={{ width }}
+        className={`relative h-full min-h-0 shrink-0 flex-col border-l bg-card ${
+          open ? 'flex' : 'hidden'
+        }`}
+      >
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize right panel"
+          onPointerDown={startResize}
+          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-primary/20"
+        />
+        <div className="flex items-center justify-between gap-2 border-b px-2 py-1.5">
+          <div className="flex min-w-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setTab('chat')}
+              className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium ${
+                tab === 'chat'
+                  ? 'bg-muted text-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
             >
-              <PanelRightClose className="size-4" />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>Collapse</TooltipContent>
-        </Tooltip>
-      </div>
-      {tab === 'chat' ? <ProjectChatPanel /> : <TasksContent />}
-    </aside>
+              <MessageSquare className="size-3.5" />
+              <span>User Chat</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('tasks')}
+              className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium ${
+                tab === 'tasks'
+                  ? 'bg-muted text-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <ListTodo className="size-3.5" />
+              <span>Tasks</span>
+              {activeTaskCount > 0 && (
+                <Badge variant="secondary" className="px-1 py-0 text-[10px]">
+                  {activeTaskCount}
+                </Badge>
+              )}
+            </button>
+          </div>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Collapse right panel"
+                onClick={() => setOpen(false)}
+              >
+                <PanelRightClose className="size-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Collapse</TooltipContent>
+          </Tooltip>
+        </div>
+        <div className={tab === 'chat' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          <ProjectChatPanel />
+        </div>
+        {tab === 'tasks' && <TasksContent />}
+      </aside>
+    </>
   )
 }
