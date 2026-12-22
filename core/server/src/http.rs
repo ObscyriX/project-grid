@@ -361,7 +361,12 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route("/api/projects/{p}/resources/{*path}", get(project_resource))
         .route("/api/projects/{p}/media", get(list_project_media))
         .route("/api/projects/{p}/media-dir", put(set_project_media_dir))
-        .route("/api/projects/{p}/media/file", get(stream_project_media_file))
+        .route(
+            "/api/projects/{p}/media/file",
+            get(stream_project_media_file)
+                .post(write_project_media_file)
+                .delete(delete_project_media_file),
+        )
         .route(
             "/api/projects/{p}/cards/{c}/attachments",
             post(upload_card_attachment),
@@ -2098,11 +2103,13 @@ fn resource_mime(path: &Path) -> &'static str {
         Some("mp4") => "video/mp4",
         Some("webm") => "video/webm",
         Some("pdf") => "application/pdf",
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
         Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         Some("xls") => "application/vnd.ms-excel",
         Some("csv") => "text/csv; charset=utf-8",
-        Some("txt") | Some("md") => "text/plain; charset=utf-8",
-        Some("json") => "application/json",
+        Some("txt") | Some("md") | Some("log") => "text/plain; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
@@ -2118,6 +2125,8 @@ fn media_kind(path: &Path) -> Option<&'static str> {
         Some("mp3" | "wav" | "ogg" | "m4a" | "flac") => Some("audio"),
         Some("mp4" | "webm" | "mov" | "mkv") => Some("video"),
         Some("pdf") => Some("pdf"),
+        Some("html" | "htm") => Some("html"),
+        Some("md" | "txt" | "json" | "csv" | "log" | "xml") => Some("text"),
         _ => None,
     }
 }
@@ -2276,6 +2285,103 @@ async fn stream_project_media_file(
         bytes,
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+struct WriteMediaBody {
+    name: String,
+    content: String,
+    dir: Option<String>,
+}
+
+async fn write_project_media_file(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Json(body): Json<WriteMediaBody>,
+) -> Result<Json<Value>, Response> {
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let safe_name = Path::new(&body.name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid file name"))?;
+    let target_dir = body
+        .dir
+        .map(PathBuf::from)
+        .or_else(|| project.media_dir.clone())
+        .or_else(|| project.working_dir.clone())
+        .unwrap_or_else(|| {
+            state
+                .runtime
+                .store()
+                .root()
+                .join("projects")
+                .join(&project.id)
+                .join("work")
+        });
+    if media_kind(Path::new(safe_name)).is_none() {
+        return Err(error(StatusCode::BAD_REQUEST, "unsupported media file type"));
+    }
+    tokio::fs::create_dir_all(&target_dir)
+        .await
+        .map_err(|err| io_response(err, &target_dir))?;
+    let dest = target_dir.join(safe_name);
+    tokio::fs::write(&dest, body.content.as_bytes())
+        .await
+        .map_err(|err| io_response(err, &dest))?;
+    Ok(Json(json!({
+        "name": safe_name,
+        "path": dest.to_string_lossy(),
+        "kind": media_kind(&dest),
+        "size_bytes": body.content.len(),
+    })))
+}
+
+async fn delete_project_media_file(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Query(query): Query<MediaFileQuery>,
+) -> Result<StatusCode, Response> {
+    let project = state
+        .runtime
+        .store()
+        .load_project(&project_id)
+        .map_err(map_store)?;
+    let path = PathBuf::from(&query.path);
+    if media_kind(&path).is_none() {
+        return Err(error(StatusCode::BAD_REQUEST, "unsupported media file type"));
+    }
+    let allowed_roots: Vec<PathBuf> = [
+        project.media_dir.clone(),
+        project.working_dir.clone(),
+        Some(
+            state
+                .runtime
+                .store()
+                .root()
+                .join("projects")
+                .join(&project.id)
+                .join("work"),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|p| std::fs::canonicalize(p).ok())
+    .collect();
+    let canonical = std::fs::canonicalize(&path).map_err(|err| io_response(err, &path))?;
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "media file is outside allowed project folders",
+        ));
+    }
+    tokio::fs::remove_file(&canonical)
+        .await
+        .map_err(|err| io_response(err, &canonical))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

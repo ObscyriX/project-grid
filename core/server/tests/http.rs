@@ -2081,20 +2081,26 @@ async fn media_listing_streaming_and_card_attachments_over_http() {
     std::fs::create_dir_all(&work_dir).unwrap();
     std::fs::write(work_dir.join("photo.png"), [137u8, 80, 78, 71]).unwrap();
     std::fs::write(work_dir.join("report.pdf"), b"%PDF-1.4").unwrap();
-    std::fs::write(work_dir.join("ignore.txt"), b"not media").unwrap();
+    std::fs::write(work_dir.join("page.html"), b"<h1>Hi</h1>").unwrap();
+    std::fs::write(work_dir.join("notes.txt"), b"hello text").unwrap();
+    std::fs::write(work_dir.join("ignore.bin"), b"not media").unwrap();
 
-    // List media filters to images, audio, video and PDFs.
+    // List media filters to images, audio, video, PDFs, HTML and text files.
     let (status, listing) = s.get("/api/projects/demo/media").await;
     assert_eq!(status, 200);
     let items = listing["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    assert_eq!(items[0]["name"], "photo.png");
-    assert_eq!(items[0]["kind"], "image");
-    assert_eq!(items[1]["name"], "report.pdf");
-    assert_eq!(items[1]["kind"], "pdf");
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["name"], "notes.txt");
+    assert_eq!(items[0]["kind"], "text");
+    assert_eq!(items[1]["name"], "page.html");
+    assert_eq!(items[1]["kind"], "html");
+    assert_eq!(items[2]["name"], "photo.png");
+    assert_eq!(items[2]["kind"], "image");
+    assert_eq!(items[3]["name"], "report.pdf");
+    assert_eq!(items[3]["kind"], "pdf");
 
     // Stream valid media file and reject unsupported file type.
-    let photo_path = items[0]["path"].as_str().unwrap();
+    let photo_path = items[2]["path"].as_str().unwrap();
     let resp = s
         .client
         .get(format!("{}/api/projects/demo/media/file", s.base))
@@ -2116,11 +2122,30 @@ async fn media_listing_streaming_and_card_attachments_over_http() {
         .client
         .get(format!("{}/api/projects/demo/media/file", s.base))
         .bearer_auth(&s._handle.token)
-        .query(&[("path", work_dir.join("ignore.txt").to_string_lossy().as_ref())])
+        .query(&[("path", work_dir.join("ignore.bin").to_string_lossy().as_ref())])
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status().as_u16(), 400);
+
+    // Add and remove a media HTML file via the API.
+    let (status, created) = s
+        .post(
+            "/api/projects/demo/media/file",
+            json!({"name": "demo.html", "content": "<p>ok</p>"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let created_path = created["path"].as_str().unwrap();
+    let del_resp = s
+        .client
+        .delete(format!("{}/api/projects/demo/media/file", s.base))
+        .bearer_auth(&s._handle.token)
+        .query(&[("path", created_path)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status().as_u16(), 204);
 
     // Upload attachment (base64 of "a,b\n1,2").
     let (status, att) = s

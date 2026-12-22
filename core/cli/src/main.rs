@@ -80,6 +80,9 @@ Commands:\n\
   aic read ... --limit N             Cap returned events (default: 50)\n\
   aic read ... --raw                 Do not truncate large tool outputs\n\
   aic media <project> [--set DIR]    Show or set the Media Viewer folder and list files\n\
+  aic media <project> add <name> <file>\n\
+                                     Write a media/HTML/text file into the Media Viewer folder\n\
+  aic media <project> rm <path>      Remove a file from the Media Viewer folder\n\
   aic card-add <project> <name> [--parent ID] [--model M]\n\
                                      Create a new card in the project\n\
   aic prompt-set <project> <card> <text>\n\
@@ -301,8 +304,13 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
             }
         }
         "media" => {
-            if args.len() != 2 {
-                return Err(AppError::usage("aic media <project> [--set DIR]"));
+            let valid = args.len() == 2
+                || (args.len() == 5 && args[2] == "add")
+                || (args.len() == 4 && args[2] == "rm");
+            if !valid {
+                return Err(AppError::usage(
+                    "aic media <project> [--set DIR] | add <name> <file> | rm <path>",
+                ));
             }
         }
         "wait" => {
@@ -957,6 +965,40 @@ fn command_media(
     project_id: &str,
 ) -> Result<(), AppError> {
     let encoded = url_path_component(project_id);
+    if parsed.args.get(2).map(String::as_str) == Some("add") {
+        let name = &parsed.args[3];
+        let file_path = &parsed.args[4];
+        let content = std::fs::read_to_string(file_path).map_err(|err| {
+            AppError::connection(format!("could not read '{file_path}': {err}"))
+        })?;
+        let endpoint = format!(
+            "{}/api/projects/{}/media/file",
+            url.trim_end_matches('/'),
+            encoded
+        );
+        let body = json!({ "name": name, "content": content });
+        let saved = http_json("POST", &endpoint, token, Some(&body))?;
+        if parsed.json {
+            print_json(&saved);
+            println!();
+        } else {
+            let path = saved.get("path").and_then(Value::as_str).unwrap_or("-");
+            println!("added: {path}");
+        }
+        return Ok(());
+    }
+    if parsed.args.get(2).map(String::as_str) == Some("rm") {
+        let target_path = &parsed.args[3];
+        let endpoint = format!(
+            "{}/api/projects/{}/media/file?path={}",
+            url.trim_end_matches('/'),
+            encoded,
+            url_path_component(target_path)
+        );
+        let _ = http_json("DELETE", &endpoint, token, None)?;
+        println!("removed: {target_path}");
+        return Ok(());
+    }
     if let Some(dir) = &parsed.set_dir {
         let endpoint = format!("{}/api/projects/{}/media-dir", url.trim_end_matches('/'), encoded);
         let body = json!({ "dir": dir });

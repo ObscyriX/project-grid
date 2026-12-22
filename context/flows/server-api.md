@@ -41,9 +41,11 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `GET /api/projects/{p}/memory` | Returns shared project `memory.md` (`{"text"}`). |
 | `POST /api/projects/{p}/memory/promote` | Body `{"text","target":"project"|"card","card"?}`. Appends curated snippet to shared memory or card notes. |
 | `GET /api/projects/{p}/resources/{id}` | Streams image/audio/video artifact with safe path validation (see [resources](./resources.md)). |
-| `GET /api/projects/{p}/media[?dir=PATH]` | Lists image, audio, video and PDF files in `dir` (defaults to saved `media_dir`, else `working_dir`/`work/`). |
+| `GET /api/projects/{p}/media[?dir=PATH]` | Lists image, audio, video, PDF, HTML (`html`, `htm`), and text (`md`, `txt`, `json`, `csv`, `log`, `xml`) files in `dir` (defaults to saved `media_dir`, else `working_dir`/`work/`). |
 | `PUT /api/projects/{p}/media-dir` | Body `{"dir": "PATH"|null}`. Saves the project's Media Viewer folder path in `project.json` so CLI, AI cards, and UI stay in sync. |
 | `GET /api/projects/{p}/media/file?path=PATH` | Streams a media file with proper MIME type (rejects unsupported extensions with 400). |
+| `POST /api/projects/{p}/media/file` | Body `{"name", "content", "dir"?}`. Writes a supported media/HTML/text file into the project's media folder so AI cards and tools can publish outputs directly. |
+| `DELETE /api/projects/{p}/media/file?path=PATH` | Deletes a media file inside the project's allowed folders (204). |
 | `POST /api/projects/{p}/cards/{c}/attachments` | Body `{"name", "content_base64"}`. Saves uploaded file (up to 20 MB) into `work/attachments/` and returns `{name, path, mime, size_bytes}`. |
 | `GET /api/templates`, `POST /api/templates` | Lists or saves reusable `Main + workers + prompts + dependency edges` workflow templates. |
 | `POST /api/projects/{p}/clone-template` | Imports a project from an existing project *without* chat/context history (keeps workers, refined prompts, and flow graph). |

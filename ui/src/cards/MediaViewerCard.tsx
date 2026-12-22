@@ -2,14 +2,18 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   FileAudio,
+  FileCode,
   FileImage,
   FileText,
   FileVideo,
   FolderOpen,
   Maximize2,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -35,6 +39,7 @@ function kindIcon(kind: MediaItem['kind']) {
   if (kind === 'image') return FileImage
   if (kind === 'audio') return FileAudio
   if (kind === 'video') return FileVideo
+  if (kind === 'html') return FileCode
   return FileText
 }
 
@@ -59,6 +64,8 @@ export function MediaViewerCard() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
+  const [textPreview, setTextPreview] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState(false)
 
   const load = useCallback(
     async (requestedDir?: string) => {
@@ -95,6 +102,44 @@ export function MediaViewerCard() {
 
   const selected = items[selectedIndex] ?? null
   const mediaUrl = selected ? api.mediaFileUrl(projectId, selected.path) : null
+
+  useEffect(() => {
+    if (!open || !selected || selected.kind !== 'text' || !mediaUrl) {
+      setTextPreview(null)
+      return
+    }
+    let cancelled = false
+    setTextPreview('Loading…')
+    fetch(mediaUrl)
+      .then((res) => (res.ok ? res.text() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((text) => {
+        if (!cancelled) setTextPreview(text)
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setTextPreview(
+            caught instanceof Error ? `Failed to load file: ${caught.message}` : 'Failed to load file',
+          )
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, selected, mediaUrl])
+
+  const removeSelected = async () => {
+    if (!api || !projectId || !selected) return
+    setDeleting(true)
+    try {
+      await api.deleteMediaFile(projectId, selected.path)
+      toast.success(`Removed ${selected.name}`)
+      await load()
+    } catch (caught) {
+      toast.error(caught instanceof Error ? caught.message : 'Could not remove file')
+    } finally {
+      setDeleting(false)
+    }
+  }
 
   const openItem = (index: number) => {
     setSelectedIndex(index)
@@ -259,6 +304,25 @@ export function MediaViewerCard() {
                       <Button
                         size="xs"
                         variant="outline"
+                        asChild
+                      >
+                        <a href={mediaUrl} target="_blank" rel="noopener noreferrer">
+                          <ExternalLink className="size-3.5" />
+                          Open
+                        </a>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={deleting}
+                        onClick={() => void removeSelected()}
+                        title="Delete file"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
                         disabled={selectedIndex <= 0}
                         onClick={() => setSelectedIndex((i) => Math.max(0, i - 1))}
                       >
@@ -304,6 +368,19 @@ export function MediaViewerCard() {
                         title={selected.name}
                         className="h-full w-full rounded border bg-white"
                       />
+                    )}
+                    {selected.kind === 'html' && (
+                      <iframe
+                        src={mediaUrl}
+                        sandbox="allow-scripts"
+                        title={selected.name}
+                        className="h-full w-full rounded border bg-white"
+                      />
+                    )}
+                    {selected.kind === 'text' && (
+                      <pre className="h-full w-full overflow-auto whitespace-pre-wrap break-words rounded border bg-background p-3 font-mono text-xs text-foreground">
+                        {textPreview ?? ''}
+                      </pre>
                     )}
                   </div>
                 </>

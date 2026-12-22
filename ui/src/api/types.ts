@@ -235,7 +235,7 @@ export type ApprovalDecisionBody =
   | { decision: 'allow_similar' }
   | { decision: 'reject'; reason?: string }
 
-export type MediaKind = 'image' | 'audio' | 'video' | 'pdf'
+export type MediaKind = 'image' | 'audio' | 'video' | 'pdf' | 'html' | 'text'
 
 export interface MediaItem {
   name: string

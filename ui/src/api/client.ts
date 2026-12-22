@@ -72,6 +72,8 @@ export interface Api {
   setMediaDir(project: string, dir: string | null): Promise<string | null>
   /** Authenticated URL for streaming a media file into <img>, <audio>, <video> or <iframe>. */
   mediaFileUrl(project: string, path: string): string
+  /** Deletes a media file inside the project's allowed folders. */
+  deleteMediaFile(project: string, path: string): Promise<void>
   /** Uploads a base64-encoded attachment into the project's `work/attachments/` folder. */
   uploadAttachment(project: string, card: string, name: string, contentBase64: string): Promise<AttachmentInfo>
   /** Project-scoped multi-thread assistant chats (VS Code style, separate from canvas cards). */
@@ -271,6 +273,11 @@ export function createApi(_options: ApiOptions): Api {
       ),
     mediaFileUrl: (project, filePath) =>
       `${httpBase()}/api/projects/${part(project)}/media/file?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(_options.token)}`,
+    deleteMediaFile: (project, filePath) =>
+      send<void>(
+        `/api/projects/${part(project)}/media/file?path=${encodeURIComponent(filePath)}`,
+        'DELETE',
+      ),
     uploadAttachment: (project, card, name, contentBase64) =>
       send<AttachmentInfo>(`${cardPath(project, card)}/attachments`, 'POST', {
         name,
