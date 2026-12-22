@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { BookOpen, Copy, GitBranch, LayoutGrid, Loader2, Maximize2, MessageSquareOff, Plus, RotateCcw, FolderOpen } from 'lucide-react'
+import { BookOpen, Copy, GitBranch, LayoutGrid, Loader2, Maximize2, MessageSquareOff, Plus, RefreshCw, RotateCcw, FolderOpen } from 'lucide-react'
 import { toast } from 'sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -49,6 +49,7 @@ export function Board({ onNewProject, onGit }: Props) {
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [resetChatsOpen, setResetChatsOpen] = useState(false)
   const [resetBusy, setResetBusy] = useState(false)
+  const [refreshBusy, setRefreshBusy] = useState(false)
   const [showMedia, setShowMedia] = useState(() => {
     try {
       return localStorage.getItem('grid.mediaViewerOpen') === 'true'
@@ -271,6 +272,26 @@ export function Board({ onNewProject, onGit }: Props) {
           >
             <FolderOpen />
             Media
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={refreshBusy}
+            onClick={() => {
+              setRefreshBusy(true)
+              void Promise.all([
+                useApp.getState().refreshProjects(),
+                useApp.getState().refreshDetail(),
+              ])
+                .catch((caught) => {
+                  toast.error(caught instanceof Error ? caught.message : 'Could not refresh cards')
+                })
+                .finally(() => setRefreshBusy(false))
+            }}
+            title="Refresh cards and project status"
+          >
+            <RefreshCw className={refreshBusy ? 'animate-spin' : undefined} />
+            Refresh
           </Button>
           <Button
             variant="outline"
