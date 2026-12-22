@@ -110,7 +110,6 @@ export const useApp = create<AppState>()((set, get) => {
     if (!status) return events
     return {
       ...events,
-      seq: Math.max(events.seq, status.last_seq),
       state: status.state,
       detail: status.detail,
       running: status.state === 'running',
@@ -445,20 +444,23 @@ export const useApp = create<AppState>()((set, get) => {
       fullLoadedCards.add(key)
       void api
         .events(projectId, card, 0, true)
-        .then((events) => {
+        .then(async (events) => {
+          let view = applyEvents(emptyCardView(), events)
+          const latestBeforeTail = get()
+          if (latestBeforeTail.openId !== projectId) return
+          const current = latestBeforeTail.views[card]
+          if (current && current.seq > view.seq) {
+            const tail = await api.events(projectId, card, view.seq, true)
+            view = applyEvents(view, tail)
+          }
           const latest = get()
           if (latest.openId !== projectId) return
           const status = latest.detail?.status[card]
-          let view = statusView(status, applyEvents(emptyCardView(), events))
-          const current = latest.views[card]
-          if (current && current.seq > view.seq) {
-            // Preserve live events that arrived after the snapshot started.
-            view = current
-          }
+          const next = statusView(status, view)
           set({
             views: {
               ...latest.views,
-              [card]: view,
+              [card]: next,
             },
           })
         })
