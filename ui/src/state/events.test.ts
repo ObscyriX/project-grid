@@ -108,6 +108,30 @@ describe('applyEvent', () => {
       { type: 'run_settled', aborted: true },
     ])
     expect(aborted.items[0]).toMatchObject({ kind: 'thinking', text: 'still thinking', streaming: false })
+
+    // Separate thinking blocks around a tool call stay separate items.
+    const split = fold([
+      { type: 'run_started' },
+      { type: 'thinking_delta', text: 'Think 1' },
+      { type: 'tool_started', call_id: 'c1', name: 'bash', args: { command: 'ls' } },
+      { type: 'tool_finished', call_id: 'c1', is_error: false, text: 'ok', duration_ms: 5 },
+      { type: 'thinking_delta', text: 'Think 2' },
+      { type: 'run_settled', aborted: false },
+    ])
+    expect(shape(split.items)).toEqual(['thinking:Think 1', 'tool:bash:done', 'thinking:Think 2'])
+
+    // Normal run_settled closes any streaming assistant item so the next run starts fresh.
+    const twoRuns = fold([
+      { type: 'run_started' },
+      { type: 'text_delta', text: 'First reply' },
+      { type: 'run_settled', aborted: false },
+      { type: 'run_started' },
+      { type: 'text_delta', text: 'Second reply' },
+      { type: 'run_settled', aborted: false },
+    ])
+    expect(shape(twoRuns.items)).toEqual(['assistant:First reply', 'assistant:Second reply'])
+    expect(twoRuns.items[0]).toMatchObject({ streaming: false })
+    expect(twoRuns.items[1]).toMatchObject({ streaming: false })
   })
 
   it('follows a tool call from start to finish', () => {

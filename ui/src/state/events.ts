@@ -160,23 +160,12 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
         stream_chars: next.stream_chars + event.text.length,
       }
       closeStreamingThinking()
-      let index = -1
-      for (let i = next.items.length - 1; i >= 0; i -= 1) {
-        const item = next.items[i]
-        if (item.kind === 'assistant' && item.streaming) {
-          index = i
-          break
-        }
-      }
-      if (index >= 0) {
-        const item = next.items[index]
-        if (item.kind === 'assistant') {
-          next.items = next.items.map((current, i) =>
-            i === index && current.kind === 'assistant'
-              ? { ...item, text: item.text + event.text }
-              : current,
-          )
-        }
+      const last = next.items[next.items.length - 1]
+      if (last && last.kind === 'assistant' && last.streaming) {
+        next.items = [
+          ...next.items.slice(0, -1),
+          { ...last, text: last.text + event.text },
+        ]
       } else {
         next.items = [
           ...next.items,
@@ -195,20 +184,12 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
     case 'assistant_message': {
       next = { ...next, waiting: false }
       closeStreamingThinking()
-      let index = -1
-      for (let i = next.items.length - 1; i >= 0; i -= 1) {
-        const item = next.items[i]
-        if (item.kind === 'assistant' && item.streaming) {
-          index = i
-          break
-        }
-      }
-      if (index >= 0) {
-        next.items = next.items.map((item, i) =>
-          i === index && item.kind === 'assistant'
-            ? { ...item, text: event.text, streaming: false }
-            : item,
-        )
+      const last = next.items[next.items.length - 1]
+      if (last && last.kind === 'assistant' && last.streaming) {
+        next.items = [
+          ...next.items.slice(0, -1),
+          { ...last, text: event.text, streaming: false },
+        ]
       } else {
         next.items = [
           ...next.items,
@@ -314,12 +295,14 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
     case 'run_settled':
       next = { ...next, running: false, waiting: false, run_started_ms: null }
       closeStreamingThinking()
+      next.items = next.items.map((item) => {
+        if (item.kind === 'assistant' && item.streaming) return { ...item, streaming: false }
+        if (event.aborted && item.kind === 'tool' && item.status === 'running') {
+          return { ...item, status: 'error' }
+        }
+        return item
+      })
       if (event.aborted) {
-        next.items = next.items.map((item) => {
-          if (item.kind === 'assistant' && item.streaming) return { ...item, streaming: false }
-          if (item.kind === 'tool' && item.status === 'running') return { ...item, status: 'error' }
-          return item
-        })
         next.items = [
           ...next.items,
           { kind: 'notice', id: `notice-${seq}`, at_ms: _stored.at_ms, text: 'Run aborted', level: 'info' },
@@ -345,23 +328,12 @@ export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
         stream_last_ms: _stored.at_ms,
         stream_chars: next.stream_chars + event.text.length,
       }
-      let index = -1
-      for (let i = next.items.length - 1; i >= 0; i -= 1) {
-        const item = next.items[i]
-        if (item.kind === 'thinking' && item.streaming) {
-          index = i
-          break
-        }
-      }
-      if (index >= 0) {
-        const item = next.items[index]
-        if (item.kind === 'thinking') {
-          next.items = next.items.map((current, i) =>
-            i === index && current.kind === 'thinking'
-              ? { ...item, text: item.text + event.text }
-              : current,
-          )
-        }
+      const last = next.items[next.items.length - 1]
+      if (last && last.kind === 'thinking' && last.streaming) {
+        next.items = [
+          ...next.items.slice(0, -1),
+          { ...last, text: last.text + event.text },
+        ]
       } else {
         next.items = [
           ...next.items,

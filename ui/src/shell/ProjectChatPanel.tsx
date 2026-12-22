@@ -436,7 +436,12 @@ export function ProjectChatPanel() {
   const bottomRef = useRef<HTMLDivElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
+  const activeChatIdRef = useRef<string | null>(null)
   const chatThinking = activeChat?.thinking ?? null
+
+  useEffect(() => {
+    activeChatIdRef.current = activeChat?.id ?? null
+  }, [activeChat?.id])
 
   useEffect(() => {
     if (chatThinking && chatThinking !== 'off') {
@@ -710,7 +715,9 @@ export function ProjectChatPanel() {
         const msgKey = `${lastMsg.at_ms}-${updated.messages.length - 1}`
         setMessageSpeeds((current) => ({ ...current, [msgKey]: { rate, elapsedMs } }))
       }
-      setActiveChat(updated)
+      if (activeChatIdRef.current === target.id) {
+        setActiveChat(updated)
+      }
       await useApp.getState().refreshDetail()
       const list = await api.projectChats(projectId)
       if (sendSeqRef.current !== reqId) return
