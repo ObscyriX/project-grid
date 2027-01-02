@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -26,11 +27,14 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 import type { MediaItem } from '../api/types'
 import { FolderPickerDialog } from '../dialogs/FolderPickerDialog'
@@ -50,6 +54,11 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`
 }
 
+function pathLabel(path: string): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean)
+  return parts.at(-1) ?? 'Media'
+}
+
 /**
  * Canvas Media Viewer/Player card with a compact view (selected folder path +
  * scrollable file list) and a spacious modal viewer/player (images, audio,
@@ -66,7 +75,10 @@ export function MediaViewerCard() {
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
   const [textPreview, setTextPreview] = useState<string | null>(null)
+  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [previewAttempt, setPreviewAttempt] = useState(0)
   const [deleting, setDeleting] = useState(false)
+  const [deleteConfirm, setDeleteConfirm] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
 
   const load = useCallback(
@@ -84,7 +96,6 @@ export function MediaViewerCard() {
           await api.setMediaDir(projectId, res.dir)
         }
       } catch (caught) {
-        setItems([])
         setError(caught instanceof Error ? caught.message : 'Could not read folder')
       } finally {
         setLoading(false)
@@ -97,21 +108,24 @@ export function MediaViewerCard() {
 
   useEffect(() => {
     if (!projectId) return
-    void load()
+    queueMicrotask(() => void load())
   }, [load, projectId, projectMediaDir])
 
-  if (!projectId || !api) return null
-
   const selected = items[selectedIndex] ?? null
-  const mediaUrl = selected ? api.mediaFileUrl(projectId, selected.path) : null
+  const mediaUrl =
+    selected && api && projectId
+      ? api.mediaFileUrl(projectId, selected.path)
+      : null
+  const folderLabel = activeDir ? pathLabel(activeDir) : 'Media'
+  const viewerLabel = selected?.name || folderLabel
 
   useEffect(() => {
     if (!open || !selected || selected.kind !== 'text' || !mediaUrl) {
-      setTextPreview(null)
+      queueMicrotask(() => setTextPreview(null))
       return
     }
     let cancelled = false
-    setTextPreview('Loading…')
+    queueMicrotask(() => setTextPreview('Loading…'))
     fetch(mediaUrl)
       .then((res) => (res.ok ? res.text() : Promise.reject(new Error(`HTTP ${res.status}`))))
       .then((text) => {
@@ -119,15 +133,22 @@ export function MediaViewerCard() {
       })
       .catch((caught) => {
         if (!cancelled) {
-          setTextPreview(
-            caught instanceof Error ? `Failed to load file: ${caught.message}` : 'Failed to load file',
+          setTextPreview(null)
+          setPreviewError(
+            caught instanceof Error ? `Could not preview file: ${caught.message}` : 'Could not preview file',
           )
         }
       })
     return () => {
       cancelled = true
     }
-  }, [open, selected, mediaUrl])
+  }, [open, selected, mediaUrl, previewAttempt])
+
+  useEffect(() => {
+    queueMicrotask(() => setPreviewError(null))
+  }, [selected?.path, previewAttempt])
+
+  if (!projectId || !api) return null
 
   const removeSelected = async () => {
     if (!api || !projectId || !selected) return
@@ -135,6 +156,7 @@ export function MediaViewerCard() {
     try {
       await api.deleteMediaFile(projectId, selected.path)
       toast.success(`Removed ${selected.name}`)
+      setDeleteConfirm(false)
       await load()
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : 'Could not remove file')
@@ -155,20 +177,25 @@ export function MediaViewerCard() {
           <CardTitle className="flex items-center justify-between gap-2 text-sm">
             <span className="flex min-w-0 items-center gap-1.5">
               <FolderOpen className="size-4 shrink-0 text-primary" />
-              <span className="truncate">Media Viewer</span>
+              <span className="truncate">{folderLabel}</span>
             </span>
             <div className="flex shrink-0 items-center gap-1">
               <Badge variant="outline" className="text-[10px]">
                 {items.length}
               </Badge>
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label="Open media viewer modal"
-                onClick={() => setOpen(true)}
-              >
-                <Maximize2 className="size-3.5" />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    aria-label={`Open ${folderLabel}`}
+                    onClick={() => setOpen(true)}
+                  >
+                    <Maximize2 className="size-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Open media viewer</TooltipContent>
+              </Tooltip>
             </div>
           </CardTitle>
         </CardHeader>
@@ -180,33 +207,63 @@ export function MediaViewerCard() {
               void load(dirInput)
             }}
           >
+            <Label htmlFor="media-folder-path" className="sr-only">
+              Folder path
+            </Label>
             <Input
+              id="media-folder-path"
+              aria-label="Folder path"
               value={dirInput}
               onChange={(event) => setDirInput(event.target.value)}
               placeholder="Folder path…"
               className="h-7 font-mono text-[11px]"
             />
-            <Button
-              size="icon-xs"
-              variant="outline"
-              type="button"
-              disabled={loading}
-              onClick={() => setPickerOpen(true)}
-              title="Browse folder"
-            >
-              <FolderOpen className="size-3" />
-            </Button>
-            <Button size="icon-xs" variant="outline" type="submit" disabled={loading}>
-              <RefreshCw className={`size-3 ${loading ? 'animate-spin' : ''}`} />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-xs"
+                  variant="outline"
+                  type="button"
+                  disabled={loading}
+                  aria-label="Browse folder"
+                  onClick={() => setPickerOpen(true)}
+                >
+                  <FolderOpen className="size-3" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Browse folder</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-xs"
+                  variant="outline"
+                  type="submit"
+                  disabled={loading}
+                  aria-label="Load folder"
+                >
+                  <RefreshCw className={`size-3 ${loading ? 'animate-spin' : ''}`} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Load folder</TooltipContent>
+            </Tooltip>
           </form>
 
-          {error && <p className="text-xs text-destructive">{error}</p>}
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription className="space-y-2">
+                <p>{error}</p>
+                <Button size="xs" variant="outline" onClick={() => void load(dirInput)}>
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
 
           <ScrollArea className="max-h-28 min-h-0 flex-1 rounded border bg-muted/20 p-1">
             {items.length === 0 ? (
               <p className="p-2 text-center text-xs text-muted-foreground">
-                No media, HTML, or text files found.
+                No supported files in this folder.
               </p>
             ) : (
               <div className="space-y-0.5">
@@ -240,15 +297,17 @@ export function MediaViewerCard() {
           <DialogHeader className="shrink-0 border-b pb-3 pr-8">
             <DialogTitle className="flex items-center gap-2">
               <FolderOpen className="size-4 text-primary" />
-              Media Viewer
+              <span className="truncate">{viewerLabel}</span>
               {selected && (
                 <Badge variant="outline" className="ml-1 text-[10px]">
                   {selected.kind}
                 </Badge>
               )}
             </DialogTitle>
-            <DialogDescription className="truncate font-mono text-xs">
-              {activeDir || 'Select a folder path containing images, audio, video or PDFs.'}
+            <DialogDescription className="truncate text-xs">
+              {selected
+                ? `Previewing ${selected.name} from ${folderLabel}`
+                : `Media in ${folderLabel}`}
             </DialogDescription>
             <form
               className="mt-1 flex gap-2"
@@ -257,7 +316,12 @@ export function MediaViewerCard() {
                 void load(dirInput)
               }}
             >
+              <Label htmlFor="media-dialog-folder-path" className="sr-only">
+                Folder path
+              </Label>
               <Input
+                id="media-dialog-folder-path"
+                aria-label="Folder path"
                 value={dirInput}
                 onChange={(event) => setDirInput(event.target.value)}
                 placeholder="Folder path…"
@@ -268,13 +332,23 @@ export function MediaViewerCard() {
                 Load folder
               </Button>
             </form>
+            {error && (
+              <Alert variant="destructive">
+                <AlertDescription className="space-y-2">
+                  <p>{error}</p>
+                  <Button size="xs" variant="outline" onClick={() => void load(dirInput)}>
+                    Retry
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
           </DialogHeader>
 
           <div className="grid min-h-0 flex-1 gap-3 overflow-hidden md:grid-cols-[260px_minmax(0,1fr)]">
             <ScrollArea className="min-h-0 rounded-lg border bg-muted/20 p-2">
               {items.length === 0 ? (
                 <p className="py-6 text-center text-xs text-muted-foreground">
-                  No media files in this folder.
+                  No supported files in this folder.
                 </p>
               ) : (
                 <div className="space-y-1">
@@ -303,7 +377,7 @@ export function MediaViewerCard() {
               )}
             </ScrollArea>
 
-            <div className="flex min-h-0 flex-col gap-2 overflow-hidden rounded-lg border bg-black/40 p-3">
+            <div className="flex min-h-0 flex-col gap-2 overflow-hidden rounded-lg border bg-muted/40 p-3">
               {!selected || !mediaUrl ? (
                 <div className="grid flex-1 place-items-center text-xs text-muted-foreground">
                   Select a file from the left to preview or play it.
@@ -323,15 +397,20 @@ export function MediaViewerCard() {
                           Open
                         </a>
                       </Button>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        disabled={deleting}
-                        onClick={() => void removeSelected()}
-                        title="Delete file"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </Button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            size="xs"
+                            variant="destructive"
+                            disabled={deleting}
+                            aria-label={`Delete ${selected.name}`}
+                            onClick={() => setDeleteConfirm(true)}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>Delete {selected.name}</TooltipContent>
+                      </Tooltip>
                       <Button
                         size="xs"
                         variant="outline"
@@ -339,7 +418,7 @@ export function MediaViewerCard() {
                         onClick={() => setSelectedIndex((i) => Math.max(0, i - 1))}
                       >
                         <ChevronLeft className="size-3.5" />
-                        Prev
+                        Previous
                       </Button>
                       <span className="px-1 text-xs text-muted-foreground">
                         {selectedIndex + 1}/{items.length}
@@ -355,43 +434,72 @@ export function MediaViewerCard() {
                       </Button>
                     </div>
                   </div>
+                  {previewError && (
+                    <Alert variant="destructive">
+                      <AlertDescription className="space-y-2">
+                        <p>{previewError}</p>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() => setPreviewAttempt((current) => current + 1)}
+                        >
+                          Retry preview
+                        </Button>
+                      </AlertDescription>
+                    </Alert>
+                  )}
                   <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto">
                     {selected.kind === 'image' && (
                       <img
+                        key={`${selected.path}-${previewAttempt}`}
                         src={mediaUrl}
                         alt={selected.name}
+                        onError={() => setPreviewError('Could not preview this image.')}
                         className="max-h-full max-w-full rounded object-contain"
                       />
                     )}
                     {selected.kind === 'audio' && (
-                      <audio controls autoPlay src={mediaUrl} className="w-full max-w-lg" />
-                    )}
-                    {selected.kind === 'video' && (
-                      <video
+                      <audio
+                        key={`${selected.path}-${previewAttempt}`}
                         controls
                         autoPlay
                         src={mediaUrl}
-                        className="max-h-full max-w-full rounded bg-black"
+                        className="w-full max-w-lg"
+                        onError={() => setPreviewError('Could not play this audio file.')}
+                      />
+                    )}
+                    {selected.kind === 'video' && (
+                      <video
+                        key={`${selected.path}-${previewAttempt}`}
+                        controls
+                        autoPlay
+                        src={mediaUrl}
+                        className="max-h-full max-w-full rounded bg-background"
+                        onError={() => setPreviewError('Could not play this video.')}
                       />
                     )}
                     {selected.kind === 'pdf' && (
                       <iframe
+                        key={`${selected.path}-${previewAttempt}`}
                         src={mediaUrl}
                         title={selected.name}
-                        className="h-full w-full rounded border bg-white"
+                        className="h-full w-full rounded border bg-background"
+                        onError={() => setPreviewError('Could not preview this PDF.')}
                       />
                     )}
                     {selected.kind === 'html' && (
                       <iframe
+                        key={`${selected.path}-${previewAttempt}`}
                         src={mediaUrl}
                         sandbox="allow-scripts"
                         title={selected.name}
-                        className="h-full w-full rounded border bg-white"
+                        className="h-full w-full rounded border bg-background"
+                        onError={() => setPreviewError('Could not preview this HTML file.')}
                       />
                     )}
                     {selected.kind === 'text' && (
                       <pre className="h-full w-full overflow-auto whitespace-pre-wrap break-words rounded border bg-background p-3 font-mono text-xs text-foreground">
-                        {textPreview ?? ''}
+                        {textPreview ?? (previewError ? '' : 'Loading…')}
                       </pre>
                     )}
                   </div>
@@ -399,6 +507,37 @@ export function MediaViewerCard() {
               )}
             </div>
           </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={deleteConfirm}
+        onOpenChange={(next) => {
+          if (!deleting) setDeleteConfirm(next)
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete "{selected?.name ?? 'file'}"?</DialogTitle>
+            <DialogDescription>
+              Only this file is removed. Other files in the folder stay.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={deleting}
+              onClick={() => setDeleteConfirm(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={deleting || !selected}
+              onClick={() => void removeSelected()}
+            >
+              Delete file
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
       <FolderPickerDialog

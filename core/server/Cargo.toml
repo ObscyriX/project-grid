@@ -14,6 +14,7 @@ aic-debug = { path = "../debug" }
 aic-host = { path = "../host" }
 aic-pi = { path = "../pi" }
 aic-store = { path = "../store" }
+aic-tasks = { path = "../tasks" }
 aic-vcs = { path = "../vcs" }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }

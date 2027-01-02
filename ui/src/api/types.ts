@@ -29,10 +29,42 @@ export interface Card {
   tools: string[] | null
   thinking: string | null
   parent: string | null
-  replace_system_prompt: boolean
   created_by: string
   position?: CardPosition | null
   depends_on?: string[]
+}
+
+export type PromptSectionKey =
+  | 'ask_first'
+  | 'memory'
+  | 'notes'
+  | 'scripts'
+  | 'user_chat'
+  | 'tools'
+  | 'safety'
+  | 'worker_limits'
+  | 'handoff'
+  | 'devices'
+  | 'new_cards'
+  | 'user_chat_actions'
+
+export type PromptSource = 'default' | 'global' | 'project'
+
+export interface PromptSection {
+  key: PromptSectionKey
+  title: string
+  help: string
+  editable: boolean
+  placeholders: string[]
+  default_text: string
+  global_text: string | null
+  project_text: string | null
+  source: PromptSource
+  text: string
+}
+
+export interface PromptCatalog {
+  sections: PromptSection[]
 }
 
 export interface Project {
@@ -69,6 +101,75 @@ export interface RunningTool {
   name: string
   args: unknown
   started_ms: number
+}
+
+export type RunningSource = 'ai' | 'runner'
+export type RunningResult = 'success' | 'error' | 'stopped'
+
+export interface RunningShell {
+  id: string
+  source: RunningSource
+  project_id: string
+  project_name: string
+  card_id: string
+  card_name: string
+  device_id: string
+  command: string
+  started_ms: number
+  output_tail: string
+  state: string
+}
+
+export interface RunningBackground {
+  id: string
+  name: string
+  pid: number
+  child_count: number
+  cpu_percent: number | null
+  memory_bytes: number | null
+  started_ms: number
+  project_id: string
+  project_name: string
+  card_id: string
+  card_name: string
+}
+
+export interface RunningEngine {
+  id: string
+  state: string
+  pid: number
+  tracking: boolean
+  cpu_percent: number | null
+  memory_bytes: number | null
+  started_ms: number
+  project_id: string
+  project_name: string
+  card_id: string
+  card_name: string
+}
+
+export interface RunningRecent {
+  id: string
+  source: RunningSource
+  result: RunningResult
+  project_id: string
+  project_name: string
+  card_id: string
+  card_name: string
+  device_id: string
+  command: string
+  started_ms: number
+  finished_ms: number
+  duration_ms: number
+  output_tail: string
+}
+
+export interface RunningSnapshot {
+  generated_ms: number
+  shells: RunningShell[]
+  background: RunningBackground[]
+  engines: RunningEngine[]
+  recent: RunningRecent[]
 }
 
 export interface CardStatus {
@@ -154,6 +255,10 @@ export interface FolderListing {
 /** One event in a card's log: the agent's own events plus the three the runtime adds. */
 export type AgentEvent =
   | { type: 'run_started' }
+  | { type: 'group_changed'; group: TaskGroup }
+  | { type: 'groups_changed'; groups: TaskGroup[] }
+  | { type: 'tasks_changed'; tasks: Task[]; task_id?: string }
+  | { type: 'question_changed'; question: unknown; task_id?: string | null }
   | { type: 'user_message'; text: string }
   | { type: 'text_delta'; text: string }
   | { type: 'thinking_delta'; text: string }
@@ -161,6 +266,8 @@ export type AgentEvent =
   | { type: 'tool_started'; call_id: string; name: string; args: unknown }
   | { type: 'tool_output'; call_id: string; text: string }
   | { type: 'tool_finished'; call_id: string; is_error: boolean; text: string; duration_ms: number | null }
+  | { type: 'runner_output'; source: 'runner'; task_id: string; stream?: string; text: string }
+  | { type: 'runner_finished'; source: 'runner'; task_id: string; exit_code: number | null; timed_out: boolean; stopped: boolean; duration_ms: number | null; output_tail: string }
   | { type: 'usage'; input_tokens: number; output_tokens: number; cost: number }
   | { type: 'run_settled'; aborted: boolean }
   | { type: 'notice'; text: string }
@@ -180,6 +287,102 @@ export interface StoredEvent {
 export interface Envelope extends StoredEvent {
   project: string
   card: string
+}
+
+export type TaskState =
+  | 'blocked'
+  | 'ready'
+  | 'running'
+  | 'waiting_answer'
+  | 'done'
+  | 'failed'
+  | 'skipped'
+
+export type TaskKind = 'ai' | 'command'
+export type TaskSource = 'page' | 'cli' | 'ai'
+
+export interface TaskCommand {
+  line: string | null
+  script: string | null
+  working_dir: string | null
+  timeout_seconds: number | null
+}
+
+export interface Task {
+  id: string
+  group_id: string
+  title: string
+  details: string
+  kind: TaskKind
+  target: string | null
+  state: TaskState
+  depends_on: string[]
+  related: string[]
+  order: number
+  created_at_ms: number
+  updated_at_ms: number
+  started_at_ms: number | null
+  answered_at_ms: number | null
+  finished_at_ms: number | null
+  result: string | null
+  error: string | null
+  session_id: string
+  card_id: string | null
+  attempt_no: number
+  source: TaskSource
+  source_lead_id: string | null
+  command: TaskCommand | null
+  waiting_detail: string | null
+}
+
+export interface TaskProgress {
+  done: number
+  skipped: number
+  total: number
+}
+
+export interface TaskGroup {
+  id: string
+  name: string
+  order: number
+  archive_after_hours: number
+  created_at_ms: number
+  updated_at_ms: number
+  archived_at_ms: number | null
+  restored_at_ms: number | null
+  progress: TaskProgress
+  tasks: Task[]
+}
+
+export interface CreateTaskGroupBody {
+  name: string
+  archive_after_hours?: number
+}
+
+export interface CreateTaskBody {
+  group_id: string
+  title: string
+  details: string
+  kind: TaskKind
+  target?: string | null
+  depends_on?: string[]
+  related?: string[]
+  order?: number
+  command?: TaskCommand | null
+  sequence?: boolean
+  source: TaskSource
+  source_lead_id?: string | null
+  session_id?: string | null
+}
+
+export interface EditTaskBody {
+  title?: string
+  details?: string
+  target?: string | null
+  depends_on?: string[]
+  related?: string[]
+  order?: number
+  command?: TaskCommand | null
 }
 
 /** What checking a device found: whether the engine answered there, and what it said. */
@@ -256,10 +459,37 @@ export interface AttachmentInfo {
   size_bytes: number
 }
 
+export interface NodeStatus {
+  ok: boolean
+  version: string | null
+  minimum: string
+  error: string | null
+}
+
+export interface EngineStatus {
+  state: 'missing' | 'installing' | 'ready' | 'outdated' | 'failed'
+  required_version: string
+  installed_version: string | null
+  node: NodeStatus
+  error: string | null
+}
+
+export interface ProviderStatus {
+  kind?: 'builtin' | 'gateway'
+  id: string
+  name: string
+  address?: string | null
+  signed_in: boolean
+  model_count?: number | null
+}
+
+export type ProjectChatOutcome = 'completed' | 'failed' | 'timed_out' | 'stopped'
+
 export interface ProjectChatMessage {
   role: 'user' | 'assistant' | string
   text: string
   thinking?: string | null
+  outcome?: ProjectChatOutcome
   at_ms: number
 }
 

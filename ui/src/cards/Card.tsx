@@ -12,7 +12,6 @@ import {
   UserRoundPlus,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -34,6 +33,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import {
@@ -54,14 +55,24 @@ import { ModelDialog } from '../dialogs/ModelDialog'
 import { PromptDialog } from '../dialogs/PromptDialog'
 import { CardModal } from './CardModal'
 import { toolSummary } from './ActivityPanel'
+import { RunnerCard } from './RunnerCard'
+import { openQuestionsForCard } from '../state/questions'
+import { QuestionCard } from './QuestionCard'
 
 export function Card({ card }: { card: CardData }) {
+  const kind = (card as CardData & { kind?: 'ai' | 'runner' }).kind
+  if (kind === 'runner') return <RunnerCard card={card} />
+  return <AiCard card={card} />
+}
+
+function AiCard({ card }: { card: CardData }) {
   const api = useApp((state) => state.api)
   const projectId = useApp((state) => state.detail?.project.id)
   const view = useApp((state) => state.views[card.id])
   const status = useApp((state) => state.detail?.status[card.id])
   const detail = useApp((state) => state.detail)
   const views = useApp((state) => state.views)
+  const questionView = useApp((state) => state.questions)
   const expanded = useApp((state) => state.expanded === card.id)
   const [promptOpen, setPromptOpen] = useState(false)
   const [modelOpen, setModelOpen] = useState(false)
@@ -73,6 +84,8 @@ export function Card({ card }: { card: CardData }) {
   const canStart = state === 'stopped' || state === 'failed'
   const lastError = view?.last_error ?? status?.last_error ?? null
   const runStartedMs = state === 'running' ? view?.run_started_ms ?? null : null
+  const stateLabel = `${state.charAt(0).toUpperCase()}${state.slice(1)}`
+  const deviceLabel = card.device === 'local' ? 'This machine' : card.device
   const collapsedLine = status?.action ?? lastError ??
     status?.last_reply?.split('\n')[0] ?? 'Ready'
   const totalTokens =
@@ -94,7 +107,7 @@ export function Card({ card }: { card: CardData }) {
   // While a run is in progress the elapsed time counts up each second.
   useEffect(() => {
     if (runStartedMs === null) return
-    setNow(Date.now())
+    queueMicrotask(() => setNow(Date.now()))
     const id = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(id)
   }, [runStartedMs])
@@ -127,6 +140,7 @@ export function Card({ card }: { card: CardData }) {
   )
   const workersRunning = workerStates.filter((workerState) => workerState === 'running').length
   const workersFailed = workerStates.filter((workerState) => workerState === 'failed').length
+  const openQuestions = openQuestionsForCard(questionView, card.id)
 
   const mutate = async (action: () => Promise<unknown>) => {
     if (!api || !projectId) return
@@ -195,7 +209,7 @@ export function Card({ card }: { card: CardData }) {
                     : 'outline'
               }
             >
-              {state}
+              {stateLabel}
             </Badge>
             {state === 'running' && (
               <span className="flex items-center gap-1 text-xs tabular-nums text-muted-foreground">
@@ -205,7 +219,7 @@ export function Card({ card }: { card: CardData }) {
             )}
             {state === 'idle' && lastError && (
               <Badge variant="destructive">
-                model error
+                Model error
               </Badge>
             )}
             <DropdownMenu>
@@ -217,7 +231,7 @@ export function Card({ card }: { card: CardData }) {
                   className="inline-flex h-5 items-center rounded-md border border-border bg-secondary px-1.5 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-accent disabled:opacity-50"
                   title="Switch device"
                 >
-                  {card.device}
+                  {deviceLabel}
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent
@@ -231,7 +245,7 @@ export function Card({ card }: { card: CardData }) {
                     void mutate(() => api.updateCard(projectId, card.id, { device: 'local' }))
                   }}
                 >
-                  local (This machine)
+                  This machine
                 </DropdownMenuItem>
                 {(detail?.project.devices ?? []).map((item) => (
                   <DropdownMenuItem
@@ -259,8 +273,8 @@ export function Card({ card }: { card: CardData }) {
             <p
               className={
                 !status?.action && lastError
-                  ? 'truncate text-sm text-destructive'
-                  : 'truncate text-sm text-muted-foreground'
+                  ? 'line-clamp-2 text-sm text-destructive'
+                  : 'line-clamp-2 text-sm text-muted-foreground'
               }
             >
               {collapsedLine}
@@ -289,13 +303,6 @@ export function Card({ card }: { card: CardData }) {
               </span>
             )}
           </div>
-          {state === 'failed' && (status?.detail || view?.detail) && (
-            <Alert variant="destructive">
-              <AlertDescription>
-                {status?.detail ?? view?.detail}
-              </AlertDescription>
-            </Alert>
-          )}
         </CardContent>
         <CardFooter className="flex-col items-stretch gap-2 text-xs text-muted-foreground">
           <div className="flex items-center justify-between gap-2">
@@ -323,17 +330,20 @@ export function Card({ card }: { card: CardData }) {
               onClick={(event) => event.stopPropagation()}
             >
               {canStart && (
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={start}
-                >
-                  <Play />
-                  <span className="sr-only">
-                    Start
-                  </span>
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={busy}
+                      aria-label="Start card"
+                      onClick={start}
+                    >
+                      <Play />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Start</TooltipContent>
+                </Tooltip>
               )}
               {state === 'running' && (
                 <Button
@@ -358,24 +368,27 @@ export function Card({ card }: { card: CardData }) {
                   >
                     <Maximize2 />
                     <span className="sr-only">
-                      Open card
+                      Open
                     </span>
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent>
-                  Open card
+                  Open
                 </TooltipContent>
               </Tooltip>
               <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button size="icon-xs" variant="ghost">
-                    <Cpu />
-                    <span className="sr-only">
-                      Card actions
-                    </span>
-                  </Button>
-                </DropdownMenuTrigger>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button size="icon-xs" variant="ghost" aria-label="Actions">
+                        <Cpu />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>Actions</TooltipContent>
+                </Tooltip>
                 <DropdownMenuContent align="end">
+                  <DropdownMenuLabel>Actions</DropdownMenuLabel>
                   <DropdownMenuItem onSelect={() => setPromptOpen(true)}>
                     <FileText />
                     System prompt
@@ -388,8 +401,12 @@ export function Card({ card }: { card: CardData }) {
                     <Settings />
                     Settings
                   </DropdownMenuItem>
+                  <DropdownMenuSeparator />
                   {(state === 'idle' || state === 'running') && (
-                    <DropdownMenuItem onSelect={() => setConfirm('stop')}>
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onSelect={() => setConfirm('stop')}
+                    >
                       <Square />
                       Stop agent
                     </DropdownMenuItem>
@@ -399,7 +416,7 @@ export function Card({ card }: { card: CardData }) {
                     onSelect={() => setConfirm('remove')}
                   >
                     <Trash2 />
-                    Remove
+                    Remove card
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -425,6 +442,13 @@ export function Card({ card }: { card: CardData }) {
           </Tooltip>
         </CardFooter>
       </UiCard>
+      {openQuestions.length > 0 && (
+        <div className="mt-2 w-72 space-y-2">
+          {openQuestions.map((question) => (
+            <QuestionCard key={question.id} question={question} compact />
+          ))}
+        </div>
+      )}
       <CardModal
         card={card}
         open={expanded}
@@ -467,13 +491,15 @@ export function Card({ card }: { card: CardData }) {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {confirm === 'remove' ? 'Remove card?' : 'Stop agent?'}
+              {confirm === 'remove'
+                ? `Remove card "${card.name}"?`
+                : `Stop agent for "${card.name}"?`}
             </DialogTitle>
             <DialogDescription>
               {confirm === 'remove'
-                ? 'The card will leave the project. Its files and chat stay on disk, and a later ' +
+                ? `The card "${card.name}" will leave this project. Its files and chat stay on disk, and a later ` +
                   'card with the same name will use them again.'
-                : 'The agent will stop. Its chat and files will stay on disk.'}
+                : `The agent for "${card.name}" will stop. Its chat and files will stay on disk.`}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -489,7 +515,7 @@ export function Card({ card }: { card: CardData }) {
               disabled={busy}
               onClick={() => void confirmAction()}
             >
-              {confirm === 'remove' ? 'Remove' : 'Stop agent'}
+              {confirm === 'remove' ? 'Remove card' : 'Stop agent'}
             </Button>
           </DialogFooter>
         </DialogContent>

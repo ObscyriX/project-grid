@@ -13,6 +13,7 @@ struct Parsed {
     token: Option<String>,
     wait: bool,
     timeout: u64,
+    task_timeout: Option<u64>,
     since: Option<u64>,
     limit: Option<u64>,
     include_deltas: bool,
@@ -21,6 +22,23 @@ struct Parsed {
     set_dir: Option<String>,
     parent: Option<String>,
     model: Option<String>,
+    kind: Option<String>,
+    target: Option<String>,
+    details: Option<String>,
+    depends: Vec<String>,
+    related: Vec<String>,
+    order: Option<i64>,
+    archive_hours: Option<u32>,
+    sequence: bool,
+    command: Option<String>,
+    script: Option<String>,
+    cwd: Option<String>,
+    group: Option<String>,
+    state: Option<String>,
+    archived: bool,
+    answers: Vec<String>,
+    skip: bool,
+    card: Option<String>,
     args: Vec<String>,
 }
 
@@ -102,6 +120,12 @@ Commands:\n\
   aic chat stop <project> <chat>       Abort an active run on a User Chat thread\n\
   aic chat context <project> <chat>    Show User Chat system prompt and snapshot\n\
   aic chat delete <project> <chat>     Delete a User Chat thread\n\
+  aic task group add|list|show|restore ...\n\
+                                     Manage task groups\n\
+  aic task add|list|show|link|done|retry|skip|archive ...\n\
+                                     Manage tasks\n\
+  aic task question list|show|answer ...\n\
+                                     List, show or answer task questions\n\
 \n\
 Options:\n\
   --help, -h             Print this help\n\
@@ -113,6 +137,23 @@ Options:\n\
   --no-thinking          Omit saved thinking text in 'aic chat read'\n\
   --server URL           Use this server address\n\
   --token TOKEN          Use this access token\n\
+  --kind ai|command      Task kind\n\
+  --target ID|any        Target card or any available card\n\
+  --details TEXT         Task details\n\
+  --depends ID...        Task dependencies (repeatable)\n\
+  --related ID...        Related tasks (repeatable)\n\
+  --order N              Task sort order\n\
+  --archive-hours N      Group archive delay\n\
+  --sequence             Depend on the previous task in the group\n\
+  --command TEXT         Command-line task source\n\
+  --script NAME          Saved script task source\n\
+  --cwd DIR              Command working directory\n\
+  --group ID             Filter tasks by group\n\
+  --state STATE          Filter tasks by state\n\
+  --archived             Include or operate on archived groups\n\
+  --answer N=TEXT        Answer a question item (repeatable)\n\
+  --skip                 Use every question recommendation\n\
+  --card ID              Filter questions by card\n\
 \n\
 Server:\n\
   1. --server and --token options\n\
@@ -135,6 +176,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
     let mut token = None;
     let mut wait = false;
     let mut timeout = 600u64;
+    let mut task_timeout = None;
     let mut since = None;
     let mut limit = None;
     let mut include_deltas = false;
@@ -143,7 +185,26 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
     let mut set_dir = None;
     let mut parent = None;
     let mut model = None;
+    let mut kind = None;
+    let mut target = None;
+    let mut details = None;
+    let mut depends = Vec::new();
+    let mut related = Vec::new();
+    let mut order = None;
+    let mut archive_hours = None;
+    let mut sequence = false;
+    let mut command = None;
+    let mut script = None;
+    let mut cwd = None;
+    let mut group = None;
+    let mut state = None;
+    let mut archived = false;
+    let mut answers = Vec::new();
+    let mut skip = false;
+    let mut card = None;
     let mut args = Vec::new();
+
+    let is_task = raw.iter().any(|arg| arg == "task");
 
     let mut i = 0;
     while i < raw.len() {
@@ -160,11 +221,9 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                         "aic read <project> <card> --since N [--limit M]",
                     ));
                 }
-                limit = Some(
-                    raw[i]
-                        .parse::<u64>()
-                        .map_err(|_| AppError::usage("aic read <project> <card> --since N [--limit M]"))?,
-                );
+                limit = Some(raw[i].parse::<u64>().map_err(|_| {
+                    AppError::usage("aic read <project> <card> --since N [--limit M]")
+                })?);
             }
             "--set" => {
                 i += 1;
@@ -216,11 +275,17 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                         "aic send <project> <card> <message> --wait [--timeout SECONDS]",
                     ));
                 }
-                timeout = raw[i].parse::<u64>().map_err(|_| {
-                    AppError::usage(
-                        "aic send <project> <card> <message> --wait [--timeout SECONDS]",
-                    )
+                let value = raw[i].parse::<u64>().map_err(|_| {
+                    AppError::usage("invalid timeout; expected a positive number of seconds")
                 })?;
+                if is_task {
+                    if value == 0 {
+                        return Err(AppError::usage("task timeout must be greater than zero"));
+                    }
+                    task_timeout = Some(value);
+                } else {
+                    timeout = value;
+                }
             }
             "--since" => {
                 i += 1;
@@ -232,6 +297,142 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                         .parse::<u64>()
                         .map_err(|_| AppError::usage("aic read <project> <card> [--since N]"))?,
                 );
+            }
+            "--kind" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --kind ai|command"));
+                }
+                kind = Some(raw[i].clone());
+            }
+            "--target" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --target ID|any"));
+                }
+                target = Some(raw[i].clone());
+            }
+            "--details" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --details TEXT"));
+                }
+                let start = i;
+                while i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                    i += 1;
+                }
+                details = Some(raw[start..=i].join(" "));
+            }
+            "--depends" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --depends ID..."));
+                }
+                let start = i;
+                while i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                    i += 1;
+                }
+                for value in &raw[start..=i] {
+                    depends.push(value.clone());
+                }
+            }
+            "--related" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --related ID..."));
+                }
+                let start = i;
+                while i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                    i += 1;
+                }
+                for value in &raw[start..=i] {
+                    related.push(value.clone());
+                }
+            }
+            "--order" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --order N"));
+                }
+                order = Some(
+                    raw[i]
+                        .parse::<i64>()
+                        .map_err(|_| AppError::usage("aic task add ... --order N"))?,
+                );
+            }
+            "--archive-hours" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task group add ... --archive-hours N"));
+                }
+                archive_hours =
+                    Some(raw[i].parse::<u32>().map_err(|_| {
+                        AppError::usage("aic task group add ... --archive-hours N")
+                    })?);
+            }
+            "--sequence" => sequence = true,
+            "--command" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --command TEXT"));
+                }
+                let start = i;
+                while i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                    i += 1;
+                }
+                command = Some(raw[start..=i].join(" "));
+            }
+            "--script" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --script NAME"));
+                }
+                script = Some(raw[i].clone());
+            }
+            "--cwd" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task add ... --cwd DIR"));
+                }
+                cwd = Some(raw[i].clone());
+            }
+            "--group" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task list <project> --group ID"));
+                }
+                group = Some(raw[i].clone());
+            }
+            "--state" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage("aic task list <project> --state STATE"));
+                }
+                state = Some(raw[i].clone());
+            }
+            "--archived" => archived = true,
+            "--answer" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic task question answer <project> <question> --answer N=TEXT",
+                    ));
+                }
+                let start = i;
+                while i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
+                    i += 1;
+                }
+                answers.push(raw[start..=i].join(" "));
+            }
+            "--skip" => skip = true,
+            "--card" => {
+                i += 1;
+                if i >= raw.len() {
+                    return Err(AppError::usage(
+                        "aic task question list <project> --card ID",
+                    ));
+                }
+                card = Some(raw[i].clone());
             }
             value if value.starts_with("--") => {
                 return Err(AppError::usage(
@@ -406,6 +607,157 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
                 }
             }
         }
+        "task" => {
+            if args.len() < 2 {
+                return Err(AppError::usage(
+                    "aic task <group|add|list|show|link|done|retry|skip|archive|question>",
+                ));
+            }
+            match args[1].as_str() {
+                "group" => {
+                    if args.len() < 3 {
+                        return Err(AppError::usage("aic task group <add|list|show|restore>"));
+                    }
+                    match args[2].as_str() {
+                        "add" => {
+                            if args.len() < 4 {
+                                return Err(AppError::usage(
+                                    "aic task group add <project> <name> [--archive-hours N]",
+                                ));
+                            }
+                        }
+                        "list" => {
+                            if args.len() != 4 {
+                                return Err(AppError::usage(
+                                    "aic task group list <project> [--archived]",
+                                ));
+                            }
+                        }
+                        "show" | "restore" => {
+                            if args.len() != 5 {
+                                return Err(AppError::usage(&format!(
+                                    "aic task group {} <project> <group>",
+                                    args[2]
+                                )));
+                            }
+                        }
+                        _ => return Err(AppError::usage("aic task group <add|list|show|restore>")),
+                    }
+                }
+                "add" => {
+                    if args.len() < 5 {
+                        return Err(AppError::usage(
+                            "aic task add <project> <group> <title> --kind ai|command",
+                        ));
+                    }
+                    let kind_value = kind
+                        .as_deref()
+                        .ok_or_else(|| AppError::usage("aic task add ... --kind ai|command"))?;
+                    match kind_value {
+                        "ai" => {
+                            if command.is_some() || script.is_some() {
+                                return Err(AppError::usage(
+                                    "AI tasks cannot use --command or --script",
+                                ));
+                            }
+                            if cwd.is_some() || task_timeout.is_some() {
+                                return Err(AppError::usage(
+                                    "AI tasks cannot use --cwd or --timeout",
+                                ));
+                            }
+                        }
+                        "command" => {
+                            if command.is_some() == script.is_some() {
+                                return Err(AppError::usage(
+                                    "command tasks require exactly one of --command or --script",
+                                ));
+                            }
+                            if target
+                                .as_deref()
+                                .is_some_and(|target| target != "any" && target == "")
+                            {
+                                return Err(AppError::usage("invalid task target"));
+                            }
+                        }
+                        _ => return Err(AppError::usage("aic task add ... --kind ai|command")),
+                    }
+                }
+                "list" => {
+                    if args.len() != 3 {
+                        return Err(AppError::usage(
+                            "aic task list <project> [--group ID] [--state STATE] [--archived]",
+                        ));
+                    }
+                }
+                "show" => {
+                    if args.len() != 4 {
+                        return Err(AppError::usage("aic task show <project> <task>"));
+                    }
+                }
+                "link" => {
+                    if args.len() != 5 {
+                        return Err(AppError::usage(
+                            "aic task link <project> <task> <dependency>",
+                        ));
+                    }
+                }
+                "done" | "retry" | "skip" => {
+                    if args.len() != 4 {
+                        return Err(AppError::usage(&format!(
+                            "aic task {} <project> <task>",
+                            args[1]
+                        )));
+                    }
+                }
+                "archive" => {
+                    if args.len() != 4 {
+                        return Err(AppError::usage("aic task archive <project> <group>"));
+                    }
+                }
+                "question" => {
+                    if args.len() < 3 {
+                        return Err(AppError::usage("aic task question <list|show|answer>"));
+                    }
+                    match args[2].as_str() {
+                        "list" => {
+                            if args.len() != 4 {
+                                return Err(AppError::usage(
+                                    "aic task question list <project> [--card ID] [--state open]",
+                                ));
+                            }
+                        }
+                        "show" => {
+                            if args.len() != 5 {
+                                return Err(AppError::usage(
+                                    "aic task question show <project> <question>",
+                                ));
+                            }
+                        }
+                        "answer" => {
+                            if args.len() != 5 {
+                                return Err(AppError::usage("aic task question answer <project> <question> --answer N=TEXT | --skip"));
+                            }
+                            if skip && !answers.is_empty() {
+                                return Err(AppError::usage(
+                                    "aic task question answer cannot mix --answer and --skip",
+                                ));
+                            }
+                            if !skip && answers.is_empty() {
+                                return Err(AppError::usage(
+                                    "aic task question answer requires --answer N=TEXT or --skip",
+                                ));
+                            }
+                        }
+                        _ => return Err(AppError::usage("aic task question <list|show|answer>")),
+                    }
+                }
+                _ => {
+                    return Err(AppError::usage(
+                        "aic task <group|add|list|show|link|done|retry|skip|archive|question>",
+                    ))
+                }
+            }
+        }
         _ => {
             return Err(AppError::usage(
                 "aic <projects|cards|send|status|read|stop>",
@@ -419,6 +771,7 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
         token,
         wait,
         timeout,
+        task_timeout,
         since,
         limit,
         include_deltas,
@@ -427,6 +780,23 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
         set_dir,
         parent,
         model,
+        kind,
+        target,
+        details,
+        depends,
+        related,
+        order,
+        archive_hours,
+        sequence,
+        command,
+        script,
+        cwd,
+        group,
+        state,
+        archived,
+        answers,
+        skip,
+        card,
         args,
     })
 }
@@ -968,9 +1338,8 @@ fn command_media(
     if parsed.args.get(2).map(String::as_str) == Some("add") {
         let name = &parsed.args[3];
         let file_path = &parsed.args[4];
-        let content = std::fs::read_to_string(file_path).map_err(|err| {
-            AppError::connection(format!("could not read '{file_path}': {err}"))
-        })?;
+        let content = std::fs::read_to_string(file_path)
+            .map_err(|err| AppError::connection(format!("could not read '{file_path}': {err}")))?;
         let endpoint = format!(
             "{}/api/projects/{}/media/file",
             url.trim_end_matches('/'),
@@ -1000,11 +1369,19 @@ fn command_media(
         return Ok(());
     }
     if let Some(dir) = &parsed.set_dir {
-        let endpoint = format!("{}/api/projects/{}/media-dir", url.trim_end_matches('/'), encoded);
+        let endpoint = format!(
+            "{}/api/projects/{}/media-dir",
+            url.trim_end_matches('/'),
+            encoded
+        );
         let body = json!({ "dir": dir });
         let _ = http_json("PUT", &endpoint, token, Some(&body))?;
     }
-    let endpoint = format!("{}/api/projects/{}/media", url.trim_end_matches('/'), encoded);
+    let endpoint = format!(
+        "{}/api/projects/{}/media",
+        url.trim_end_matches('/'),
+        encoded
+    );
     let listing = http_json("GET", &endpoint, token, None)?;
     if parsed.json {
         print_json(&listing);
@@ -1023,12 +1400,7 @@ fn command_media(
     Ok(())
 }
 
-fn command_wait(
-    url: &str,
-    token: &str,
-    parsed: &Parsed,
-    project_id: &str,
-) -> Result<(), AppError> {
+fn command_wait(url: &str, token: &str, parsed: &Parsed, project_id: &str) -> Result<(), AppError> {
     let encoded = url_path_component(project_id);
     let endpoint = format!("{}/api/projects/{}", url.trim_end_matches('/'), encoded);
     let deadline = Instant::now() + Duration::from_secs(parsed.timeout);
@@ -1069,7 +1441,10 @@ fn command_wait(
         if Instant::now() >= deadline {
             return Err(AppError {
                 code: 4,
-                message: format!("wait timed out; still running: {}", running_cards.join(", ")),
+                message: format!(
+                    "wait timed out; still running: {}",
+                    running_cards.join(", ")
+                ),
             });
         }
         thread::sleep(Duration::from_millis(500));
@@ -1084,7 +1459,11 @@ fn command_card_add(
     name: &str,
 ) -> Result<(), AppError> {
     let encoded = url_path_component(project_id);
-    let endpoint = format!("{}/api/projects/{}/cards", url.trim_end_matches('/'), encoded);
+    let endpoint = format!(
+        "{}/api/projects/{}/cards",
+        url.trim_end_matches('/'),
+        encoded
+    );
     let mut body = serde_json::Map::new();
     body.insert("name".to_string(), Value::String(name.to_string()));
     if let Some(parent) = &parsed.parent {
@@ -1140,9 +1519,9 @@ fn command_model_set(
     card_id: &str,
     spec: &str,
 ) -> Result<(), AppError> {
-    let (provider, id) = spec.split_once('/').ok_or_else(|| {
-        AppError::usage("aic model-set <project> <card> <provider/id>")
-    })?;
+    let (provider, id) = spec
+        .split_once('/')
+        .ok_or_else(|| AppError::usage("aic model-set <project> <card> <provider/id>"))?;
     let endpoint = format!(
         "{}/api/projects/{}/cards/{}/model",
         url.trim_end_matches('/'),
@@ -1180,7 +1559,10 @@ fn command_reset(
     } else {
         println!(
             "{}",
-            status.get("state").and_then(Value::as_str).unwrap_or("idle")
+            status
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
         );
     }
     Ok(())
@@ -1260,9 +1642,289 @@ fn run(parsed: Parsed) -> Result<(), AppError> {
         "wait" => command_wait(&url, &token, &parsed, &parsed.args[1]),
         "stop" => command_stop(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         "chat" => command_chat(&url, &token, &parsed),
+        "task" => command_task(&url, &token, &parsed),
         _ => Err(AppError::usage(
-            "aic <projects|cards|send|status|read|stop|chat>",
+            "aic <projects|cards|send|status|read|stop|chat|task>",
         )),
+    }
+}
+
+fn print_task_json_or_text(
+    parsed: &Parsed,
+    value: &Value,
+    text_kind: &str,
+) -> Result<(), AppError> {
+    if parsed.json {
+        print_json(value);
+        println!();
+        return Ok(());
+    }
+    match text_kind {
+        "task" => println!(
+            "{} {} {}",
+            value.get("id").and_then(Value::as_str).unwrap_or("-"),
+            value.get("state").and_then(Value::as_str).unwrap_or("-"),
+            value.get("title").and_then(Value::as_str).unwrap_or("-")
+        ),
+        "group" => println!(
+            "{} {}",
+            value.get("id").and_then(Value::as_str).unwrap_or("-"),
+            value.get("name").and_then(Value::as_str).unwrap_or("-")
+        ),
+        "question" => println!(
+            "{} {}",
+            value.get("id").and_then(Value::as_str).unwrap_or("-"),
+            value.get("state").and_then(Value::as_str).unwrap_or("-")
+        ),
+        "questions" => {
+            if let Some(items) = value.get("questions").and_then(Value::as_array) {
+                for item in items {
+                    println!(
+                        "{} {}",
+                        item.get("id").and_then(Value::as_str).unwrap_or("-"),
+                        item.get("state").and_then(Value::as_str).unwrap_or("-")
+                    );
+                }
+            }
+        }
+        "tasks" => {
+            if let Some(items) = value.get("tasks").and_then(Value::as_array) {
+                for item in items {
+                    println!(
+                        "{} {} {}",
+                        item.get("id").and_then(Value::as_str).unwrap_or("-"),
+                        item.get("state").and_then(Value::as_str).unwrap_or("-"),
+                        item.get("title").and_then(Value::as_str).unwrap_or("-")
+                    );
+                }
+            }
+        }
+        "groups" => {
+            if let Some(items) = value.get("groups").and_then(Value::as_array) {
+                for item in items {
+                    println!(
+                        "{} {}",
+                        item.get("id").and_then(Value::as_str).unwrap_or("-"),
+                        item.get("name").and_then(Value::as_str).unwrap_or("-")
+                    );
+                }
+            }
+        }
+        "question_result" => {
+            if let Some(question) = value.get("question") {
+                println!(
+                    "{} {}",
+                    question.get("id").and_then(Value::as_str).unwrap_or("-"),
+                    question.get("state").and_then(Value::as_str).unwrap_or("-")
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn command_task(url: &str, token: &str, parsed: &Parsed) -> Result<(), AppError> {
+    let base = url.trim_end_matches('/');
+    match parsed.args[1].as_str() {
+        "group" => match parsed.args[2].as_str() {
+            "add" => {
+                let project = url_path_component(&parsed.args[3]);
+                let name = parsed.args[4..].join(" ");
+                let mut body = serde_json::Map::new();
+                body.insert("name".to_string(), Value::String(name));
+                if let Some(hours) = parsed.archive_hours {
+                    body.insert(
+                        "archive_after_hours".to_string(),
+                        Value::Number(hours.into()),
+                    );
+                }
+                let endpoint = format!("{base}/api/projects/{project}/task-groups");
+                let value = http_json("POST", &endpoint, token, Some(&json!(body)))?;
+                print_task_json_or_text(parsed, &value, "group")
+            }
+            "list" => {
+                let project = url_path_component(&parsed.args[3]);
+                let archived = if parsed.archived { "true" } else { "false" };
+                let endpoint =
+                    format!("{base}/api/projects/{project}/task-groups?archived={archived}");
+                let value = http_json("GET", &endpoint, token, None)?;
+                print_task_json_or_text(parsed, &value, "groups")
+            }
+            "show" => {
+                let project = url_path_component(&parsed.args[3]);
+                let group = url_path_component(&parsed.args[4]);
+                let endpoint = format!("{base}/api/projects/{project}/task-groups/{group}");
+                let value = http_json("GET", &endpoint, token, None)?;
+                print_task_json_or_text(parsed, &value, "group")
+            }
+            "restore" => {
+                let project = url_path_component(&parsed.args[3]);
+                let group = url_path_component(&parsed.args[4]);
+                let endpoint = format!("{base}/api/projects/{project}/task-groups/{group}/restore");
+                let value = http_json("POST", &endpoint, token, None)?;
+                print_task_json_or_text(parsed, &value, "group")
+            }
+            _ => Err(AppError::usage("aic task group <add|list|show|restore>")),
+        },
+        "add" => {
+            let project = url_path_component(&parsed.args[2]);
+            let group_id = &parsed.args[3];
+            let title = parsed.args[4..].join(" ");
+            let kind = parsed.kind.as_deref().unwrap_or("ai");
+            let mut body = serde_json::Map::new();
+            body.insert("group_id".to_string(), Value::String(group_id.clone()));
+            body.insert("title".to_string(), Value::String(title));
+            body.insert(
+                "details".to_string(),
+                Value::String(parsed.details.clone().unwrap_or_default()),
+            );
+            body.insert("kind".to_string(), Value::String(kind.to_string()));
+            body.insert(
+                "target".to_string(),
+                Value::String(parsed.target.clone().unwrap_or_else(|| "any".to_string())),
+            );
+            body.insert("depends_on".to_string(), json!(parsed.depends));
+            body.insert("related".to_string(), json!(parsed.related));
+            if let Some(order) = parsed.order {
+                body.insert("order".to_string(), json!(order));
+            } else {
+                body.insert("order".to_string(), Value::Null);
+            }
+            body.insert("sequence".to_string(), Value::Bool(parsed.sequence));
+            body.insert("source".to_string(), Value::String("cli".to_string()));
+            body.insert("source_lead_id".to_string(), Value::Null);
+            body.insert("session_id".to_string(), Value::Null);
+            if kind == "command" {
+                let mut command_value = serde_json::Map::new();
+                if let Some(line) = &parsed.command {
+                    command_value.insert("line".to_string(), Value::String(line.clone()));
+                } else if let Some(script) = &parsed.script {
+                    command_value.insert("script".to_string(), Value::String(script.clone()));
+                }
+                if let Some(cwd) = &parsed.cwd {
+                    command_value.insert("working_dir".to_string(), Value::String(cwd.clone()));
+                }
+                if let Some(timeout) = parsed.task_timeout {
+                    command_value.insert("timeout_seconds".to_string(), json!(timeout));
+                }
+                body.insert("command".to_string(), Value::Object(command_value));
+            } else {
+                body.insert("command".to_string(), Value::Null);
+            }
+            let endpoint = format!("{base}/api/projects/{project}/tasks");
+            let value = http_json("POST", &endpoint, token, Some(&json!(body)))?;
+            print_task_json_or_text(parsed, &value, "task")
+        }
+        "list" => {
+            let project = url_path_component(&parsed.args[2]);
+            let mut params = Vec::new();
+            if let Some(group) = &parsed.group {
+                params.push(format!("group={}", url_path_component(group)));
+            }
+            if let Some(state) = &parsed.state {
+                params.push(format!("state={}", url_path_component(state)));
+            }
+            params.push(format!("archived={}", parsed.archived));
+            let endpoint = format!("{base}/api/projects/{project}/tasks?{}", params.join("&"));
+            let value = http_json("GET", &endpoint, token, None)?;
+            print_task_json_or_text(parsed, &value, "tasks")
+        }
+        "show" => {
+            let project = url_path_component(&parsed.args[2]);
+            let task = url_path_component(&parsed.args[3]);
+            let endpoint = format!("{base}/api/projects/{project}/tasks/{task}");
+            let value = http_json("GET", &endpoint, token, None)?;
+            print_task_json_or_text(parsed, &value, "task")
+        }
+        "link" => {
+            let project = url_path_component(&parsed.args[2]);
+            let task = url_path_component(&parsed.args[3]);
+            let dependency = url_path_component(&parsed.args[4]);
+            let endpoint =
+                format!("{base}/api/projects/{project}/tasks/{task}/dependencies/{dependency}");
+            let value = http_json("POST", &endpoint, token, None)?;
+            print_task_json_or_text(parsed, &value, "task")
+        }
+        "done" | "retry" | "skip" => {
+            let project = url_path_component(&parsed.args[2]);
+            let task = url_path_component(&parsed.args[3]);
+            let action = parsed.args[1].as_str();
+            let endpoint = format!("{base}/api/projects/{project}/tasks/{task}/{action}");
+            let body = if action == "done" {
+                Some(json!({}))
+            } else {
+                None
+            };
+            let value = http_json("POST", &endpoint, token, body.as_ref())?;
+            print_task_json_or_text(parsed, &value, "task")
+        }
+        "archive" => {
+            let project = url_path_component(&parsed.args[2]);
+            let group = url_path_component(&parsed.args[3]);
+            let endpoint = format!("{base}/api/projects/{project}/task-groups/{group}/archive");
+            let value = http_json("POST", &endpoint, token, None)?;
+            print_task_json_or_text(parsed, &value, "group")
+        }
+        "question" => command_task_question(base, token, parsed),
+        _ => Err(AppError::usage(
+            "aic task <group|add|list|show|link|done|retry|skip|archive|question>",
+        )),
+    }
+}
+
+fn command_task_question(base: &str, token: &str, parsed: &Parsed) -> Result<(), AppError> {
+    let project = url_path_component(&parsed.args[3]);
+    match parsed.args[2].as_str() {
+        "list" => {
+            let mut params = Vec::new();
+            if let Some(card) = &parsed.card {
+                params.push(format!("card={}", url_path_component(card)));
+            }
+            params.push(format!(
+                "state={}",
+                parsed.state.as_deref().unwrap_or("open")
+            ));
+            let endpoint = format!(
+                "{base}/api/projects/{project}/questions?{}",
+                params.join("&")
+            );
+            let value = http_json("GET", &endpoint, token, None)?;
+            print_task_json_or_text(parsed, &value, "questions")
+        }
+        "show" => {
+            let question = url_path_component(&parsed.args[4]);
+            let endpoint = format!("{base}/api/projects/{project}/questions/{question}");
+            let value = http_json("GET", &endpoint, token, None)?;
+            print_task_json_or_text(parsed, &value, "question")
+        }
+        "answer" => {
+            let question = url_path_component(&parsed.args[4]);
+            let endpoint = format!("{base}/api/projects/{project}/questions/{question}/answer");
+            let body = if parsed.skip {
+                json!({"skip": true})
+            } else {
+                let mut answers = Vec::new();
+                for answer in &parsed.answers {
+                    let (number, text) = answer
+                        .split_once('=')
+                        .ok_or_else(|| AppError::usage("question answers require N=TEXT"))?;
+                    let number = number.parse::<u32>().map_err(|_| {
+                        AppError::usage("question answer number must be a positive integer")
+                    })?;
+                    if number == 0 {
+                        return Err(AppError::usage(
+                            "question answer number must be a positive integer",
+                        ));
+                    }
+                    answers.push(json!({"number": number, "text": text}));
+                }
+                json!({"answers": answers})
+            };
+            let value = http_json("POST", &endpoint, token, Some(&body))?;
+            print_task_json_or_text(parsed, &value, "question_result")
+        }
+        _ => Err(AppError::usage("aic task question <list|show|answer>")),
     }
 }
 
@@ -1365,18 +2027,41 @@ fn command_chat(url: &str, token: &str, parsed: &Parsed) -> Result<(), AppError>
             let message = parsed.args[4..].join(" ");
             let endpoint = format!("{base}/api/projects/{project}/chats/{chat}/messages");
             let body = json!({ "text": message });
-            let value = http_json("POST", &endpoint, token, Some(&body))?;
+            let sent = http_json("POST", &endpoint, token, Some(&body));
+            let (value, send_error) = match sent {
+                Ok(value) => (value, None),
+                Err(send_error) => {
+                    let saved_endpoint = format!("{base}/api/projects/{project}/chats/{chat}");
+                    let saved = http_json("GET", &saved_endpoint, token, None)
+                        .unwrap_or_else(|_| json!({}));
+                    (saved, Some(send_error))
+                }
+            };
             if parsed.json {
                 print_json(&value);
                 println!();
             } else {
-                let reply = value
+                let assistant = value
                     .get("messages")
                     .and_then(Value::as_array)
-                    .and_then(|msgs| msgs.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("assistant")))
-                    .and_then(|m| m.get("text").and_then(Value::as_str))
+                    .and_then(|messages| {
+                        messages.iter().rev().find(|message| {
+                            message.get("role").and_then(Value::as_str) == Some("assistant")
+                        })
+                    });
+                let reply = assistant
+                    .and_then(|message| message.get("text").and_then(Value::as_str))
                     .unwrap_or("(no reply)");
-                println!("{reply}");
+                if let Some(outcome) =
+                    assistant.and_then(|message| message.get("outcome").and_then(Value::as_str))
+                {
+                    println!("{outcome}: {reply}");
+                } else {
+                    println!("{reply}");
+                }
+            }
+            if let Some(send_error) = send_error {
+                return Err(send_error);
             }
             Ok(())
         }

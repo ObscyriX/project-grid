@@ -1,7 +1,7 @@
 @echo off
 rem Starts aic in debug mode: run.bat, plus a searchable log of the run in the folder "logs" beside this file.
-rem   run-debug.bat            with Pi
-rem   run-debug.bat demo       with the stand-in for Pi
+rem   run-debug.bat            with the normal engine resolution
+rem   run-debug.bat demo       with the stand-in engine
 rem Options of aic-server can follow, as with run.bat.
 setlocal
 if /i "%~1"=="check" goto :no_check

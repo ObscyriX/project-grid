@@ -3,11 +3,16 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aic_debug::DebugLog;
-use aic_pi::{build_command, EventKind, PiSession, SessionSpec};
-use aic_server::{serve, Runtime, RuntimeOptions, ServeOptions};
+use aic_agent::EngineLaunchResolver;
+use aic_debug::{DebugLog, Entry, Level};
+use aic_host::SystemProcessTracker;
+use aic_pi::{
+    build_command, default_install_command, default_node_command, EventKind, PiEngine,
+    PiPortableEngine, PiProviderAdministration, PiSession, SessionSpec,
+};
+use aic_server::{serve, Runtime, RuntimeOptions, ServeOptions, TaskRuntime};
 use aic_store::Store;
 use tokio::time::{timeout, Instant};
 
@@ -40,7 +45,8 @@ async fn server(arguments: impl Iterator<Item = String>) -> Result<(), String> {
     let mut ui = None;
     let mut lan = None;
     let mut debug_dir = None;
-    let mut engine_command = vec!["pi".to_string()];
+    let mut engine_command = Vec::new();
+    let mut engine_install_command = default_install_command();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--port" => {
@@ -59,12 +65,24 @@ async fn server(arguments: impl Iterator<Item = String>) -> Result<(), String> {
                     return Err(usage("--engine-command needs a command"));
                 }
             }
+            "--engine-install-command" => {
+                engine_install_command = command_arguments(&mut arguments)?;
+                if engine_install_command.is_empty() {
+                    return Err(usage("--engine-install-command needs a command"));
+                }
+            }
             _ => return Err(usage(format!("unknown argument: {argument}"))),
         }
     }
 
     let store = Arc::new(Store::new(root.clone()));
     let mut options = RuntimeOptions::with_pi(engine_command);
+    let tracker = Arc::new(
+        SystemProcessTracker::new()
+            .map_err(|error| format!("could not start process tracking: {error}"))?,
+    );
+    options.process_lifecycle = Some(tracker.clone());
+    options.process_registry = Some(tracker);
     if let Some(dir) = debug_dir {
         let debug = DebugLog::start(&dir, true)
             .map_err(|error| format!("could not start debug log in {}: {error}", dir.display()))?;
@@ -73,7 +91,42 @@ async fn server(arguments: impl Iterator<Item = String>) -> Result<(), String> {
         }
         options.debug = debug;
     }
+    let debug = options.debug.clone();
+    options.engine_administration = Some(Arc::new(
+        PiPortableEngine::with_commands(
+            root.clone(),
+            default_node_command(),
+            engine_install_command,
+        )
+        .with_diagnostic(Arc::new(move |text: &str| {
+            if !text.is_empty() {
+                debug.log(
+                    Entry::new(
+                        Level::Debug,
+                        "engine.install.raw",
+                        "engine installer output",
+                    )
+                    .data(serde_json::json!({"text": text})),
+                );
+            }
+        })),
+    ));
+    options.provider_administration = Some(Arc::new(PiProviderAdministration::new(root.clone())));
+    let runtime_store = store.clone();
     let runtime = Runtime::new(store, options);
+    let task_runtime = TaskRuntime::new(runtime.clone(), runtime_store);
+    let archive_tasks = task_runtime.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = archive_tasks.archive_due(now_ms).await;
+        }
+    });
     let handle = serve(
         runtime,
         ServeOptions {
@@ -100,15 +153,17 @@ async fn server(arguments: impl Iterator<Item = String>) -> Result<(), String> {
     tokio::signal::ctrl_c()
         .await
         .map_err(|error| format!("could not wait for Ctrl+C: {error}"))?;
+    task_runtime.shutdown().await;
     handle.shutdown().await;
     Ok(())
 }
 
 async fn check(arguments: Vec<String>) -> Result<(), String> {
     let mut index = 0;
-    let mut engine_command = vec!["pi".to_string()];
+    let mut engine_command = Vec::new();
+    let root = Store::default_root();
     let mut model = None;
-    let mut out = PathBuf::from("pi-check.jsonl");
+    let mut out = PathBuf::from("engine-check.jsonl");
     while index < arguments.len() {
         match arguments[index].as_str() {
             "--engine-command" => {
@@ -156,8 +211,15 @@ async fn check(arguments: Vec<String>) -> Result<(), String> {
         NEXT_CHECK.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&session_dir).map_err(|error| error.to_string())?;
+    let launch = PiEngine
+        .resolve_launch(
+            &root,
+            true,
+            (!engine_command.is_empty()).then_some(engine_command.as_slice()),
+        )
+        .map_err(|error| error.to_string())?;
     let command = build_command(&SessionSpec {
-        pi_command: engine_command,
+        pi_command: launch.command,
         working_dir: env::current_dir().map_err(|error| error.to_string())?,
         session_id: "aic-check".to_string(),
         session_dir: session_dir.clone(),
@@ -165,12 +227,11 @@ async fn check(arguments: Vec<String>) -> Result<(), String> {
         tools: None,
         thinking: None,
         system_prompt_file: None,
-        replace_system_prompt: false,
         skill_dirs: Vec::new(),
-        env: Vec::new(),
+        env: launch.env,
     })
     .map_err(|error| error.to_string())?;
-    let (session, mut events) = PiSession::start(command)
+    let (session, mut events) = PiSession::start(command, None, None)
         .await
         .map_err(|error| error.to_string())?;
     session
@@ -200,6 +261,7 @@ async fn check(arguments: Vec<String>) -> Result<(), String> {
                         "engine exited before settling (code {code:?}): {stderr_tail}"
                     ));
                 }
+                EventKind::ProcessTrackingFailed { .. } => {}
             }
             if Instant::now() >= deadline {
                 return Err("timed out waiting for agent_settled".to_string());
@@ -246,7 +308,7 @@ fn usage(message: impl Into<String>) -> String {
 fn print_help() {
     println!(
         r#"Usage:
-  aic-server [--port N] [--root DIR] [--ui DIR] [--lan | --no-lan] [--debug-dir DIR] [--engine-command CMD...]
+  aic-server [--port N] [--root DIR] [--ui DIR] [--lan | --no-lan] [--debug-dir DIR] [--engine-command CMD...] [--engine-install-command CMD...]
   aic-server check [--engine-command CMD...] [--model M] [--out FILE]
 
 Options:
@@ -256,13 +318,15 @@ Options:
   --lan                     Allow other devices on the network to connect
   --no-lan                  Listen only on loopback
   --debug-dir DIR           Write a searchable debug log under DIR
-  --engine-command CMD...   Command used to start the engine (default: pi)
+  --engine-command CMD...   Command used to start the agent engine
+  --engine-install-command CMD...
+                            Command used to install the portable agent engine
   --model M                 Model for the check command
-  --out FILE                JSONL output for the check command (default: pi-check.jsonl)
+  --out FILE                JSONL output for the check command (default: engine-check.jsonl)
   -h, --help                Show this help
 
 Examples:
-  aic-server --engine-command fake-pi
-  aic-server --engine-command cmd /c pi"#
+  aic-server --engine-command agent-engine
+  aic-server --engine-command cmd /c agent-engine"#
     );
 }

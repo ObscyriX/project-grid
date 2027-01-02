@@ -158,7 +158,7 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
             </TabsTrigger>
             <TabsTrigger value="git">
               <GitFork />
-              Git address
+              Git repository
             </TabsTrigger>
           </TabsList>
           <TabsContent value="new" className="space-y-3 pt-2">
@@ -297,7 +297,7 @@ export function ProjectDialog({ open, onOpenChange }: Props) {
           <TabsContent value="git" className="space-y-3 pt-2">
             <div className="space-y-1">
               <Label htmlFor="git-url">
-                Git address
+                Git repository
               </Label>
               <Input
                 id="git-url"

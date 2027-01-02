@@ -1,15 +1,48 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::{Arc, Once};
+use std::thread;
 use std::time::{Duration, Instant};
 
+use aic_agent::{
+    AgentProcessIdentity, AgentProcessLifecycle, AgentProcessOwner, EngineProcess, PreparedProcess,
+    ProcessAttachment,
+};
 use aic_debug::DebugLog;
+use aic_host::{ProcessError, ProcessKind, ProcessRegistry, ProcessSnapshot};
+use aic_pi::{PiPortableEngine, PiProviderAdministration};
 use aic_server::{serve, Runtime, RuntimeOptions, ServeOptions, ServerHandle};
 use aic_store::Store;
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+
+/*
+Prompt HTTP contract fixed by these tests:
+
+- GET /api/prompts and GET /api/projects/{project}/prompts return
+  {"sections":[PromptSection as JSON]}.
+- PromptSection JSON fields are exactly:
+  key, title, help, editable, placeholders, default_text, global_text,
+  project_text, source, text.
+- PUT /api/prompts/{key} and /api/projects/{project}/prompts/{key} accept
+  {"text": String} and return one PromptSection.
+- DELETE at either level returns the resolved PromptSection after reset.
+- Unknown key/project is 404; locked, missing placeholder and >8,000 character
+  text is 400. Broken prompt files are a visible 500, never fallback.
+- `replace_system_prompt` is absent. There is no prompt-replacement card field.
+
+Running HTTP contract:
+- GET /api/running is an all-project `RunningSnapshot`.
+- GET /api/running?metrics=true is the only process-metric refresh.
+- POST /api/running/processes/{opaque}/stop returns 204, unknown ID 404, and
+  remaining matching-process failure 500 with `remaining`.
+- Engine rows are created only for AI cards; runner rows come later.
+*/
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -45,11 +78,78 @@ struct Srv {
     _handle: ServerHandle,
 }
 
+#[derive(Debug, Default)]
+struct HttpProcesses {
+    rows: Mutex<Vec<ProcessSnapshot>>,
+    stopped: Mutex<Vec<String>>,
+    stop_error: Mutex<Option<ProcessError>>,
+}
+
+#[async_trait::async_trait]
+impl AgentProcessLifecycle for HttpProcesses {
+    fn prepare(&self, _command: &mut tokio::process::Command) -> PreparedProcess {
+        PreparedProcess(Box::new(()))
+    }
+
+    fn attach(
+        &self,
+        child: &tokio::process::Child,
+        _prepared: PreparedProcess,
+        owner: AgentProcessOwner,
+    ) -> ProcessAttachment {
+        ProcessAttachment {
+            engine: EngineProcess {
+                identity: AgentProcessIdentity {
+                    pid: child.id().unwrap_or(1),
+                    started_ms: 1,
+                },
+                owner,
+                tracking: true,
+            },
+            tracking_error: None,
+        }
+    }
+
+    fn engine_ended(&self, _engine: &EngineProcess) {}
+
+    async fn force_stop_tree(&self, _engine: &EngineProcess) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessRegistry for HttpProcesses {
+    fn command_started(&self, _owner: &AgentProcessOwner, _command_id: &str, _at_ms: u64) {}
+    fn command_finished(&self, _owner: &AgentProcessOwner, _command_id: &str, _at_ms: u64) {}
+
+    fn snapshot(&self) -> Result<Vec<ProcessSnapshot>, ProcessError> {
+        Ok(self.rows.lock().unwrap().clone())
+    }
+
+    async fn stop_background(&self, id: &str) -> Result<(), ProcessError> {
+        if let Some(error) = self.stop_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let count = rows.len();
+        rows.retain(|row| row.id != id);
+        if rows.len() == count {
+            return Err(ProcessError::Untracked);
+        }
+        self.stopped.lock().unwrap().push(id.into());
+        Ok(())
+    }
+}
+
 async fn srv() -> Srv {
     srv_with(|_| {}).await
 }
 
 async fn srv_with(change: impl FnOnce(&mut RuntimeOptions)) -> Srv {
+    srv_with_root(|options, _| change(options)).await
+}
+
+async fn srv_with_root(change: impl FnOnce(&mut RuntimeOptions, &Path)) -> Srv {
     let dir = TempDir::new().unwrap();
     let ui = dir.path().join("ui");
     std::fs::create_dir_all(ui.join("assets")).unwrap();
@@ -59,7 +159,7 @@ async fn srv_with(change: impl FnOnce(&mut RuntimeOptions)) -> Srv {
     let root = dir.path().join("home");
     let store = Arc::new(Store::new(&root));
     let mut options = RuntimeOptions::with_pi(vec![fake_pi()]);
-    change(&mut options);
+    change(&mut options, &root);
     let runtime = Runtime::new(store.clone(), options);
     let handle = serve(
         runtime,
@@ -105,11 +205,17 @@ impl Srv {
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         self.call(Method::POST, path, Some(body)).await
     }
+    async fn post_empty(&self, path: &str) -> (u16, Value) {
+        self.call(Method::POST, path, None).await
+    }
     async fn put(&self, path: &str, body: Value) -> (u16, Value) {
         self.call(Method::PUT, path, Some(body)).await
     }
     async fn patch(&self, path: &str, body: Value) -> (u16, Value) {
         self.call(Method::PATCH, path, Some(body)).await
+    }
+    async fn delete(&self, path: &str) -> (u16, Value) {
+        self.call(Method::DELETE, path, None).await
     }
 
     /// A project "demo" whose first card echoes.
@@ -161,6 +267,514 @@ fn bare_remote(parent: &Path, name: &str) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+fn has_standalone_pi(text: &str) -> bool {
+    text.split(|character: char| !character.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("pi"))
+}
+
+fn assert_neutral_engine_text(text: &str) {
+    assert!(text.to_ascii_lowercase().contains("engine"), "{text:?}");
+    assert!(!has_standalone_pi(text), "{text:?}");
+}
+
+fn sse_records(text: &str) -> Vec<Value> {
+    text.split("\n\n")
+        .filter(|frame| !frame.trim().is_empty())
+        .map(|frame| {
+            let mut event = None;
+            let mut data = None;
+            for line in frame.lines() {
+                if let Some(value) = line.strip_prefix("event: ") {
+                    event = Some(value);
+                } else if let Some(value) = line.strip_prefix("data: ") {
+                    data = Some(value);
+                }
+            }
+            let event = event.unwrap_or_else(|| panic!("SSE record has no event line: {frame:?}"));
+            let value: Value = serde_json::from_str(
+                data.unwrap_or_else(|| panic!("SSE record has no data line: {frame:?}")),
+            )
+            .unwrap_or_else(|error| panic!("invalid SSE JSON in {frame:?}: {error}"));
+            assert_eq!(
+                value["type"], event,
+                "event line and JSON type name the same record"
+            );
+            value
+        })
+        .collect()
+}
+
+/*
+ * Portable-engine HTTP contract for m6-04, fixed by the tests below.
+ *
+ * core/agent/src/lib.rs:
+ *   NodeStatus, EngineStatus, EngineInstallResult and EngineAdministration have the
+ *   signatures documented in core/pi/tests/install.rs. EngineStatus serializes exactly
+ *   as state/required_version/installed_version/node/error, where node serializes as
+ *   ok/version/minimum/error.
+ *
+ * core/server/src/runtime.rs:
+ *   pub async fn engine_status(&self) -> Result<EngineStatus, RuntimeError>
+ *   pub async fn install_engine(&self) -> Result<EngineStatus, RuntimeError>
+ *   pub async fn remove_engine(&self) -> Result<(), RuntimeError>
+ *   RuntimeOptions::with_pi(Vec<String>) remains the human-command constructor. A new
+ *   field `pub engine_administration: Option<Arc<dyn EngineAdministration>>` injects
+ *   PiPortableEngine::with_commands(root, node_command, install_command) into a test.
+ *
+ * core/server/src/http.rs:
+ *   GET /api/engine -> 200 EngineStatus, POST /api/engine/install -> 202 EngineStatus,
+ *   DELETE /api/engine -> 204. All three authenticate before doing anything.
+ *
+ * `--engine-install-command CMD...` is accepted by the real aic-server program. The
+ * command supplied here is a local shell stand-in; the tests never use a registry.
+ */
+
+struct EngineStandIn {
+    _dir: TempDir,
+    root_control: PathBuf,
+    node: Vec<String>,
+    install: Vec<String>,
+}
+
+impl EngineStandIn {
+    fn new(mode: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let root_control = dir.path().to_path_buf();
+        std::fs::write(root_control.join("install-mode.txt"), mode).unwrap();
+        let node = write_http_node_stand_in(&root_control);
+        let install = write_http_install_stand_in(&root_control);
+        Self {
+            _dir: dir,
+            root_control,
+            node,
+            install,
+        }
+    }
+
+    fn args(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root_control.join("install-args.txt"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn release(&self) {
+        std::fs::write(self.root_control.join("release.txt"), "go\n").unwrap();
+    }
+}
+
+async fn engine_srv(mode: &str) -> (Srv, EngineStandIn) {
+    let stand_in = EngineStandIn::new(mode);
+    let node = stand_in.node.clone();
+    let install = stand_in.install.clone();
+    let server = srv_with_root(move |options, root| {
+        options.engine_administration = Some(Arc::new(PiPortableEngine::with_commands(
+            root.to_path_buf(),
+            node,
+            install,
+        )));
+    })
+    .await;
+    (server, stand_in)
+}
+
+#[cfg(unix)]
+fn write_http_node_stand_in(dir: &Path) -> Vec<String> {
+    let script = dir.join("node.sh");
+    let control = format!("'{}'", dir.to_string_lossy().replace('\'', "'\"'\"'"));
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+control={control}
+if [ "$1" = "--version" ]; then echo "v26.0.0"; exit 0; fi
+[ -f "$1" ] || exit 7
+echo "stand-in portable 1.12.0"
+"#,
+            control = control,
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    vec!["sh".into(), script.to_string_lossy().into_owned()]
+}
+
+#[cfg(windows)]
+fn write_http_node_stand_in(dir: &Path) -> Vec<String> {
+    let script = dir.join("node.ps1");
+    std::fs::write(
+        &script,
+        r#"if ($args.Count -gt 0 -and $args[0] -eq '--version') {
+    Write-Output 'v26.0.0'
+    exit 0
+}
+if ($args.Count -eq 0 -or -not (Test-Path $args[0] -PathType Leaf)) { exit 7 }
+Write-Output 'stand-in portable 1.12.0'
+"#,
+    )
+    .unwrap();
+    vec![
+        "powershell.exe".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-File".into(),
+        script.to_string_lossy().into_owned(),
+    ]
+}
+
+#[cfg(unix)]
+fn write_http_install_stand_in(dir: &Path) -> Vec<String> {
+    let script = dir.join("install.sh");
+    let control = format!("'{}'", dir.to_string_lossy().replace('\'', "'\"'\"'"));
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+control={control}
+: > "$control/install-args.txt"
+for arg in "$@"; do printf '%s\n' "$arg" >> "$control/install-args.txt"; done
+mode=$(cat "$control/install-mode.txt")
+if [ "$mode" = "block" ]; then
+    while [ ! -f "$control/release.txt" ]; do sleep 0.02; done
+fi
+if [ "$mode" = "certificate-fail" ]; then
+    echo "@earendil-works/pi-coding-agent: UNABLE_TO_GET_ISSUER_CERT_LOCALLY" >&2
+    exit 10
+fi
+prefix=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--prefix" ]; then shift; prefix=$1; fi
+    shift
+done
+package="$prefix/node_modules/@earendil-works/pi-coding-agent"
+mkdir -p "$package/custom"
+printf '%s\n' '{{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{{"pi":"custom/stand-in.js"}}}}' > "$package/package.json"
+printf 'stand-in\n' > "$package/custom/stand-in.js"
+"#,
+            control = control,
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    vec!["sh".into(), script.to_string_lossy().into_owned()]
+}
+
+#[cfg(windows)]
+fn write_http_install_stand_in(dir: &Path) -> Vec<String> {
+    let script = dir.join("install.ps1");
+    let control = dir.to_string_lossy().replace('\'', "''");
+    std::fs::write(
+        &script,
+        format!(
+            r#"$control = '{control}'
+Set-Content "$control\install-args.txt" -Value @($args)
+$mode = (Get-Content "$control\install-mode.txt" -Raw).Trim()
+if ($mode -eq 'block') {{
+    while (-not (Test-Path "$control\release.txt")) {{ Start-Sleep -Milliseconds 20 }}
+}}
+if ($mode -eq 'certificate-fail') {{
+    [Console]::Error.WriteLine('@earendil-works/pi-coding-agent: UNABLE_TO_GET_ISSUER_CERT_LOCALLY')
+    exit 10
+}}
+$prefixIndex = [Array]::IndexOf($args, '--prefix')
+if ($prefixIndex -lt 0) {{ exit 20 }}
+$prefix = $args[$prefixIndex + 1]
+$package = Join-Path $prefix 'node_modules\@earendil-works\pi-coding-agent'
+New-Item (Join-Path $package 'custom') -ItemType Directory -Force | Out-Null
+@{{ name = '@earendil-works/pi-coding-agent'; version = '1.12.0'; bin = @{{ pi = 'custom/stand-in.js' }} }} |
+    ConvertTo-Json -Depth 5 |
+    Set-Content (Join-Path $package 'package.json')
+Set-Content (Join-Path $package 'custom\stand-in.js') -Value 'stand-in'
+"#,
+            control = control,
+        ),
+    )
+    .unwrap();
+    vec![
+        "powershell.exe".into(),
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-File".into(),
+        script.to_string_lossy().into_owned(),
+    ]
+}
+
+fn assert_engine_keys(status: &Value) {
+    let mut status_keys: Vec<&str> = status
+        .as_object()
+        .expect("engine status object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    status_keys.sort_unstable();
+    assert_eq!(
+        status_keys,
+        [
+            "error",
+            "installed_version",
+            "node",
+            "required_version",
+            "state",
+        ]
+    );
+    let mut node_keys: Vec<&str> = status["node"]
+        .as_object()
+        .expect("node status object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    node_keys.sort_unstable();
+    assert_eq!(node_keys, ["error", "minimum", "ok", "version"]);
+}
+
+async fn create_project_chat(s: &Srv, model: &str) -> String {
+    let (status, chat) = s
+        .post("/api/projects/demo/chats", json!({"title": "Contract"}))
+        .await;
+    assert_eq!(status, 200);
+    let id = chat["id"].as_str().unwrap().to_string();
+    let (status, _) = s
+        .patch(
+            &format!("/api/projects/demo/chats/{id}"),
+            json!({"model": model}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    id
+}
+
+fn running_process_rows() -> (Arc<HttpProcesses>, String) {
+    let processes = Arc::new(HttpProcesses::default());
+    let engine_id = "engine-1".to_string();
+    processes.rows.lock().unwrap().extend([
+        ProcessSnapshot {
+            kind: ProcessKind::Engine,
+            id: engine_id.clone(),
+            name: "test-engine".into(),
+            owner: AgentProcessOwner {
+                project_id: "demo".into(),
+                card_id: "main".into(),
+            },
+            members: vec![AgentProcessIdentity {
+                pid: std::process::id(),
+                started_ms: 1,
+            }],
+            tracking: true,
+        },
+        ProcessSnapshot {
+            kind: ProcessKind::Background,
+            id: "background/opaque".into(),
+            name: "node".into(),
+            owner: AgentProcessOwner {
+                project_id: "demo".into(),
+                card_id: "main".into(),
+            },
+            members: vec![
+                AgentProcessIdentity {
+                    pid: 100_001,
+                    started_ms: 2,
+                },
+                AgentProcessIdentity {
+                    pid: 100_002,
+                    started_ms: 3,
+                },
+            ],
+            tracking: true,
+        },
+        ProcessSnapshot {
+            kind: ProcessKind::Engine,
+            id: "engine-chat".into(),
+            name: "test-engine".into(),
+            owner: AgentProcessOwner {
+                project_id: "demo".into(),
+                card_id: "chat:chat-7".into(),
+            },
+            members: vec![AgentProcessIdentity {
+                pid: 100_003,
+                started_ms: 4,
+            }],
+            tracking: true,
+        },
+    ]);
+    (processes, engine_id)
+}
+
+#[tokio::test]
+async fn running_snapshot_has_exact_ai_process_and_recent_shapes() {
+    let (processes, engine_id) = running_process_rows();
+    let server = srv_with({
+        let processes = processes.clone();
+        move |options| {
+            options.process_lifecycle = Some(processes.clone());
+            options.process_registry = Some(processes);
+        }
+    })
+    .await;
+    server.demo(false).await;
+    let (status, _) = server
+        .patch(
+            "/api/projects/demo/cards/main",
+            json!({"model": "scenario:tool"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server
+        .post(
+            "/api/projects/demo/cards/main/message",
+            json!({"text": "run a command"}),
+        )
+        .await;
+    let snapshot = server
+        .until("one recent shell", "/api/running", |value| {
+            value["recent"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        })
+        .await;
+
+    let mut snapshot_keys = snapshot
+        .as_object()
+        .expect("snapshot object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    snapshot_keys.sort_unstable();
+    assert_eq!(
+        snapshot_keys,
+        ["background", "engines", "generated_ms", "recent", "shells"]
+    );
+    assert_eq!(snapshot["shells"], json!([]));
+    let recent = &snapshot["recent"][0];
+    assert_eq!(recent["id"], "ai:demo:main:call_1");
+    assert_eq!(recent["source"], "ai");
+    assert_eq!(recent["result"], "success");
+    assert_eq!(recent["project_id"], "demo");
+    assert_eq!(recent["card_id"], "main");
+    assert_eq!(recent["command"], "echo hi");
+    let background = &snapshot["background"][0];
+    assert_eq!(background["id"], "background/opaque");
+    assert_eq!(background["child_count"], 1);
+    assert_eq!(background["cpu_percent"], Value::Null);
+    assert_eq!(background["memory_bytes"], Value::Null);
+    let engines = snapshot["engines"].as_array().expect("engines array");
+    assert_eq!(engines.len(), 2);
+    let engine = engines
+        .iter()
+        .find(|row| row["id"] == engine_id)
+        .expect("card engine");
+    assert_eq!(engine["id"], engine_id);
+    assert_eq!(engine["tracking"], true);
+    assert_eq!(engine["cpu_percent"], Value::Null);
+    assert_eq!(engine["memory_bytes"], Value::Null);
+    let chat = engines
+        .iter()
+        .find(|row| row["card_id"] == "chat:chat-7")
+        .expect("User Chat engine");
+    assert_eq!(chat["card_name"], "User Chat");
+
+    let (status, metrics) = server.get("/api/running?metrics=true").await;
+    assert_eq!(status, 200);
+    assert!(metrics["generated_ms"].as_u64().is_some());
+}
+
+#[tokio::test]
+async fn running_process_stop_uses_an_encoded_opaque_id_and_safe_statuses() {
+    let (processes, _) = running_process_rows();
+    let server = srv_with({
+        let processes = processes.clone();
+        move |options| {
+            options.process_lifecycle = Some(processes.clone());
+            options.process_registry = Some(processes);
+        }
+    })
+    .await;
+    server.demo(false).await;
+
+    let (status, body) = server
+        .post_empty("/api/running/processes/background%2Fopaque/stop")
+        .await;
+    assert_eq!((status, body), (204, Value::Null));
+    assert_eq!(
+        processes.stopped.lock().unwrap().as_slice(),
+        ["background/opaque"]
+    );
+
+    let (status, body) = server
+        .post_empty("/api/running/processes/not-registered/stop")
+        .await;
+    assert_eq!(status, 404);
+    assert_eq!(body["error"], "process is not tracked");
+
+    processes.rows.lock().unwrap().push(ProcessSnapshot {
+        kind: ProcessKind::Background,
+        id: "background/opaque".into(),
+        name: "node".into(),
+        owner: AgentProcessOwner {
+            project_id: "demo".into(),
+            card_id: "main".into(),
+        },
+        members: vec![
+            AgentProcessIdentity {
+                pid: 100_003,
+                started_ms: 4,
+            },
+            AgentProcessIdentity {
+                pid: 100_004,
+                started_ms: 5,
+            },
+        ],
+        tracking: true,
+    });
+    *processes.stop_error.lock().unwrap() = Some(ProcessError::StillRunning { remaining: 2 });
+    let (status, body) = server
+        .post_empty("/api/running/processes/background%2Fopaque/stop")
+        .await;
+    assert_eq!(status, 500);
+    assert_eq!(body["remaining"], 2);
+    assert!(!body["error"].as_str().unwrap().contains("100001"));
+}
+
+#[tokio::test]
+async fn process_errors_keep_remaining_counts_only_when_typed() {
+    let (processes, _) = running_process_rows();
+    let server = srv_with({
+        let processes = processes.clone();
+        move |options| {
+            options.process_lifecycle = Some(processes.clone());
+            options.process_registry = Some(processes);
+        }
+    })
+    .await;
+    server.demo(false).await;
+
+    *processes.stop_error.lock().unwrap() = Some(ProcessError::StillRunning { remaining: 2 });
+    let (status, body) = server
+        .post_empty("/api/running/processes/background%2Fopaque/stop")
+        .await;
+    assert_eq!(status, 500);
+    assert_eq!(body["remaining"], 2);
+
+    *processes.stop_error.lock().unwrap() =
+        Some(ProcessError::Failed("registry scan was unavailable".into()));
+    let (status, body) = server
+        .post_empty("/api/running/processes/background%2Fopaque/stop")
+        .await;
+    assert_eq!(status, 500);
+    assert_eq!(body["error"], "registry scan was unavailable");
+    assert!(body.get("remaining").is_none());
+}
+
 #[tokio::test]
 async fn api_calls_need_the_token_and_the_ui_does_not() {
     let s = srv().await;
@@ -206,6 +820,161 @@ async fn api_calls_need_the_token_and_the_ui_does_not() {
         .await
         .unwrap();
     assert_eq!(asset.text().await.unwrap(), "console.log('aic')");
+}
+
+#[tokio::test]
+async fn engine_status_install_poll_and_remove_use_the_documented_contract() {
+    const PACKAGE: &str = "@earendil-works/pi-coding-agent";
+    let (s, stand_in) = engine_srv("block").await;
+
+    for request in [
+        reqwest::Client::new()
+            .get(format!("{}/api/engine", s.base))
+            .build()
+            .unwrap(),
+        reqwest::Client::new()
+            .post(format!("{}/api/engine/install", s.base))
+            .build()
+            .unwrap(),
+        reqwest::Client::new()
+            .delete(format!("{}/api/engine", s.base))
+            .build()
+            .unwrap(),
+    ] {
+        let response = reqwest::Client::new()
+            .execute(request)
+            .await
+            .expect("unauthenticated request sent");
+        assert_eq!(response.status().as_u16(), 401);
+    }
+
+    let (status, missing) = s.get("/api/engine").await;
+    assert_eq!(status, 200);
+    assert_engine_keys(&missing);
+    assert_eq!(missing["state"], "missing");
+    assert_eq!(missing["required_version"], "1.12.0");
+    assert_eq!(missing["installed_version"], Value::Null);
+    assert_eq!(
+        missing["node"],
+        json!({
+            "ok": true,
+            "version": "26.0.0",
+            "minimum": "22.19.0",
+            "error": null
+        })
+    );
+    assert_eq!(missing["error"], Value::Null);
+    assert!(
+        stand_in.args().is_empty(),
+        "reading status must not start the stand-in installer"
+    );
+
+    let (status, installing) = s.post_empty("/api/engine/install").await;
+    assert_eq!(status, 202);
+    assert_engine_keys(&installing);
+    assert_eq!(installing["state"], "installing");
+    assert!(!installing.to_string().contains(PACKAGE));
+
+    let (status, busy) = s.post_empty("/api/engine/install").await;
+    assert_eq!(status, 409);
+    assert!(!busy.to_string().contains(PACKAGE));
+    let (status, busy) = s.delete("/api/engine").await;
+    assert_eq!(status, 409, "removal is refused during an install");
+    assert!(!busy.to_string().contains(PACKAGE));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stand_in.args().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        stand_in.args(),
+        [
+            "install".to_string(),
+            "--ignore-scripts".to_string(),
+            "--prefix".to_string(),
+            s.store
+                .root()
+                .join("engine")
+                .join(".installing")
+                .to_string_lossy()
+                .into_owned(),
+            format!("{PACKAGE}@1.12.0"),
+        ],
+        "the server uses the injected install command"
+    );
+    stand_in.release();
+
+    let ready = s
+        .until("portable engine ready", "/api/engine", |status| {
+            status["state"] == "ready"
+        })
+        .await;
+    assert_engine_keys(&ready);
+    assert_eq!(ready["installed_version"], "1.12.0");
+    assert!(!ready.to_string().contains(PACKAGE));
+
+    assert_eq!(s.delete("/api/engine").await, (204, Value::Null));
+    let removed = s.get("/api/engine").await;
+    assert_eq!(removed.0, 200);
+    assert_eq!(removed.1["state"], "missing");
+    assert!(!removed.1.to_string().contains(PACKAGE));
+}
+
+#[tokio::test]
+async fn engine_install_poll_can_reach_failed_without_leaking_its_package() {
+    let (s, stand_in) = engine_srv("certificate-fail").await;
+    let (status, installing) = s.post_empty("/api/engine/install").await;
+    assert_eq!(status, 202);
+    assert_eq!(installing["state"], "installing");
+
+    let failed = s
+        .until("portable engine failure", "/api/engine", |status| {
+            status["state"] == "failed"
+        })
+        .await;
+    assert_engine_keys(&failed);
+    let error = failed["error"].as_str().expect("failure detail");
+    assert!(
+        error.contains("UNABLE_TO_GET_ISSUER_CERT_LOCALLY"),
+        "{error:?}"
+    );
+    assert!(error.to_ascii_lowercase().contains("engine"), "{error:?}");
+    assert!(
+        !failed
+            .to_string()
+            .contains("@earendil-works/pi-coding-agent"),
+        "{failed}"
+    );
+    assert!(!stand_in.args().is_empty(), "the installer really ran");
+}
+
+#[tokio::test]
+async fn engine_removal_is_refused_while_a_local_cards_agent_runs() {
+    let (s, _) = engine_srv("ok").await;
+    s.demo(false).await;
+    assert_eq!(
+        s.post("/api/projects/demo/cards/main/start", json!({}))
+            .await
+            .0,
+        200
+    );
+    s.until(
+        "local agent to start",
+        "/api/projects/demo/cards/main/status",
+        |status| status["state"] == "idle",
+    )
+    .await;
+
+    let (status, refused) = s.delete("/api/engine").await;
+    assert_eq!(status, 409);
+    assert!(refused["error"].is_string());
+    assert_eq!(
+        s.post("/api/projects/demo/cards/main/stop", json!({}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(s.delete("/api/engine").await, (204, Value::Null));
 }
 
 #[tokio::test]
@@ -409,7 +1178,10 @@ async fn cards_can_be_added_changed_and_removed() {
         (changed["name"].as_str(), changed["model"].as_str()),
         (Some("Helper"), Some("scenario:slow"))
     );
-    assert_eq!(changed["replace_system_prompt"], true);
+    assert!(
+        changed.get("replace_system_prompt").is_none(),
+        "the compatibility PATCH field is accepted and ignored"
+    );
     assert_eq!(
         changed["tools"],
         json!(["read"]),
@@ -429,6 +1201,169 @@ async fn cards_can_be_added_changed_and_removed() {
             .await
             .0,
         404
+    );
+}
+
+#[tokio::test]
+async fn prompt_catalogs_resolve_global_and_project_overrides_in_order() {
+    let s = srv().await;
+    s.demo(false).await;
+
+    let (status, catalog) = s.get("/api/prompts").await;
+    assert_eq!(status, 200);
+    let sections = catalog["sections"].as_array().unwrap();
+    let keys: Vec<&str> = sections
+        .iter()
+        .map(|section| section["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "ask_first",
+            "questions",
+            "memory",
+            "notes",
+            "scripts",
+            "user_chat",
+            "tools",
+            "safety",
+            "worker_limits",
+            "handoff",
+            "devices",
+            "new_cards",
+            "user_chat_actions",
+        ]
+    );
+    let questions = sections
+        .iter()
+        .find(|section| section["key"] == "questions")
+        .unwrap();
+    assert_eq!(questions["editable"], false);
+    assert!(questions["global_text"].is_null());
+    assert!(questions["project_text"].is_null());
+    assert_eq!(questions["source"], "default");
+    for section in sections {
+        assert!(section["project_text"].is_null());
+        assert_eq!(section["source"], "default");
+    }
+
+    let (status, saved_global) = s
+        .put("/api/prompts/ask_first", json!({"text": "Ask globally."}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved_global["source"], "global");
+    assert_eq!(saved_global["global_text"], "Ask globally.");
+
+    let (status, project) = s.get("/api/projects/demo/prompts").await;
+    assert_eq!(status, 200);
+    let ask = project["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["key"] == "ask_first")
+        .unwrap();
+    assert_eq!(ask["source"], "global");
+    assert_eq!(ask["text"], "Ask globally.");
+    assert!(ask["project_text"].is_null());
+
+    let (status, saved_project) = s
+        .put(
+            "/api/projects/demo/prompts/ask_first",
+            json!({"text": "Ask for this project."}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved_project["source"], "project");
+    assert_eq!(saved_project["text"], "Ask for this project.");
+
+    let (status, same_as_global) = s
+        .put(
+            "/api/projects/demo/prompts/ask_first",
+            json!({"text": "Ask globally."}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(same_as_global["source"], "global");
+    assert!(s
+        .store
+        .load_project_prompts("demo")
+        .unwrap()
+        .get("ask_first")
+        .is_none());
+
+    s.put(
+        "/api/projects/demo/prompts/ask_first",
+        json!({"text": "Ask for this project."}),
+    )
+    .await;
+    let (status, reset_project) = s.delete("/api/projects/demo/prompts/ask_first").await;
+    assert_eq!(status, 200);
+    assert_eq!(reset_project["source"], "global");
+    assert_eq!(reset_project["text"], "Ask globally.");
+
+    let (status, reset_global) = s.delete("/api/prompts/ask_first").await;
+    assert_eq!(status, 200);
+    assert_eq!(reset_global["source"], "default");
+    assert!(reset_global["global_text"].is_null());
+}
+
+#[tokio::test]
+async fn prompt_mutations_validate_keys_placeholders_and_length() {
+    let s = srv().await;
+    s.demo(false).await;
+
+    assert_eq!(
+        s.put("/api/prompts/tools", json!({"text": "custom"}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        s.put("/api/prompts/notes", json!({"text": "{notes} and {plan}"}),)
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        s.put(
+            "/api/prompts/ask_first",
+            json!({"text": "😀".repeat(8_001)}),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        s.put("/api/prompts/not-a-section", json!({"text": "x"}))
+            .await
+            .0,
+        404
+    );
+    assert_eq!(s.get("/api/projects/nope/prompts").await.0, 404);
+
+    let (status, blank) = s.put("/api/prompts/ask_first", json!({"text": ""})).await;
+    assert_eq!(status, 200);
+    assert_eq!(blank["text"], "");
+}
+
+#[tokio::test]
+async fn broken_prompt_json_is_visible_at_the_route_and_never_falls_back() {
+    let s = srv().await;
+    s.demo(false).await;
+    std::fs::write(s.store.root().join("prompts.json"), "{broken").unwrap();
+
+    let (status, error) = s.get("/api/prompts").await;
+    assert_eq!(status, 500);
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("prompt"));
+    assert!(
+        !serde_json::to_string(&error)
+            .unwrap()
+            .contains("\"sections\""),
+        "a broken file is not replaced with built-in text"
     );
 }
 
@@ -1361,6 +2296,7 @@ fn the_program_explains_itself() {
             "--root",
             "--ui",
             "--engine-command",
+            "--engine-install-command",
             "check",
             "--model",
             "--out",
@@ -1374,6 +2310,7 @@ fn the_program_explains_itself() {
                 "{flag} output should mention {needle}"
             );
         }
+        assert_neutral_engine_text(&text);
     }
     let unknown = Command::new(env!("CARGO_BIN_EXE_aic-server"))
         .arg("--frobnicate")
@@ -1381,6 +2318,71 @@ fn the_program_explains_itself() {
         .unwrap();
     assert_eq!(unknown.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&unknown.stderr).contains("--help"));
+}
+
+#[tokio::test]
+async fn the_program_accepts_an_install_command_and_starts_without_an_engine() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = TempDir::new().unwrap();
+    let ui = dir.path().join("ui");
+    std::fs::create_dir_all(&ui).unwrap();
+    std::fs::write(ui.join("index.html"), "<html>no-engine page</html>").unwrap();
+    let root = dir.path().join("home");
+    let empty_path = dir.path().join("empty-path");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let stand_in = EngineStandIn::new("ok");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aic-server"))
+        .args(["--port", "0", "--root"])
+        .arg(&root)
+        .arg("--ui")
+        .arg(&ui)
+        .arg("--engine-install-command")
+        .args(&stand_in.install)
+        .env("PATH", &empty_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("aic-server starts without an engine");
+
+    let stdout = child.stdout.take().unwrap();
+    let line = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        line
+    })
+    .await
+    .expect("server address reader");
+    let address = line.trim().to_string();
+    let (base, token) = address
+        .split_once("/?token=")
+        .unwrap_or_else(|| panic!("no server address printed: {address:?}"));
+
+    let client = reqwest::Client::new();
+    let page = client.get(base).send().await.expect("page served");
+    assert_eq!(page.status().as_u16(), 200);
+    assert_eq!(page.text().await.unwrap(), "<html>no-engine page</html>");
+    let engine: Value = client
+        .get(format!("{base}/api/engine"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("engine status served")
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(engine["state"], "missing");
+    assert_eq!(engine["node"]["ok"], false);
+    assert_engine_keys(&engine);
+    assert!(!engine
+        .to_string()
+        .contains("@earendil-works/pi-coding-agent"));
+    assert!(stand_in.args().is_empty(), "startup starts no install");
+
+    child.kill().unwrap();
+    let _ = child.wait();
 }
 
 /// The stand-in network address the test server listens on when network access is on.
@@ -1582,7 +2584,7 @@ async fn devices_can_be_added_checked_used_and_removed() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(check["ok"], true);
-    assert!(check["engine"].as_str().unwrap().starts_with("fake-pi "));
+    assert_neutral_engine_text(check["engine"].as_str().unwrap());
     assert_eq!(
         s.call(Method::POST, &format!("{devices}/ghost/check"), None)
             .await
@@ -1666,6 +2668,155 @@ fn logged_request<'a>(all: &'a [Value], method: &str, path: &str, status: u64) -
                 && l["data"]["status"] == status
         })
         .unwrap_or_else(|| panic!("no http.request for {method} {path} {status}"))
+}
+
+#[tokio::test]
+async fn provider_routes_save_only_non_secret_status_and_map_errors() {
+    let logs = TempDir::new().unwrap();
+    let debug = DebugLog::start(logs.path(), false).unwrap();
+    let run = debug.run_dir().unwrap();
+    let s = srv_with_root(move |options, root| {
+        std::fs::create_dir_all(root.join("engine").join("runtime")).unwrap();
+        std::fs::create_dir_all(root.join("engine").join("agent")).unwrap();
+        options.provider_administration =
+            Some(Arc::new(PiProviderAdministration::new(root.to_path_buf())));
+        options.debug = debug;
+    })
+    .await;
+
+    let (status, listed) = s.get("/api/providers").await;
+    assert_eq!(status, 200);
+    assert!(listed.as_array().unwrap().iter().any(|row| {
+        row["id"] == "anthropic" && row["kind"] == "builtin" && row["signed_in"] == false
+    }));
+
+    let secret = "provider-route-secret";
+    let (status, saved) = s
+        .put(
+            "/api/providers/anthropic/credential",
+            json!({"token": secret}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["id"], "anthropic");
+    assert!(!saved.to_string().contains(secret));
+
+    assert_eq!(
+        s.put(
+            "/api/providers/anthropic/credential",
+            json!({"token": "   "}),
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        s.put(
+            "/api/providers/unknown/credential",
+            json!({"token": "other-secret"}),
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        s.delete("/api/providers/anthropic/credential").await.0,
+        204
+    );
+    assert_eq!(
+        s.put(
+            "/api/providers/anthropic/credential",
+            json!({"token": 42}),
+        )
+        .await
+        .0,
+        400
+    );
+
+    let all = log_lines(&run.join("all.jsonl"));
+    assert!(all
+        .iter()
+        .filter(|line| line["event"] == "http.request")
+        .all(|line| !line.to_string().contains(secret)));
+    let projects = s.store.root().join("projects");
+    if projects.exists() {
+        assert!(files_under(&projects)
+            .iter()
+            .all(|(_, text)| !text.contains(secret)));
+    }
+}
+
+#[tokio::test]
+async fn gateway_routes_create_edit_refresh_and_remove() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let model_server = thread::spawn(move || {
+        for (models, status) in [
+            ("m-a,m-b", "200 OK"),
+            ("m-a,m-c", "200 OK"),
+            ("m-c", "200 OK"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]);
+            assert!(request.starts_with("GET /models HTTP/"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer gateway-secret"));
+            let data = models
+                .split(',')
+                .map(|id| json!({"id": id}))
+                .collect::<Vec<_>>();
+            let body = json!({"data": data}).to_string();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let address_for_body = address.clone();
+    let s = srv_with_root(move |options, root| {
+        std::fs::create_dir_all(root.join("engine").join("runtime")).unwrap();
+        std::fs::create_dir_all(root.join("engine").join("agent")).unwrap();
+        options.provider_administration =
+            Some(Arc::new(PiProviderAdministration::new(root.to_path_buf())));
+    })
+    .await;
+    let body = json!({
+        "name": "Local models",
+        "address": address_for_body,
+        "token": "gateway-secret"
+    });
+
+    let (status, created) = s.post("/api/providers/gateways", body.clone()).await;
+    assert_eq!(status, 201);
+    assert_eq!(created["kind"], "gateway");
+    assert_eq!(created["model_count"], 2);
+    assert!(!created.to_string().contains("gateway-secret"));
+    let id = created["id"].as_str().unwrap();
+
+    let (status, updated) = s
+        .put(
+            &format!("/api/providers/gateways/{id}"),
+            json!({"name": "Updated", "address": address, "token": "gateway-secret"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(updated["name"], "Updated");
+    assert_eq!(updated["model_count"], 2);
+
+    let (status, refreshed) = s
+        .post_empty(&format!("/api/providers/gateways/{id}/refresh"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(refreshed["model_count"], 1);
+    model_server.join().unwrap();
+    assert_eq!(
+        s.delete(&format!("/api/providers/gateways/{id}")).await.0,
+        204
+    );
 }
 
 #[tokio::test]
@@ -2044,7 +3195,10 @@ async fn card_position_and_clone_template_over_http() {
         .unwrap();
 
     let (status, cloned) = s
-        .post("/api/projects/demo/clone-template", json!({"name": "Demo Copy"}))
+        .post(
+            "/api/projects/demo/clone-template",
+            json!({"name": "Demo Copy"}),
+        )
         .await;
     assert_eq!(status, 200);
     assert_eq!(cloned["id"], "demo-copy");
@@ -2122,7 +3276,10 @@ async fn media_listing_streaming_and_card_attachments_over_http() {
         .client
         .get(format!("{}/api/projects/demo/media/file", s.base))
         .bearer_auth(&s._handle.token)
-        .query(&[("path", work_dir.join("ignore.bin").to_string_lossy().as_ref())])
+        .query(&[(
+            "path",
+            work_dir.join("ignore.bin").to_string_lossy().as_ref(),
+        )])
         .send()
         .await
         .unwrap();
@@ -2201,6 +3358,20 @@ async fn media_listing_streaming_and_card_attachments_over_http() {
     assert_eq!(resp.status().as_u16(), 400);
 }
 
+/*
+Project-chat HTTP contract for m6-03 (fixed by these tests):
+- POST /messages accepts {"text": string, "retry"?: true}; retry is explicit.
+- Thread JSON contains assistant message `"outcome"` values completed, failed,
+  timed_out, or stopped.
+- Snapshot JSON is at most 48 KiB. Shortened prompt, plan and memory values are
+  marked with `prompt_shortened`, `plan_shortened` and `memory_shortened` booleans.
+- Model conversation includes at most 12 recent messages and at most 24 KiB total.
+- Non-stream failures return {"error", "outcome", "chat"} and remain 409 today.
+- SSE is `event: <name>\n` followed by `data: <JSON>\n\n`; JSON also has the same
+  `"type"` name. Terminal records are `done` (completed/stopped) or `error` (failed).
+- POST /abort returns {"aborted": bool}; stopping saves an assistant outcome "stopped".
+- GET ?limit=N is a tail in saved order.
+*/
 #[tokio::test]
 async fn project_chats_over_http() {
     let s = srv().await;
@@ -2225,10 +3396,7 @@ async fn project_chats_over_http() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(updated["messages"].as_array().unwrap().len(), 2);
-    assert!(!updated["messages"][1]["text"]
-        .as_str()
-        .unwrap()
-        .is_empty());
+    assert!(!updated["messages"][1]["text"].as_str().unwrap().is_empty());
 
     let (status, second) = s
         .post(
@@ -2272,4 +3440,473 @@ async fn project_chats_over_http() {
 
     let (status, _) = s.get(&format!("/api/projects/demo/chats/{chat_id}")).await;
     assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn project_chat_context_and_model_conversation_are_bounded() {
+    let s = srv().await;
+    s.demo(false).await;
+    let mut project = s.store.load_project("demo").unwrap();
+    project.limits.max_cards = 32;
+    s.store.save_project(&project).unwrap();
+
+    for index in 0..8 {
+        let id = format!("card-{index}");
+        s.store
+            .add_card(
+                "demo",
+                aic_store::NewCard {
+                    name: format!("Card {index}"),
+                    model: Some("scenario:echo".into()),
+                    parent: Some("main".into()),
+                    created_by: "human".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        s.store
+            .write_card_file(
+                "demo",
+                &id,
+                aic_store::CardFile::Prompt,
+                &"p".repeat(20_000),
+            )
+            .unwrap();
+        s.store
+            .write_card_file("demo", &id, aic_store::CardFile::Plan, &"q".repeat(20_000))
+            .unwrap();
+    }
+    s.store
+        .add_card(
+            "demo",
+            aic_store::NewCard {
+                name: "Broken".into(),
+                model: Some("scenario:error".into()),
+                parent: Some("main".into()),
+                created_by: "human".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    std::fs::write(
+        s.store.project_dir("demo").join("memory.md"),
+        "m".repeat(80_000),
+    )
+    .unwrap();
+    assert_eq!(
+        s.post(
+            "/api/projects/demo/cards/broken/message",
+            json!({"text": "fail"})
+        )
+        .await
+        .0,
+        202
+    );
+    s.until(
+        "the broken card to retain its error",
+        "/api/projects/demo/cards/broken/status",
+        |status| {
+            status["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("404")
+        },
+    )
+    .await;
+
+    let chat_id = create_project_chat(&s, "scenario:echo").await;
+    let (status, context) = s
+        .get(&format!("/api/projects/demo/chats/{chat_id}/context"))
+        .await;
+    assert_eq!(status, 200);
+    let snapshot = &context["snapshot"];
+    assert!(
+        serde_json::to_vec(snapshot).unwrap().len() <= 48 * 1024,
+        "snapshot is bounded"
+    );
+    let cards = snapshot["cards"].as_array().unwrap();
+    assert!(cards.len() >= 10, "every card identity is kept");
+    for index in 0..8 {
+        let card = cards
+            .iter()
+            .find(|card| card["id"] == format!("card-{index}"))
+            .unwrap_or_else(|| panic!("card-{index} identity missing"));
+        assert_eq!(card["name"], format!("Card {index}"));
+        assert_eq!(card["parent"], "main");
+        assert_eq!(card["model"], "scenario:echo");
+        assert!(card["state"].is_string());
+        assert_eq!(card["prompt_shortened"], true);
+        assert_eq!(card["plan_shortened"], true);
+    }
+    assert_eq!(snapshot["memory_shortened"], true);
+    let broken = cards
+        .iter()
+        .find(|card| card["id"] == "broken")
+        .expect("broken identity");
+    assert!(broken["last_error"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("404"));
+
+    for index in 0..20 {
+        s.store
+            .append_project_chat_message(
+                "demo",
+                &chat_id,
+                if index % 2 == 0 { "user" } else { "assistant" },
+                &format!("history-{index:02}-{}", "x".repeat(5000)),
+            )
+            .unwrap();
+    }
+    let (status, updated) = s
+        .post(
+            &format!("/api/projects/demo/chats/{chat_id}/messages"),
+            json!({"text": "newest-request"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let assistant = updated["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(assistant["outcome"], "completed");
+    let echoed_conversation = assistant["text"].as_str().unwrap();
+    assert!(echoed_conversation.len() <= 24 * 1024);
+    assert!(echoed_conversation.contains("newest-request"));
+    assert!(
+        !echoed_conversation.contains("history-00"),
+        "the full thread is not resent"
+    );
+    assert!(
+        echoed_conversation.matches("User:").count()
+            + echoed_conversation.matches("Assistant:").count()
+            <= 12
+    );
+}
+
+#[tokio::test]
+async fn project_chat_failed_turns_are_saved_and_reported() {
+    let s = srv().await;
+    s.demo(false).await;
+    let chat_id = create_project_chat(&s, "scenario:error").await;
+    let (status, failed) = s
+        .post(
+            &format!("/api/projects/demo/chats/{chat_id}/messages"),
+            json!({"text": "please answer"}),
+        )
+        .await;
+    assert_eq!(status, 409);
+    assert_eq!(failed["outcome"], "failed");
+    assert!(failed["error"].as_str().unwrap_or("").starts_with("404"));
+    let messages = failed["chat"]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["outcome"], "failed");
+    assert!(!messages[1]["text"].as_str().unwrap_or("").is_empty());
+
+    let (status, saved) = s.get(&format!("/api/projects/demo/chats/{chat_id}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        saved["messages"].as_array().unwrap().last().unwrap()["outcome"],
+        "failed"
+    );
+}
+
+#[tokio::test]
+async fn project_chat_limit_returns_an_ordered_tail() {
+    let s = srv().await;
+    s.demo(false).await;
+    let chat_id = create_project_chat(&s, "scenario:echo").await;
+    for text in ["one", "two", "three", "four", "five"] {
+        s.store
+            .append_project_chat_message("demo", &chat_id, "user", text)
+            .unwrap();
+    }
+
+    let (status, tail) = s
+        .get(&format!("/api/projects/demo/chats/{chat_id}?limit=3"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        tail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["three", "four", "five"]
+    );
+}
+
+#[tokio::test]
+async fn project_chat_streams_matching_event_names_and_terminal_outcomes() {
+    let s = srv().await;
+    s.demo(false).await;
+    let chat_id = create_project_chat(&s, "scenario:echo").await;
+    let response = s
+        .client
+        .post(format!(
+            "{}/api/projects/demo/chats/{chat_id}/messages/stream",
+            s.base
+        ))
+        .bearer_auth("secret")
+        .json(&json!({"text": "stream me"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let completed = sse_records(&response.text().await.unwrap());
+    assert!(completed
+        .iter()
+        .any(|record| record["type"] == "text_delta"));
+    let done = completed
+        .iter()
+        .find(|record| record["type"] == "done")
+        .expect("completed stream sends done");
+    assert_eq!(done["outcome"], "completed");
+    assert_eq!(
+        done["chat"]["messages"].as_array().unwrap().last().unwrap()["outcome"],
+        "completed"
+    );
+
+    let chat_id = create_project_chat(&s, "scenario:error").await;
+    let failed_text = s
+        .client
+        .post(format!(
+            "{}/api/projects/demo/chats/{chat_id}/messages/stream",
+            s.base
+        ))
+        .bearer_auth("secret")
+        .json(&json!({"text": "fail stream"}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let failed = sse_records(&failed_text);
+    assert!(!failed.iter().any(|record| record["type"] == "done"));
+    let error = failed
+        .iter()
+        .find(|record| record["type"] == "error")
+        .expect("failed stream sends error");
+    assert_eq!(error["outcome"], "failed");
+    assert!(error["error"].as_str().unwrap_or("").starts_with("404"));
+    assert_eq!(
+        error["chat"]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["outcome"],
+        "failed"
+    );
+}
+
+#[tokio::test]
+async fn project_chat_abort_saves_stopped_and_streams_done_once() {
+    let s = srv().await;
+    s.demo(false).await;
+    let chat_id = create_project_chat(&s, "scenario:slow").await;
+    let abort_path = format!("/api/projects/demo/chats/{chat_id}/abort");
+    let (status, before) = s.post(&abort_path, json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(before, json!({"aborted": false}));
+
+    let response = s
+        .client
+        .post(format!(
+            "{}/api/projects/demo/chats/{chat_id}/messages/stream",
+            s.base
+        ))
+        .bearer_auth("secret")
+        .json(&json!({"text": "go slowly"}))
+        .send()
+        .await
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let aborted = loop {
+        let (status, body) = s.post(&abort_path, json!({})).await;
+        assert_eq!(status, 200);
+        if body["aborted"] == true {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "chat did not become active");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(aborted, json!({"aborted": true}));
+    let records = sse_records(&response.text().await.unwrap());
+    let terminals: Vec<&Value> = records
+        .iter()
+        .filter(|record| matches!(record["type"].as_str(), Some("done" | "error")))
+        .collect();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0]["type"], "done");
+    assert_eq!(terminals[0]["outcome"], "stopped");
+    assert_eq!(
+        terminals[0]["chat"]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["outcome"],
+        "stopped"
+    );
+    let (status, after) = s.post(&abort_path, json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(after, json!({"aborted": false}));
+}
+
+#[tokio::test]
+async fn project_chat_card_blocks_create_workers_or_save_visible_failures() {
+    let s = srv().await;
+    s.demo(false).await;
+    let chat_id = create_project_chat(&s, "scenario:echo").await;
+    let valid =
+        "I will create this card.\n```aic-new-card\nname: Helper\nprompt: Help with tests.\n```";
+    let (status, created) = s
+        .post(
+            &format!("/api/projects/demo/chats/{chat_id}/messages"),
+            json!({"text": valid}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let message = created["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["outcome"], "completed");
+    assert!(!message["text"].as_str().unwrap().contains("aic-new-card"));
+    assert!(message["text"].as_str().unwrap().contains("Helper"));
+    let project = s.store.load_project("demo").unwrap();
+    let helper = project
+        .cards
+        .iter()
+        .find(|card| card.id == "helper")
+        .unwrap();
+    assert_eq!(helper.parent.as_deref(), Some("main"));
+    assert_eq!(
+        s.store
+            .read_card_file("demo", "helper", aic_store::CardFile::Prompt)
+            .unwrap(),
+        "Help with tests."
+    );
+
+    let malformed = "This block is malformed.\n```aic-new-card\nname: Missing Prompt\n```";
+    let (status, rejected) = s
+        .post(
+            &format!("/api/projects/demo/chats/{chat_id}/messages"),
+            json!({"text": malformed}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let explanation = rejected["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(explanation["outcome"], "failed");
+    assert!(explanation["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("could not"));
+
+    let refused =
+        "Try a duplicate.\n```aic-new-card\nname: Main\nprompt: Duplicate this card.\n```";
+    let (status, refused_result) = s
+        .post(
+            &format!("/api/projects/demo/chats/{chat_id}/messages"),
+            json!({"text": refused}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let explanation = refused_result["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(explanation["outcome"], "failed");
+    assert!(explanation["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("could not"));
+    assert_eq!(
+        s.store
+            .load_project("demo")
+            .unwrap()
+            .cards
+            .iter()
+            .filter(|card| card.id == "main")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn project_chat_retry_reuses_the_failed_human_message() {
+    let s = srv().await;
+    s.demo(false).await;
+    let chat_id = create_project_chat(&s, "scenario:error").await;
+    let path = format!("/api/projects/demo/chats/{chat_id}/messages");
+    let (status, first) = s.post(&path, json!({"text": "retry this"})).await;
+    assert_eq!(status, 409);
+    assert_eq!(first["outcome"], "failed");
+
+    let before = first["chat"].clone();
+    let (status, second) = s
+        .post(&path, json!({"text": "  retry this  ", "retry": true}))
+        .await;
+    assert_eq!(status, 409);
+    assert_eq!(second["outcome"], "failed");
+    let messages = second["chat"]["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count(),
+        1,
+        "retry saves no second human message"
+    );
+    assert_eq!(
+        messages.len(),
+        before["messages"].as_array().unwrap().len() + 1
+    );
+    assert_eq!(messages[1]["outcome"], "failed");
+    assert_eq!(messages[2]["outcome"], "failed");
+
+    let (status, mismatch) = s
+        .post(&path, json!({"text": "different", "retry": true}))
+        .await;
+    assert_eq!(status, 409);
+    assert!(mismatch["error"].as_str().unwrap_or("").contains("text"));
+    let (status, unchanged) = s.get(&format!("/api/projects/demo/chats/{chat_id}")).await;
+    assert_eq!(status, 200);
+    assert_eq!(unchanged["messages"], second["chat"]["messages"]);
+}
+
+#[tokio::test]
+async fn project_chat_bad_retry_states_save_nothing() {
+    let s = srv().await;
+    s.demo(false).await;
+    let empty_id = create_project_chat(&s, "scenario:echo").await;
+    let (status, nothing) = s
+        .post(
+            &format!("/api/projects/demo/chats/{empty_id}/messages"),
+            json!({"text": "nothing", "retry": true}),
+        )
+        .await;
+    assert_eq!(status, 409);
+    assert!(nothing["error"].as_str().unwrap_or("").contains("nothing"));
+    let (_, empty) = s.get(&format!("/api/projects/demo/chats/{empty_id}")).await;
+    assert!(empty["messages"].as_array().unwrap().is_empty());
+
+    let done_id = create_project_chat(&s, "scenario:echo").await;
+    let done_path = format!("/api/projects/demo/chats/{done_id}/messages");
+    let (status, completed) = s.post(&done_path, json!({"text": "complete"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        completed["messages"].as_array().unwrap().last().unwrap()["outcome"],
+        "completed"
+    );
+    let (status, retry_done) = s
+        .post(&done_path, json!({"text": "complete", "retry": true}))
+        .await;
+    assert_eq!(status, 409);
+    assert!(retry_done["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("nothing"));
+    let (_, saved) = s.get(&format!("/api/projects/demo/chats/{done_id}")).await;
+    assert_eq!(saved["messages"], completed["messages"]);
 }

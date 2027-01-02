@@ -1,13 +1,10 @@
 import { useState } from 'react'
 import {
   ChevronDown,
-  MonitorCog,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  Settings,
   Sparkles,
-  Wifi,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -29,9 +26,6 @@ import type { ProjectSummary } from '../api/types'
 
 type Props = {
   onNewProject: () => void
-  onSettings: () => void
-  onDevices: () => void
-  onNetwork: () => void
 }
 
 /** Where this browser remembers whether the sidebar is collapsed to its icon rail. */
@@ -40,7 +34,12 @@ const SIDEBAR_COLLAPSED_KEY = 'aic.sidebarCollapsed'
 function readCollapsed(): boolean {
   if (typeof window === 'undefined') return false
   try {
-    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true'
+    const saved = window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY)
+    if (saved !== null) return saved === 'true'
+    return (
+      window.matchMedia('(max-width: 1024px)').matches &&
+      window.localStorage.getItem('aic.mainDrawerOpen') === 'true'
+    )
   } catch {
     return false
   }
@@ -57,9 +56,6 @@ function writeCollapsed(collapsed: boolean): void {
 
 export function Sidebar({
   onNewProject,
-  onSettings,
-  onDevices,
-  onNetwork,
 }: Props) {
   const projects = useApp((state) => state.projects)
   const openId = useApp((state) => state.openId)
@@ -153,56 +149,6 @@ export function Sidebar({
             ))
           )}
         </nav>
-        <Separator />
-        <div className="flex flex-col items-center gap-1 p-2">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={onDevices}
-                disabled={!openId}
-                aria-label="Devices"
-              >
-                <MonitorCog />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              Devices
-            </TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={onSettings}
-                disabled={!openId}
-                aria-label="Project settings"
-              >
-                <Settings />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              Project settings
-            </TooltipContent>
-          </Tooltip>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={onNetwork}
-                aria-label="Network"
-              >
-                <Wifi />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="right">
-              Network
-            </TooltipContent>
-          </Tooltip>
-        </div>
       </aside>
     )
   }
@@ -230,7 +176,7 @@ export function Sidebar({
       <div className="flex h-12 items-center justify-between px-3">
         <div className="flex items-center gap-2 font-heading font-semibold">
           <Sparkles className="size-4 text-primary" />
-          aic
+          Grid
         </div>
         <div className="flex items-center gap-1">
           <Tooltip>
@@ -308,35 +254,6 @@ export function Sidebar({
           })
         )}
       </nav>
-      <Separator />
-      <div className="space-y-1 p-2">
-        <Button
-          variant="ghost"
-          className="w-full justify-start"
-          onClick={onDevices}
-          disabled={!openId}
-        >
-          <MonitorCog />
-          Devices
-        </Button>
-        <Button
-          variant="ghost"
-          className="w-full justify-start"
-          onClick={onSettings}
-          disabled={!openId}
-        >
-          <Settings />
-          Project settings
-        </Button>
-        <Button
-          variant="ghost"
-          className="w-full justify-start"
-          onClick={onNetwork}
-        >
-          <Wifi />
-          Network
-        </Button>
-      </div>
     </aside>
   )
 }

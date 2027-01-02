@@ -1,5 +1,78 @@
 import type { AssignmentStatus, CardState, PlanItem, StoredEvent } from '../api/types'
 
+export interface RunnerCardView {
+  taskId: string
+  seq: number
+  atMs: number
+  output: string
+  waitingForApproval: boolean
+  finished: boolean
+  stopped: boolean
+  exitCode: number | null
+  timedOut: boolean
+  durationMs: number | null
+}
+
+export function runnerEventMatchesTask(
+  event: StoredEvent['event'],
+  taskId: string | null,
+): boolean {
+  if (event.type !== 'runner_output' && event.type !== 'runner_finished') return false
+  if (event.source !== 'runner') return false
+  return taskId !== null && event.task_id === taskId
+}
+
+export function applyRunnerEvent(
+  current: RunnerCardView | null,
+  stored: StoredEvent,
+): RunnerCardView | null {
+  const event = stored.event
+  if (event.type !== 'runner_output' && event.type !== 'runner_finished') return current
+  if (event.source !== 'runner') return current
+  if (current && stored.seq <= current.seq) return current
+  if (event.type === 'runner_output') {
+    return {
+      taskId: event.task_id,
+      seq: stored.seq,
+      atMs: stored.at_ms,
+      output: `${current?.taskId === event.task_id ? current.output : ''}${event.text}`,
+      waitingForApproval: false,
+      finished: false,
+      stopped: false,
+      exitCode: null,
+      timedOut: false,
+      durationMs: null,
+    }
+  }
+  return {
+    taskId: event.task_id,
+    seq: stored.seq,
+    atMs: stored.at_ms,
+    output: event.output_tail || (current?.taskId === event.task_id ? current.output : ''),
+    waitingForApproval: false,
+    finished: true,
+    stopped: event.stopped,
+    exitCode: event.exit_code,
+    timedOut: event.timed_out,
+    durationMs: event.duration_ms,
+  }
+}
+
+export function taskEventTaskId(event: StoredEvent['event']): string | null {
+  if (event.type === 'tasks_changed') return event.task_id ?? null
+  if (event.type === 'question_changed') return event.task_id ?? null
+  return null
+}
+
+export function taskEventMatchesCard(
+  event: StoredEvent['event'],
+  taskId: string | null,
+): boolean {
+  if (event.type !== 'tasks_changed' && event.type !== 'question_changed') return false
+  const id = taskEventTaskId(event)
+  return taskId !== null && id === taskId
+}
+
 /** One thing shown in a card's chat. `id` is unique within the card and stable across updates. */
 export type ChatItem =
   | { kind: 'user'; id: string; at_ms: number; text: string }
@@ -79,6 +152,14 @@ export function emptyCardView(): CardView {
 
 /** Folds one event into a view. Pure: returns a new view, or the same one when the event changes nothing. */
 export function applyEvent(_view: CardView, _stored: StoredEvent): CardView {
+  if (
+    _stored.event.type === 'group_changed' ||
+    _stored.event.type === 'groups_changed' ||
+    _stored.event.type === 'tasks_changed' ||
+    _stored.event.type === 'question_changed' ||
+    _stored.event.type === 'runner_output' ||
+    _stored.event.type === 'runner_finished'
+  ) return _view
   if (_stored.seq <= _view.seq) return _view
 
   const seq = _stored.seq

@@ -2,13 +2,13 @@
 pub enum PiError {
     #[error("invalid session spec: {0}")]
     InvalidSpec(String),
-    #[error("could not start Pi: {0}")]
+    #[error("could not start the engine: {0}")]
     StartFailed(String),
-    #[error("Pi rejected the command: {0}")]
+    #[error("The engine rejected the command: {0}")]
     CommandRejected(String),
-    #[error("no response from Pi in time")]
+    #[error("no response from the engine in time")]
     Timeout,
-    #[error("the Pi session has ended")]
+    #[error("the engine session has ended")]
     SessionEnded,
     #[error("i/o error: {0}")]
     Io(String),

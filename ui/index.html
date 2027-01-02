@@ -1,9 +1,23 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Grid</title>
+    <script>
+      (() => {
+        let choice = 'system'
+        try {
+          const stored = localStorage.getItem('aic.theme')
+          if (stored === 'light' || stored === 'dark' || stored === 'system') {
+            choice = stored
+          }
+        } catch {}
+        const system = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        const resolved = choice === 'system' ? system : choice
+        document.documentElement.classList.add(resolved)
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

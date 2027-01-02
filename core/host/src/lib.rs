@@ -1,6 +1,14 @@
 //! Where a card's agent runs: this device, or another one reached over SSH.
 //! The only package that knows how to quote a command for a remote shell.
 
+mod command;
+mod process;
+pub use command::{CommandResult, HostCommandEvent, HostCommandRequest, HostProcess, OutputStream};
+pub use process::{
+    process_stop_action, ProcessError, ProcessKind, ProcessRegistry, ProcessSnapshot,
+    ProcessStopAction, SystemProcessTracker,
+};
+
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -194,6 +202,19 @@ pub trait Host: Send + Sync {
     async fn list_dirs(&self, path: &str) -> Result<Vec<String>, HostError>;
     /// Creates `path` and any missing parent folders on the card's device.
     async fn ensure_dir(&self, path: &str) -> Result<(), HostError>;
+    async fn spawn(
+        &self,
+        _request: command::HostCommandRequest,
+    ) -> Result<command::HostProcess, HostError> {
+        Err(HostError::Failed(
+            "command spawning is not implemented by this host".into(),
+        ))
+    }
+    async fn stop_process(&self, _id: &str) -> Result<(), HostError> {
+        Err(HostError::Failed(
+            "process stopping is not implemented by this host".into(),
+        ))
+    }
 }
 
 pub struct LocalHost;
@@ -285,6 +306,15 @@ impl Host for LocalHost {
         tokio::fs::create_dir_all(path)
             .await
             .map_err(|error| HostError::Io(error.to_string()))
+    }
+    async fn spawn(
+        &self,
+        request: command::HostCommandRequest,
+    ) -> Result<command::HostProcess, HostError> {
+        command::spawn_local(request).await
+    }
+    async fn stop_process(&self, id: &str) -> Result<(), HostError> {
+        command::stop_process(id)
     }
 }
 
@@ -378,6 +408,15 @@ impl Host for SshHost {
         let command = ssh_mkdir_command(path, &self.target)?;
         let output = run_command(&command).await?;
         require_success(&output)
+    }
+    async fn spawn(
+        &self,
+        request: command::HostCommandRequest,
+    ) -> Result<command::HostProcess, HostError> {
+        command::spawn_ssh(self, request).await
+    }
+    async fn stop_process(&self, id: &str) -> Result<(), HostError> {
+        command::stop_process(id)
     }
 }
 

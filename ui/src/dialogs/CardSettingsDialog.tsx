@@ -43,12 +43,14 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
 
   useEffect(() => {
     if (!open) return
-    setName(card.name)
-    setDevice(card.device)
-    setWorkingDir(card.working_dir ?? '')
-    setTools((card.tools ?? []).join(', '))
-    setEffort(card.thinking ?? null)
-    setError('')
+    queueMicrotask(() => {
+      setName(card.name)
+      setDevice(card.device)
+      setWorkingDir(card.working_dir ?? '')
+      setTools((card.tools ?? []).join(', '))
+      setEffort(card.thinking ?? null)
+      setError('')
+    })
   }, [card, open])
 
   const save = async () => {
@@ -109,11 +111,11 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
             />
           </div>
           <div className="space-y-1">
-            <Label>
+            <Label htmlFor={`card-device-${card.id}`}>
               Device
             </Label>
             <Select value={device} onValueChange={setDevice}>
-              <SelectTrigger className="w-full">
+              <SelectTrigger id={`card-device-${card.id}`} className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -131,7 +133,7 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
           {agentRunning && (
             <Alert>
               <AlertDescription>
-                Changing the device will stop the running agent.
+                Saving this device will stop the running agent for "{card.name}".
               </AlertDescription>
             </Alert>
           )}
@@ -144,6 +146,9 @@ export function CardSettingsDialog({ card, open, onOpenChange }: Props) {
               value={workingDir}
               onChange={(event) => setWorkingDir(event.target.value)}
             />
+            <p className="text-xs text-muted-foreground">
+              Leave empty to use the project's working folder.
+            </p>
           </div>
           <div className="space-y-1">
             <Label htmlFor={`card-tools-${card.id}`}>

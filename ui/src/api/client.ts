@@ -8,6 +8,7 @@ import type {
   CardPosition,
   CardStatus,
   DeviceCheck,
+  EngineStatus,
   Envelope,
   FolderListing,
   GitStatus,
@@ -17,23 +18,38 @@ import type {
   Plan,
   Project,
   ProjectChat,
+  ProjectChatOutcome,
   ProjectChatSummary,
   ProjectDetail,
   ProjectSummary,
+  PromptCatalog,
+  PromptSection,
+  PromptSectionKey,
+  ProviderStatus,
+  RunningSnapshot,
   Script,
   ServerInfo,
   StoredEvent,
   SystemResources,
+  CreateTaskBody,
+  CreateTaskGroupBody,
+  EditTaskBody,
+  Task,
+  TaskGroup,
 } from './types'
 
 /** A call the server refused. `status` is the HTTP status; `message` is the server's `error` text. */
 export class ApiError extends Error {
   readonly status: number
+  readonly outcome?: ProjectChatOutcome
+  readonly chat?: ProjectChat
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, outcome?: ProjectChatOutcome, chat?: ProjectChat) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.outcome = outcome
+    this.chat = chat
   }
 }
 
@@ -44,13 +60,29 @@ export type ProjectPatch = Partial<
 >
 export type NewCard = { name: string; model?: string; tools?: string[]; thinking?: string | null; parent?: string; device?: string }
 export type DeviceBody = { host: string; os: 'linux' | 'windows'; engine_command?: string[] | null }
+export type GatewayBody = { name: string; address: string; token: string }
 export type CardPatch = Partial<
-  Pick<Card, 'name' | 'model' | 'tools' | 'parent' | 'working_dir' | 'device' | 'replace_system_prompt'>
+  Pick<Card, 'name' | 'model' | 'tools' | 'parent' | 'working_dir' | 'device'>
 >
 export type GitAction = 'init' | 'push' | 'fetch' | 'pull'
 
 /** Everything the page can ask of the server. The only code that calls it. */
 export interface Api {
+  createTaskGroup(project: string, body: CreateTaskGroupBody): Promise<TaskGroup>
+  taskGroups(project: string, archived?: boolean): Promise<TaskGroup[]>
+  taskGroup(project: string, group: string): Promise<TaskGroup>
+  archiveTaskGroup(project: string, group: string): Promise<TaskGroup>
+  restoreTaskGroup(project: string, group: string): Promise<TaskGroup>
+  tasks(project: string, options?: { group_id?: string; state?: string; archived?: boolean }): Promise<Task[]>
+  createTask(project: string, body: CreateTaskBody): Promise<Task>
+  task(project: string, task: string): Promise<Task>
+  editTask(project: string, task: string, body: EditTaskBody): Promise<Task>
+  linkTask(project: string, task: string, dependsOn: string): Promise<Task>
+  unlinkTask(project: string, task: string, dependsOn: string): Promise<Task>
+  doneTask(project: string, task: string, result?: string | null): Promise<Task>
+  retryTask(project: string, task: string): Promise<Task>
+  skipTask(project: string, task: string): Promise<Task>
+  cancelTask(project: string, task: string): Promise<Task>
   health(): Promise<void>
   serverInfo(): Promise<ServerInfo>
   /** Switches access from other devices on the network on or off. */
@@ -59,6 +91,20 @@ export interface Api {
   listFolders(path?: string): Promise<FolderListing>
   /** One snapshot of the machine's CPU, RAM, disk and network use. */
   systemResources(): Promise<SystemResources>
+  /** One all-project view of active shells, background processes, engines and recent commands. */
+  getRunning(metrics?: boolean): Promise<RunningSnapshot>
+  /** Stops a Grid-tracked background process by its opaque registry ID. */
+  stopBackgroundProcess(id: string): Promise<void>
+  engineStatus(): Promise<EngineStatus>
+  installEngine(): Promise<EngineStatus>
+  removeEngine(): Promise<void>
+  providers(): Promise<ProviderStatus[]>
+  saveProviderToken(id: string, token: string): Promise<ProviderStatus>
+  removeProviderToken(id: string): Promise<void>
+  createGateway(body: GatewayBody): Promise<ProviderStatus>
+  updateGateway(id: string, body: GatewayBody): Promise<ProviderStatus>
+  refreshGateway(id: string): Promise<ProviderStatus>
+  removeGateway(id: string): Promise<void>
   /** Pending human-in-the-loop approvals across all projects plus the global mode. */
   approvals(): Promise<ApprovalsResponse>
   decideApproval(id: number, body: ApprovalDecisionBody): Promise<void>
@@ -79,14 +125,19 @@ export interface Api {
   /** Project-scoped multi-thread assistant chats (VS Code style, separate from canvas cards). */
   projectChats(project: string): Promise<ProjectChatSummary[]>
   createProjectChat(project: string, title?: string): Promise<ProjectChat>
-  projectChat(project: string, chatId: string): Promise<ProjectChat>
+  projectChat(project: string, chatId: string, size?: number): Promise<ProjectChat>
   renameProjectChat(project: string, chatId: string, title: string): Promise<ProjectChat>
   setProjectChatModel(project: string, chatId: string, model: string | null): Promise<ProjectChat>
   setProjectChatThinking(project: string, chatId: string, thinking: string | null): Promise<ProjectChat>
   abortProjectChat(project: string, chatId: string): Promise<{ aborted: boolean }>
   projectChatContext(project: string, chatId: string): Promise<{ system_prompt: string; snapshot: unknown }>
   deleteProjectChat(project: string, chatId: string): Promise<void>
-  sendProjectChatMessage(project: string, chatId: string, text: string): Promise<ProjectChat>
+  sendProjectChatMessage(
+    project: string,
+    chatId: string,
+    text: string,
+    options?: { retry?: boolean },
+  ): Promise<ProjectChat>
   sendProjectChatMessageStream(
     project: string,
     chatId: string,
@@ -94,9 +145,10 @@ export interface Api {
     handlers: {
       onThinkingDelta?: (text: string) => void
       onTextDelta?: (text: string) => void
+      retry?: boolean
     },
     signal?: AbortSignal,
-  ): Promise<{ chat: ProjectChat; aborted: boolean }>
+  ): Promise<{ chat: ProjectChat; outcome: ProjectChatOutcome; aborted: boolean }>
 
   projects(): Promise<ProjectSummary[]>
   createProject(body: NewProject): Promise<Project>
@@ -116,6 +168,13 @@ export interface Api {
   resetProjectStatus(project: string): Promise<{ ok: boolean; cards: string[] }>
   /** Starts a fresh chat session on every card in the project (keeps notes, plan and scripts). */
   resetProjectChats(project: string): Promise<{ ok: boolean; cards: string[] }>
+
+  globalPrompts(): Promise<PromptCatalog>
+  projectPrompts(project: string): Promise<PromptCatalog>
+  saveGlobalPrompt(key: PromptSectionKey, text: string): Promise<PromptSection>
+  resetGlobalPrompt(key: PromptSectionKey): Promise<PromptSection>
+  saveProjectPrompt(project: string, key: string, text: string): Promise<PromptSection>
+  resetProjectPrompt(project: string, key: string): Promise<PromptSection>
 
   addCard(project: string, body: NewCard): Promise<Card>
   updateCard(project: string, card: string, patch: CardPatch): Promise<Card>
@@ -219,7 +278,7 @@ export function createApi(_options: ApiOptions): Api {
       throw new ApiError(0, message || 'Request failed')
     }
 
-    if (response.status === 202 || response.status === 204) return undefined as T
+    if (response.status === 204) return undefined as T
 
     const text = await response.text()
     if (!response.ok) {
@@ -246,6 +305,25 @@ export function createApi(_options: ApiOptions): Api {
     recommendedLimits: () => get<Limits>('/api/limits/recommended'),
     listFolders: (path) => get<FolderListing>(path === undefined ? '/api/fs' : `/api/fs?path=${encodeURIComponent(path)}`),
     systemResources: () => get<SystemResources>('/api/system/resources'),
+    getRunning: (metrics) =>
+      get<RunningSnapshot>(metrics ? '/api/running?metrics=true' : '/api/running'),
+    stopBackgroundProcess: (id) =>
+      send<void>(`/api/running/processes/${part(id)}/stop`, 'POST'),
+    engineStatus: () => get<EngineStatus>('/api/engine'),
+    installEngine: () => send<EngineStatus>('/api/engine/install', 'POST'),
+    removeEngine: () => send<void>('/api/engine', 'DELETE'),
+    providers: () => get<ProviderStatus[]>('/api/providers'),
+    saveProviderToken: (id, token) =>
+      send<ProviderStatus>(`/api/providers/${part(id)}/credential`, 'PUT', { token }),
+    removeProviderToken: (id) =>
+      send<void>(`/api/providers/${part(id)}/credential`, 'DELETE'),
+    createGateway: (body) => send<ProviderStatus>('/api/providers/gateways', 'POST', body),
+    updateGateway: (id, body) =>
+      send<ProviderStatus>(`/api/providers/gateways/${part(id)}`, 'PUT', body),
+    refreshGateway: (id) =>
+      send<ProviderStatus>(`/api/providers/gateways/${part(id)}/refresh`, 'POST'),
+    removeGateway: (id) =>
+      send<void>(`/api/providers/gateways/${part(id)}`, 'DELETE'),
     approvals: () => get<ApprovalsResponse>('/api/approvals'),
     decideApproval: (id, body) =>
       send<void>(`/api/approvals/${encodeURIComponent(String(id))}/decide`, 'POST', body),
@@ -286,8 +364,10 @@ export function createApi(_options: ApiOptions): Api {
     projectChats: (project) => get<ProjectChatSummary[]>(`/api/projects/${part(project)}/chats`),
     createProjectChat: (project, title) =>
       send<ProjectChat>(`/api/projects/${part(project)}/chats`, 'POST', title ? { title } : {}),
-    projectChat: (project, chatId) =>
-      get<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`),
+    projectChat: (project, chatId, size) =>
+      get<ProjectChat>(
+        `/api/projects/${part(project)}/chats/${part(chatId)}${size === undefined ? '' : `?limit=${encodeURIComponent(String(size))}`}`,
+      ),
     renameProjectChat: (project, chatId, title) =>
       send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'PATCH', { title }),
     setProjectChatModel: (project, chatId, model) =>
@@ -302,21 +382,31 @@ export function createApi(_options: ApiOptions): Api {
       ),
     deleteProjectChat: (project, chatId) =>
       send<void>(`/api/projects/${part(project)}/chats/${part(chatId)}`, 'DELETE'),
-    sendProjectChatMessage: (project, chatId, text) =>
-      send<ProjectChat>(`/api/projects/${part(project)}/chats/${part(chatId)}/messages`, 'POST', { text }),
+    sendProjectChatMessage: (project, chatId, text, options) =>
+      send<ProjectChat>(
+        `/api/projects/${part(project)}/chats/${part(chatId)}/messages`,
+        'POST',
+        options?.retry === true ? { text, retry: true } : { text },
+      ),
     sendProjectChatMessageStream: async (project, chatId, text, handlers, signal) => {
-      const response = await fetchImpl(
-        `${httpBase()}/api/projects/${part(project)}/chats/${part(chatId)}/messages/stream`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${_options.token}`,
-            'Content-Type': 'application/json',
+      let response: Response
+      try {
+        response = await fetchImpl(
+          `${httpBase()}/api/projects/${part(project)}/chats/${part(chatId)}/messages/stream`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${_options.token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(handlers.retry === true ? { text, retry: true } : { text }),
+            signal,
           },
-          body: JSON.stringify({ text }),
-          signal,
-        },
-      )
+        )
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        throw new ApiError(0, message || 'Streaming request failed')
+      }
       if (!response.ok) {
         let message = response.statusText || `HTTP ${response.status}`
         try {
@@ -336,28 +426,72 @@ export function createApi(_options: ApiOptions): Api {
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
-      let doneResult: { chat: ProjectChat; aborted: boolean } | null = null
+      let doneResult: {
+        chat: ProjectChat
+        outcome: ProjectChatOutcome
+        aborted: boolean
+      } | null = null
 
-      const handleLine = (line: string) => {
-        const trimmed = line.trim()
-        if (!trimmed.startsWith('data:')) return
-        const payloadText = trimmed.slice(5).trim()
-        if (!payloadText) return
-        const payload = JSON.parse(payloadText) as {
+      const outcomeFrom = (value: unknown): ProjectChatOutcome | undefined => {
+        return value === 'completed' ||
+          value === 'failed' ||
+          value === 'timed_out' ||
+          value === 'stopped'
+          ? value
+          : undefined
+      }
+
+      const handleRecord = (record: string) => {
+        let eventName: string | undefined
+        const data: string[] = []
+        for (const line of record.split(/\r?\n/)) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim()
+          if (line.startsWith('data:')) data.push(line.slice(5).trim())
+        }
+        if (data.length === 0) return
+
+        let payload: {
           type?: string
           text?: string
           error?: string
           aborted?: boolean
+          outcome?: string
           chat?: ProjectChat
         }
-        if (payload.type === 'thinking_delta' && typeof payload.text === 'string') {
+        try {
+          payload = JSON.parse(data.join('\n')) as typeof payload
+        } catch {
+          throw new ApiError(500, 'Invalid stream record')
+        }
+
+        const recordName = eventName || payload.type
+        if (recordName === 'thinking_delta' && typeof payload.text === 'string') {
           handlers.onThinkingDelta?.(payload.text)
-        } else if (payload.type === 'text_delta' && typeof payload.text === 'string') {
+        } else if (recordName === 'text_delta' && typeof payload.text === 'string') {
           handlers.onTextDelta?.(payload.text)
-        } else if (payload.type === 'done' && payload.chat) {
-          doneResult = { chat: payload.chat, aborted: Boolean(payload.aborted) }
-        } else if (payload.type === 'error') {
-          throw new ApiError(500, payload.error ?? 'Streaming error')
+        } else if (recordName === 'done' && payload.chat) {
+          const outcome =
+            outcomeFrom(payload.outcome) ??
+            (payload.aborted ? 'stopped' : 'completed')
+          doneResult = {
+            chat: payload.chat,
+            outcome,
+            aborted: outcome === 'stopped' || Boolean(payload.aborted),
+          }
+        } else if (recordName === 'error') {
+          const outcome = outcomeFrom(payload.outcome)
+          throw new ApiError(
+            500,
+            payload.error ?? 'Streaming error',
+            outcome === 'timed_out' ? 'timed_out' : 'failed',
+            payload.chat,
+          )
+        } else if (
+          recordName === 'thinking_delta' ||
+          recordName === 'text_delta' ||
+          recordName === 'done'
+        ) {
+          throw new ApiError(500, 'Invalid stream record')
         }
       }
 
@@ -365,24 +499,65 @@ export function createApi(_options: ApiOptions): Api {
         const { done, value } = await reader.read()
         if (done) break
         buffer += decoder.decode(value, { stream: true })
-        const parts = buffer.split('\n\n')
+        const parts = buffer.split(/\r?\n\r?\n/)
         buffer = parts.pop() ?? ''
-        for (const chunk of parts) {
-          for (const line of chunk.split('\n')) {
-            handleLine(line)
-          }
-        }
+        for (const record of parts) handleRecord(record)
       }
       if (buffer.trim()) {
-        for (const line of buffer.split('\n')) {
-          handleLine(line)
-        }
+        handleRecord(buffer)
       }
       if (!doneResult) {
         throw new ApiError(500, 'Stream ended before completion')
       }
       return doneResult
     },
+
+    createTaskGroup: (project, body) =>
+      send<TaskGroup>(`/api/projects/${part(project)}/task-groups`, 'POST', body),
+    taskGroups: (project, archived) =>
+      get<{ groups: TaskGroup[] }>(
+        `/api/projects/${part(project)}/task-groups${archived ? '?archived=true' : ''}`,
+      ).then((answer) => answer.groups),
+    taskGroup: (project, group) =>
+      get<TaskGroup>(`/api/projects/${part(project)}/task-groups/${part(group)}`),
+    archiveTaskGroup: (project, group) =>
+      send<TaskGroup>(`/api/projects/${part(project)}/task-groups/${part(group)}/archive`, 'POST'),
+    restoreTaskGroup: (project, group) =>
+      send<TaskGroup>(`/api/projects/${part(project)}/task-groups/${part(group)}/restore`, 'POST'),
+    tasks: (project, options) => {
+      const params = new URLSearchParams()
+      if (options?.group_id) params.set('group_id', options.group_id)
+      if (options?.state) params.set('state', options.state)
+      if (options?.archived) params.set('archived', 'true')
+      const query = params.size > 0 ? `?${params.toString()}` : ''
+      return get<{ tasks: Task[] }>(`/api/projects/${part(project)}/tasks${query}`).then(
+        (answer) => answer.tasks,
+      )
+    },
+    createTask: (project, body) =>
+      send<Task>(`/api/projects/${part(project)}/tasks`, 'POST', body),
+    task: (project, task) =>
+      get<Task>(`/api/projects/${part(project)}/tasks/${part(task)}`),
+    editTask: (project, task, body) =>
+      send<Task>(`/api/projects/${part(project)}/tasks/${part(task)}`, 'PATCH', body),
+    linkTask: (project, task, dependsOn) =>
+      send<Task>(
+        `/api/projects/${part(project)}/tasks/${part(task)}/dependencies/${part(dependsOn)}`,
+        'POST',
+      ),
+    unlinkTask: (project, task, dependsOn) =>
+      send<Task>(
+        `/api/projects/${part(project)}/tasks/${part(task)}/dependencies/${part(dependsOn)}`,
+        'DELETE',
+      ),
+    doneTask: (project, task, result) =>
+      send<Task>(`/api/projects/${part(project)}/tasks/${part(task)}/done`, 'POST', { result: result ?? null }),
+    retryTask: (project, task) =>
+      send<Task>(`/api/projects/${part(project)}/tasks/${part(task)}/retry`, 'POST'),
+    skipTask: (project, task) =>
+      send<Task>(`/api/projects/${part(project)}/tasks/${part(task)}/skip`, 'POST'),
+    cancelTask: (project, task) =>
+      send<Task>(`/api/projects/${part(project)}/tasks/${part(task)}/cancel`, 'POST'),
 
     projects: () => get<ProjectSummary[]>('/api/projects'),
     createProject: (body) => send<Project>('/api/projects', 'POST', body),
@@ -403,6 +578,25 @@ export function createApi(_options: ApiOptions): Api {
       send<{ ok: boolean; cards: string[] }>(`/api/projects/${part(project)}/reset-status`, 'POST'),
     resetProjectChats: (project) =>
       send<{ ok: boolean; cards: string[] }>(`/api/projects/${part(project)}/reset-chats`, 'POST'),
+
+    globalPrompts: () => get<PromptCatalog>('/api/prompts'),
+    projectPrompts: (project) =>
+      get<PromptCatalog>(`/api/projects/${part(project)}/prompts`),
+    saveGlobalPrompt: (key, text) =>
+      send<PromptSection>(`/api/prompts/${part(key)}`, 'PUT', { text }),
+    resetGlobalPrompt: (key) =>
+      send<PromptSection>(`/api/prompts/${part(key)}`, 'DELETE'),
+    saveProjectPrompt: (project, key, text) =>
+      send<PromptSection>(
+        `/api/projects/${part(project)}/prompts/${part(key)}`,
+        'PUT',
+        { text },
+      ),
+    resetProjectPrompt: (project, key) =>
+      send<PromptSection>(
+        `/api/projects/${part(project)}/prompts/${part(key)}`,
+        'DELETE',
+      ),
 
     addCard: (project, body) => send<Card>(`/api/projects/${part(project)}/cards`, 'POST', body),
     updateCard: (project, card, patch) => send<Card>(`${cardPath(project, card)}`, 'PATCH', patch),

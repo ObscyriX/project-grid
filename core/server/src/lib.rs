@@ -4,11 +4,15 @@
 
 pub mod approvals;
 pub mod http;
+pub mod runner;
 pub mod runtime;
+pub mod task_runtime;
 
 pub use approvals::{ApprovalGate, PendingApproval};
 pub use http::{serve, ServeOptions, ServerHandle};
 pub use runtime::{
-    Assignment, AssignmentStatus, CardState, CardStatus, DefaultHosts, DeviceCheck, Envelope, HostProvider,
-    RunningTool, Runtime, RuntimeError, RuntimeOptions,
+    Assignment, AssignmentStatus, CardState, CardStatus, DefaultHosts, DeviceCheck, Envelope,
+    HostProvider, RunningBackground, RunningEngine, RunningRecent, RunningResult, RunningShell,
+    RunningSnapshot, RunningSource, RunningTool, Runtime, RuntimeError, RuntimeOptions,
 };
+pub use task_runtime::{ScheduleWake, TaskQueueStatus, TaskRuntime};

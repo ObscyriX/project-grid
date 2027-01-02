@@ -20,9 +20,17 @@ const WIDTH_KEY = 'aic.mainDrawerWidth'
 const DEFAULT_WIDTH = 420
 const MIN_WIDTH = 320
 const MAX_WIDTH = 720
+const COMPACT_MAX_WIDTH = 360
+
+function maxWidth(): number {
+  return typeof window !== 'undefined' &&
+    window.matchMedia('(max-width: 1024px)').matches
+    ? COMPACT_MAX_WIDTH
+    : MAX_WIDTH
+}
 
 function clampWidth(value: number): number {
-  return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(value)))
+  return Math.min(maxWidth(), Math.max(MIN_WIDTH, Math.round(value)))
 }
 
 function loadOpen(): boolean {
@@ -86,6 +94,18 @@ export function MainChatDrawer() {
       // ignore storage errors
     }
   }, [width])
+
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 1024px)')
+    const resize = () => setWidth((current) => clampWidth(current))
+    resize()
+    query.addEventListener('change', resize)
+    window.addEventListener('resize', resize)
+    return () => {
+      query.removeEventListener('change', resize)
+      window.removeEventListener('resize', resize)
+    }
+  }, [])
 
   if (!detail?.project.id) return null
 
@@ -156,8 +176,27 @@ export function MainChatDrawer() {
           role="separator"
           aria-orientation="vertical"
           aria-label="Resize right panel"
+          aria-valuemin={MIN_WIDTH}
+          aria-valuemax={maxWidth()}
+          aria-valuenow={width}
+          tabIndex={0}
           onPointerDown={startResize}
-          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-primary/20"
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowLeft') {
+              event.preventDefault()
+              setWidth((current) => clampWidth(current + 16))
+            } else if (event.key === 'ArrowRight') {
+              event.preventDefault()
+              setWidth((current) => clampWidth(current - 16))
+            } else if (event.key === 'Home') {
+              event.preventDefault()
+              setWidth(MIN_WIDTH)
+            } else if (event.key === 'End') {
+              event.preventDefault()
+              setWidth(maxWidth())
+            }
+          }}
+          className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize hover:bg-primary/20 focus-visible:bg-primary/30 focus-visible:outline-2 focus-visible:outline-ring"
         />
         <div className="flex items-center justify-between gap-2 border-b px-2 py-1.5">
           <div className="flex min-w-0 items-center gap-1">

@@ -1,286 +1,358 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import {
+  Archive,
   CheckCircle2,
   ChevronDown,
   Circle,
+  CircleAlert,
   Loader2,
+  RotateCcw,
   Square,
 } from 'lucide-react'
-import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@/components/ui/collapsible'
 import { ScrollArea } from '@/components/ui/scroll-area'
 
-import type { Assignment, PlanItem } from '../api/types'
+import { ApiError } from '../api/client'
+import type { Task, TaskGroup, TaskState } from '../api/types'
+import { canCancel, canDone, canRetry, canSkip } from '../state/tasks'
 import { formatElapsed } from '../state/elapsed'
 import { useApp } from '../state/store'
+import { QuestionCard } from '../cards/QuestionCard'
 
-/** How many assignment rows render initially and load per scroll batch. */
-const PAGE_SIZE = 25
-
-function statusVariant(status: Assignment['status']): 'secondary' | 'outline' | 'destructive' {
-  if (status === 'sent') return 'secondary'
-  if (status === 'failed') return 'destructive'
-  return 'outline'
+function stateIcon(state: TaskState): ReactNode {
+  if (state === 'done') return <CheckCircle2 className="size-3.5 text-emerald-600" />
+  if (state === 'running') return <Loader2 className="size-3.5 animate-spin text-blue-600" />
+  if (state === 'failed') return <CircleAlert className="size-3.5 text-destructive" />
+  if (state === 'waiting_answer') return <CircleAlert className="size-3.5 text-amber-600" />
+  if (state === 'blocked') return <Circle className="size-3.5 text-muted-foreground" />
+  return <Circle className="size-3.5 text-primary" />
 }
 
-function Section({ title, count, children }: { title: string; count?: number; children: ReactNode }) {
-  const [open, setOpen] = useState(true)
-  return (
-    <Collapsible open={open} onOpenChange={setOpen}>
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          className="flex w-full items-center justify-between gap-2 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-        >
-          <span>
-            {title}
-            {count !== undefined && count > 0 ? ` (${count})` : ''}
-          </span>
-          <ChevronDown className={open ? 'size-3.5 rotate-180' : 'size-3.5'} />
-        </button>
-      </CollapsibleTrigger>
-      <CollapsibleContent className="space-y-2 pt-1">{children}</CollapsibleContent>
-    </Collapsible>
-  )
+function stateLabel(state: TaskState): string {
+  return state === 'waiting_answer' ? 'waiting for answer' : state
 }
 
-function AssignmentRow({ assignment, onOpen }: { assignment: Assignment; onOpen: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onOpen}
-      className="block w-full rounded-md border p-2 text-left hover:bg-muted/50"
-    >
-      <span className="flex items-center justify-between gap-2">
-        <span className="truncate font-mono text-xs">
-          {assignment.lead} → {assignment.worker}
-        </span>
-        <Badge variant={statusVariant(assignment.status)}>{assignment.status}</Badge>
-      </span>
-      <span className="mt-1 block truncate text-xs text-muted-foreground">{assignment.task}</span>
-    </button>
-  )
-}
-
-function PlanStateIcon({ state }: { state: PlanItem['state'] }) {
-  if (state === 'done') return <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-primary" />
-  if (state === 'doing') return <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-primary" />
-  return <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-}
-
-function CardPlanGroup({
-  cardName,
-  done,
-  total,
-  items,
-  onOpen,
-}: {
-  cardName: string
-  done: number
-  total: number
-  items: PlanItem[]
-  onOpen: () => void
-}) {
-  const [open, setOpen] = useState(true)
-  return (
-    <Collapsible open={open} onOpenChange={setOpen} className="rounded-md border p-2">
-      <div className="flex items-center justify-between gap-2">
-        <CollapsibleTrigger asChild>
-          <button
-            type="button"
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-foreground"
-          >
-            <ChevronDown className={open ? 'size-3.5 shrink-0 rotate-180 text-muted-foreground' : 'size-3.5 shrink-0 text-muted-foreground'} />
-            <span className="truncate font-mono text-xs font-medium">{cardName}</span>
-          </button>
-        </CollapsibleTrigger>
-        <button
-          type="button"
-          onClick={onOpen}
-          className="shrink-0 text-xs text-muted-foreground hover:text-foreground"
-        >
-          {done}/{total}
-        </button>
-      </div>
-      <div className="mt-1.5 h-1 overflow-hidden rounded bg-muted">
-        <div
-          className="h-full bg-primary"
-          style={{ width: `${(done / total) * 100}%` }}
-        />
-      </div>
-      <CollapsibleContent className="mt-2 space-y-1.5">
-        {items.map((item, idx) => (
-          <div key={idx} className="flex items-start gap-2 text-xs">
-            <PlanStateIcon state={item.state} />
-            <span
-              className={
-                item.state === 'done'
-                  ? 'text-muted-foreground line-through'
-                  : 'text-foreground'
-              }
-            >
-              {item.text}
-            </span>
-          </div>
-        ))}
-      </CollapsibleContent>
-    </Collapsible>
-  )
-}
-
-/**
- * Returns the live count of active assignments and running tools across the open project.
- */
 export function useActiveTaskCount(): number {
-  const detail = useApp((state) => state.detail)
-  const views = useApp((state) => state.views)
-  const activeAssignments = (detail?.assignments ?? []).filter((a) => a.status === 'sent').length
-  let runningTools = 0
-  for (const view of Object.values(views)) {
-    for (const item of view.items) {
-      if (item.kind === 'tool' && item.status === 'running') runningTools += 1
-    }
-  }
-  return activeAssignments + runningTools
+  return useApp((state) => {
+    const tasks = [...state.tasks.groups, ...state.tasks.archived].flatMap((group) => group.tasks)
+    return tasks.filter((task) => task.state === 'running' || task.state === 'waiting_answer').length
+  })
 }
 
-/**
- * Body of the Tasks tab in the right-side panel: assignments, plans grouped
- * by card (with every todo/doing/done step), and running tools with Stop.
- * Reads directly from the store with zero extra LLM calls.
- */
+function taskTarget(task: Task, projectCards: { id: string; name: string }[]): string {
+  if (!task.target) return 'any'
+  return projectCards.find((card) => card.id === task.target)?.name ?? task.target
+}
+
+function ActionMenu({
+  task,
+  onDone,
+  onRetry,
+  onSkip,
+  onCancel,
+  onEdit,
+  onLink,
+  error,
+}: {
+  task: Task
+  onDone: () => void
+  onRetry: () => void
+  onSkip: () => void
+  onCancel: () => void
+  onEdit: () => void
+  onLink: () => void
+  error: string | null
+}) {
+  return (
+    <details
+      className="relative"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          const menu = event.currentTarget
+          menu.removeAttribute('open')
+          menu.querySelector('summary')?.focus()
+        }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button'))
+          if (buttons.length === 0) return
+          event.preventDefault()
+          const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+          const next = event.key === 'ArrowDown'
+            ? (index + 1) % buttons.length
+            : (index <= 0 ? buttons.length - 1 : index - 1)
+          buttons[next]?.focus()
+        }
+      }}
+    >
+      <summary
+        aria-label={`Actions for ${task.title}`}
+        className="flex size-7 cursor-pointer list-none items-center justify-center rounded-md border text-muted-foreground hover:bg-muted"
+      >
+        <ChevronDown className="size-3.5" />
+      </summary>
+      <div className="absolute right-0 z-20 mt-1 min-w-36 rounded-md border bg-popover p-1 shadow-md">
+        <button type="button" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-muted" onClick={onEdit}>Edit</button>
+        <button type="button" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-muted" onClick={onLink}>Link dependency</button>
+        {canDone(task) && <button type="button" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-muted" onClick={onDone}>Done</button>}
+        {canRetry(task) && <button type="button" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-muted" onClick={onRetry}>Retry</button>}
+        {canSkip(task) && <button type="button" className="block w-full rounded px-2 py-1 text-left text-xs hover:bg-muted" onClick={onSkip}>Skip</button>}
+        {canCancel(task) && <button type="button" className="block w-full rounded px-2 py-1 text-left text-xs text-destructive hover:bg-muted" onClick={onCancel}>Cancel</button>}
+        {error && <p role="alert" className="px-2 py-1 text-xs text-destructive">{error}</p>}
+      </div>
+    </details>
+  )
+}
+
 export function TasksContent() {
   const api = useApp((state) => state.api)
   const detail = useApp((state) => state.detail)
   const views = useApp((state) => state.views)
+  const taskView = useApp((state) => state.tasks)
+  const questionView = useApp((state) => state.questions)
+  const refreshTasks = useApp((state) => state.refreshTasks)
+  const refreshArchivedTasks = useApp((state) => state.refreshArchivedTasks)
+  const [showArchived, setShowArchived] = useState(false)
+  const [actionErrors, setActionErrors] = useState<Record<string, string>>({})
 
   const projectId = detail?.project.id ?? null
-  const cardName = (id: string) =>
-    detail?.project.cards.find((card) => card.id === id)?.name ?? id
-  const openCard = (id: string) => useApp.getState().expand(id)
+  useEffect(() => {
+    if (!projectId) return
+    void refreshTasks()
+    void refreshArchivedTasks()
+  }, [projectId, refreshTasks, refreshArchivedTasks])
 
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
-
-  const assignments = detail?.assignments ?? []
-  const sortedAssignments = [...assignments].sort((a, b) => {
-    const aActive = a.status === 'sent' ? 1 : 0
-    const bActive = b.status === 'sent' ? 1 : 0
-    if (aActive !== bActive) return bActive - aActive
-    if (b.created_ms !== a.created_ms) return b.created_ms - a.created_ms
-    return b.id - a.id
-  })
-  const activeCount = assignments.filter((assignment) => assignment.status === 'sent').length
-  const visibleAssignments = sortedAssignments.slice(0, visibleCount)
-  const hasMore = sortedAssignments.length > visibleCount
-
-  const plans: { cardId: string; done: number; total: number; items: PlanItem[] }[] = []
-  const runningTools: { cardId: string; callId: string; name: string; at_ms: number }[] = []
-  for (const [cardId, view] of Object.entries(views)) {
-    if (view.plan && view.plan.items.length > 0) {
-      plans.push({
-        cardId,
-        done: view.plan.items.filter((item) => item.state === 'done').length,
-        total: view.plan.items.length,
-        items: view.plan.items,
-      })
-    }
-    for (const item of view.items) {
-      if (item.kind === 'tool' && item.status === 'running') {
-        runningTools.push({ cardId, callId: item.call_id, name: item.name, at_ms: item.at_ms })
-      }
-    }
+  const setError = (key: string, caught: unknown) => {
+    const message = caught instanceof ApiError
+      ? caught.message
+      : caught instanceof Error
+        ? caught.message
+        : 'Task action failed'
+    setActionErrors((current) => ({ ...current, [key]: message }))
   }
-  plans.sort((a, b) => cardName(a.cardId).localeCompare(cardName(b.cardId)))
 
-  const stop = async (cardId: string) => {
-    if (!api || !projectId) return
+  const clearError = (key: string) => {
+    setActionErrors((current) => {
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
+  }
+
+  const mutate = async (key: string, action: () => Promise<unknown>) => {
+    clearError(key)
     try {
-      await api.abortCard(projectId, cardId)
-      await useApp.getState().refreshDetail()
+      await action()
+      await refreshTasks()
+      await refreshArchivedTasks()
     } catch (caught) {
-      toast.error(caught instanceof Error ? caught.message : 'Could not stop the run')
+      setError(key, caught)
     }
   }
 
-  const empty =
-    assignments.length === 0 && plans.length === 0 && runningTools.length === 0
+  const openCard = (task: Task) => {
+    if (task.card_id) useApp.getState().expand(task.card_id)
+  }
+
+  const createGroup = async () => {
+    if (!api || !projectId) return
+    const name = window.prompt('Task group name')
+    if (!name?.trim()) return
+    const hoursText = window.prompt('Archive after hours (0 disables automatic archive)', '0')
+    const archive_after_hours = Number(hoursText ?? 0)
+    await mutate(`create-group:${name}`, () => api.createTaskGroup(projectId, {
+      name: name.trim(),
+      archive_after_hours: Number.isFinite(archive_after_hours) ? archive_after_hours : 0,
+    }))
+  }
+
+  const createTask = async (group: TaskGroup) => {
+    if (!api || !projectId) return
+    const title = window.prompt(`Task title in ${group.name}`)
+    if (!title?.trim()) return
+    const kind = window.confirm('Create a command task? Cancel creates an AI task.') ? 'command' : 'ai'
+    const command = kind === 'command'
+      ? { line: window.prompt('Command line') || null, script: null, working_dir: '.', timeout_seconds: 300 }
+      : null
+    if (kind === 'command' && !command?.line) return
+    await mutate(`create-task:${group.id}`, () => api.createTask(projectId, {
+      group_id: group.id,
+      title: title.trim(),
+      details: window.prompt('Task details', '') ?? '',
+      kind,
+      target: 'any',
+      depends_on: [],
+      related: [],
+      sequence: false,
+      source: 'page',
+      command,
+    }))
+  }
+
+  const editTask = async (task: Task) => {
+    if (!api || !projectId) return
+    const title = window.prompt('Task title', task.title)
+    if (title === null) return
+    await mutate(`task:${task.id}`, () => api.editTask(projectId, task.id, {
+      title: title.trim(),
+      details: window.prompt('Task details', task.details) ?? task.details,
+    }))
+  }
+
+  const linkTask = async (task: Task) => {
+    if (!api || !projectId) return
+    const dependency = window.prompt('Dependency task ID')
+    if (!dependency?.trim()) return
+    await mutate(`task:${task.id}`, () => api.linkTask(projectId, task.id, dependency.trim()))
+  }
+
+  const groups = showArchived ? taskView.archived : taskView.groups
 
   return (
     <ScrollArea className="min-h-0 flex-1">
-      <div className="space-y-4 px-3 py-3">
-        {empty && (
-          <p className="text-xs text-muted-foreground">
-            No tasks yet. Assignments, plans for every card, and running tools show up here.
-          </p>
+      <div className="space-y-3 px-3 py-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1" role="tablist" aria-label="Task views">
+            <button type="button" role="tab" aria-selected={!showArchived} onClick={() => setShowArchived(false)} className={`rounded-md px-2 py-1 text-xs ${showArchived ? 'text-muted-foreground' : 'bg-muted text-foreground'}`}>Tasks</button>
+            <button type="button" role="tab" aria-selected={showArchived} onClick={() => setShowArchived(true)} className={`rounded-md px-2 py-1 text-xs ${showArchived ? 'bg-muted text-foreground' : 'text-muted-foreground'}`}>Archived</button>
+          </div>
+          {!showArchived && <Button size="xs" variant="outline" onClick={() => void createGroup()}>New group</Button>}
+        </div>
+
+        {taskView.loading && <p className="text-xs text-muted-foreground">Loading tasks…</p>}
+        {taskView.stale && <p className="text-xs text-amber-600">Stale data — refresh in progress</p>}
+        {taskView.error && <p role="alert" className="text-xs text-destructive">{taskView.error}</p>}
+
+        {!taskView.loading && !showArchived && taskView.groups.length === 0 && (
+          <p className="text-xs text-muted-foreground">No tasks yet</p>
+        )}
+        {!taskView.loading && showArchived && taskView.archived.length === 0 && (
+          <p className="text-xs text-muted-foreground">No archived groups</p>
         )}
 
-        {runningTools.length > 0 && (
-          <Section title="Running tools" count={runningTools.length}>
-            {runningTools.map((tool) => (
-              <div
-                key={`${tool.cardId}:${tool.callId}`}
-                className="flex items-center justify-between gap-2 rounded-md border p-2"
-              >
+        {groups.map((group) => (
+          <section key={group.id} className="rounded-md border p-2" aria-label={group.name}>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <h3 className="truncate text-xs font-medium">{group.name}</h3>
+                  {group.archived_at_ms !== null && <Badge variant="outline" className="px-1 py-0 text-[10px]">Archived</Badge>}
+                </div>
+                <div className="mt-1 h-1.5 overflow-hidden rounded bg-muted" aria-label={`${group.progress.done} of ${group.progress.total} done`}>
+                  <div className="h-full bg-primary" style={{ width: `${group.progress.total ? (group.progress.done / group.progress.total) * 100 : 0}%` }} />
+                </div>
+                <p className="mt-1 text-[10px] text-muted-foreground">{group.progress.done}/{group.progress.total} done{group.progress.skipped > 0 ? ` · ${group.progress.skipped} skipped` : ''}</p>
+              </div>
+              <div className="flex items-center gap-1">
+                {!showArchived && <Button size="xs" variant="ghost" onClick={() => void createTask(group)}>Add</Button>}
+                {group.archived_at_ms === null
+                  ? <Button size="xs" variant="ghost" onClick={() => {
+                      if (!api || !projectId) return
+                      void mutate(`group:${group.id}`, () => api.archiveTaskGroup(projectId, group.id))
+                    }}><Archive />Archive</Button>
+                  : <Button size="xs" variant="ghost" onClick={() => {
+                      if (!api || !projectId) return
+                      void mutate(`group:${group.id}`, () => api.restoreTaskGroup(projectId, group.id))
+                    }}><RotateCcw />Restore</Button>}
+              </div>
+            </div>
+
+            {group.tasks.length === 0 && <p className="mt-2 text-xs text-muted-foreground">No tasks in this group</p>}
+            <div className="mt-2 space-y-1.5">
+              {group.tasks.map((task) => (
+                <div key={task.id} className="rounded-md border p-2">
+                  <div className="flex items-start gap-2">
+                    <button type="button" className="min-w-0 flex-1 text-left" onClick={() => openCard(task)} aria-label={`Open task ${task.title}`}>
+                      <span className="flex items-center gap-1.5 text-xs">
+                        {stateIcon(task.state)}
+                        <span className="truncate font-medium">{task.title}</span>
+                      </span>
+                      <span className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-muted-foreground">
+                        <span>{stateLabel(task.state)}</span>
+                        <span>{task.kind}</span>
+                        <span>{taskTarget(task, detail?.project.cards ?? [])}</span>
+                        {task.depends_on.length > 0 && <span>Depends: {task.depends_on.join(', ')}</span>}
+                      </span>
+                      {(task.result || task.error) && (
+                        <span className="mt-1 block truncate text-[10px] text-destructive">{task.error ?? task.result}</span>
+                      )}
+                      {task.command && <span className="mt-1 block truncate font-mono text-[10px]">{task.command.line ?? task.command.script}</span>}
+                    </button>
+                    {questionView.questions
+                      .filter((question) => question.task_id === task.id)
+                      .map((question) => (
+                        <QuestionCard key={question.id} question={question} compact />
+                      ))}
+                    <ActionMenu
+                      task={task}
+                      onDone={() => void mutate(`task:${task.id}`, () => api!.doneTask(projectId!, task.id))}
+                      onRetry={() => void mutate(`task:${task.id}`, () => api!.retryTask(projectId!, task.id))}
+                      onSkip={() => void mutate(`task:${task.id}`, () => api!.skipTask(projectId!, task.id))}
+                      onCancel={() => void mutate(`task:${task.id}`, () => api!.cancelTask(projectId!, task.id))}
+                      onEdit={() => void editTask(task)}
+                      onLink={() => void linkTask(task)}
+                      error={actionErrors[`task:${task.id}`] ?? null}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        ))}
+
+        {detail?.assignments && detail.assignments.length > 0 && (
+          <section className="rounded-md border p-2">
+            <h3 className="text-xs font-medium text-muted-foreground">Assignments</h3>
+            <div className="mt-2 space-y-1">
+              {detail.assignments.map((assignment) => (
                 <button
                   type="button"
-                  onClick={() => openCard(tool.cardId)}
-                  className="min-w-0 flex-1 text-left"
+                  key={assignment.id}
+                  className="block w-full rounded-md border px-2 py-1.5 text-left text-xs hover:bg-muted"
+                  onClick={() => useApp.getState().expand(assignment.worker)}
                 >
-                  <span className="block truncate font-mono text-xs">{tool.name}</span>
-                  <span className="block truncate text-xs text-muted-foreground">
-                    {cardName(tool.cardId)} · {formatElapsed(Date.now() - tool.at_ms)}
-                  </span>
+                  <span className="block truncate">{assignment.lead} → {assignment.worker}</span>
+                  <span className="block truncate text-muted-foreground">{assignment.task}</span>
                 </button>
-                <Button size="xs" variant="outline" onClick={() => void stop(tool.cardId)}>
-                  <Square />
-                  Stop
-                </Button>
-              </div>
-            ))}
-          </Section>
+              ))}
+            </div>
+          </section>
         )}
 
-        {plans.length > 0 && (
-          <Section title="Plans" count={plans.length}>
-            {plans.map((plan) => (
-              <CardPlanGroup
-                key={plan.cardId}
-                cardName={cardName(plan.cardId)}
-                done={plan.done}
-                total={plan.total}
-                items={plan.items}
-                onOpen={() => openCard(plan.cardId)}
-              />
-            ))}
-          </Section>
-        )}
-
-        {sortedAssignments.length > 0 && (
-          <Section title="Assignments" count={activeCount}>
-            {visibleAssignments.map((assignment) => (
-              <AssignmentRow
-                key={assignment.id}
-                assignment={assignment}
-                onOpen={() => openCard(assignment.worker)}
-              />
-            ))}
-            {hasMore && (
-              <Button
-                size="xs"
-                variant="ghost"
-                className="w-full"
-                onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
+        {Object.values(views).some((view) => view.plan?.items.length) && (
+          <section className="rounded-md border p-2">
+            <h3 className="text-xs font-medium text-muted-foreground">Plans</h3>
+            {Object.entries(views).map(([cardId, view]) => view.plan && view.plan.items.length > 0 && (
+              <button
+                type="button"
+                key={cardId}
+                className="mt-2 block w-full text-left text-xs"
+                onClick={() => useApp.getState().expand(cardId)}
               >
-                Show more ({sortedAssignments.length - visibleCount} older)
-              </Button>
-            )}
-          </Section>
+                <span>{view.plan.items.filter((item) => item.state === 'done').length}/{view.plan.items.length} done</span>
+              </button>
+            ))}
+          </section>
+        )}
+
+        {Object.values(views).some((view) => view.items.some((item) => item.kind === 'tool' && item.status === 'running')) && (
+          <section className="rounded-md border p-2">
+            <h3 className="text-xs font-medium text-muted-foreground">Running tools</h3>
+            {Object.entries(views).map(([cardId, view]) => view.items.map((item) =>
+              item.kind === 'tool' && item.status === 'running' ? (
+                <div key={`${cardId}:${item.call_id}`} className="mt-2 flex items-center gap-2 rounded-md border p-2">
+                  <button type="button" className="min-w-0 flex-1 text-left" onClick={() => useApp.getState().expand(cardId)}>
+                    <span className="block truncate font-mono text-xs">{item.name}</span>
+                    <span className="block text-[10px] text-muted-foreground">{formatElapsed(Date.now() - item.at_ms)}</span>
+                  </button>
+                  <Button size="xs" variant="outline" onClick={() => {
+                    if (!api || !projectId) return
+                    void mutate(`running:${cardId}`, () => api.abortCard(projectId, cardId))
+                  }}><Square />Stop</Button>
+                </div>
+              ) : null,
+            ))}
+          </section>
         )}
       </div>
     </ScrollArea>

@@ -152,6 +152,16 @@ fn parse(line: &str) -> Option<Value> {
     serde_json::from_str(line.trim_end_matches('\r')).ok()
 }
 
+fn has_standalone_pi(text: &str) -> bool {
+    text.split(|character: char| !character.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("pi"))
+}
+
+fn assert_neutral_engine_text(text: &str) {
+    assert!(text.to_ascii_lowercase().contains("engine"), "{text:?}");
+    assert!(!has_standalone_pi(text), "{text:?}");
+}
+
 fn kind(record: &Value) -> &str {
     record["type"].as_str().unwrap_or("")
 }
@@ -209,7 +219,7 @@ fn basic_answers_the_prompt_then_plays_the_documented_sequence() {
         .filter(|e| update_kind(e) == "text_delta")
         .map(|e| e["assistantMessageEvent"]["delta"].as_str().unwrap())
         .collect();
-    assert_eq!(text, "Hello from fake Pi");
+    assert_eq!(text, "Hello from fake engine");
 
     assert_eq!(events.last().unwrap()["aborted"], false);
     assert!(events.iter().all(|e| e.get("id").is_none()));
@@ -465,7 +475,8 @@ fn crash_exits_with_three_part_way_through() {
     assert!(!seen.iter().any(|l| l.contains("agent_settled")));
 
     let stderr = fake.stderr.recv_timeout(WAIT).expect("stderr text");
-    assert!(stderr.contains("fake-pi: simulated crash"));
+    assert!(stderr.contains("simulated crash"));
+    assert_neutral_engine_text(&stderr);
 }
 
 #[test]
@@ -569,7 +580,7 @@ fn scenario_can_come_from_the_model_flag_and_the_variable_wins() {
     by_variable.send(prompt("p"));
     assert_eq!(
         deltas(&by_variable.records_until(is_settled)).concat(),
-        "Hello from fake Pi"
+        "Hello from fake engine"
     );
 
     let mut unknown = Fake::start_with(None, &["--mode", "rpc", "--model", "scenario:nope"]);
@@ -579,7 +590,7 @@ fn scenario_can_come_from_the_model_flag_and_the_variable_wins() {
     ordinary.send(prompt("p"));
     assert_eq!(
         deltas(&ordinary.records_until(is_settled)).concat(),
-        "Hello from fake Pi"
+        "Hello from fake engine"
     );
 }
 
@@ -654,7 +665,7 @@ fn version_is_printed_without_starting_a_session() {
     assert_eq!(out.status.code(), Some(0));
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(text.lines().count(), 1);
-    assert!(text.starts_with("fake-pi "), "got {text:?}");
+    assert_neutral_engine_text(&text);
 }
 
 #[test]

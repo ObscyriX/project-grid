@@ -1,6 +1,6 @@
 # Flow: ui
 
-**Purpose:** The page the human uses: a sidebar of projects, a pan/zoom canvas of the open project's cards, the big view of one card in a modal, and the popups for prompts, models, settings and git.
+**Purpose:** The professional office workspace the human uses: a sidebar of projects, a pan/zoom canvas of the open project's cards, the big view of one card in a modal, and the popups for prompts, models, settings and git.
 **Starts at:** The browser opening the address `aic-server` prints, which carries the token (`/?token=...`).
 **Ends with:** Calls to the [server API](./server-api.md) and a page that follows the live event stream.
 **Model:** mai-code-2
@@ -12,7 +12,18 @@ Boundaries, so a part can be replaced:
 - `ui/src/api/` is the only code that calls the server.
 - `ui/src/state/` holds all data and logic and imports no React component.
 - `ui/src/chat/` is the only code of ours that imports assistant-ui. The files its registry generated (`ui/src/components/assistant-ui` and two hooks in `ui/src/hooks`) import it too.
-- Colours are CSS variables in `ui/src/index.css`, using an Antigravity-style dark theme with high-contrast text and subtle slate borders.
+- Colours are CSS variables in `ui/src/index.css`, with separate light and dark palettes and high-contrast text, focus rings and subtle borders.
+- The page uses one product name: **Grid**. Internal storage keys and command-line names may keep `aic` for compatibility.
+- Visible copy uses ordinary office language, short labels and sentence case. It never uses the underlying agent engine's package name; `engine` and `agent engine` are the only allowed product-neutral terms.
+- Both palettes stay dense enough for development work but readable at 1024 px: strong text, WCAG AA contrast, a consistent spacing scale and visible keyboard focus.
+- The page does not leak raw machine paths or engine implementation details in a primary label. Full values remain available in a labelled field, tooltip or copy action.
+
+The page currently breaks the product and engine-neutral naming rules in:
+
+- `ui/src/shell/Sidebar.tsx`: the visible brand is `aic`.
+- `ui/src/cards/Board.tsx`: the no-project heading is `Welcome to aic`.
+- `ui/src/shell/DevicesDialog.tsx`: the engine-command placeholder is `node /home/dev/pi/dist/cli.js`.
+- `ui/src/chat/ChatRows.tsx`: it renders the engine notice verbatim, so `Pi is retrying in 4s ...` can appear. Engine notices must be neutral before they reach the page.
 
 Files that are set up or generated, not written by hand, and so appear in no step:
 
@@ -24,17 +35,21 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 1. **Load** — `ui/src/main.tsx`, `ui/src/App.tsx` (re-exports the shell), `ui/src/shell/App.tsx`, `ui/index.html`
    - Model: mai-code-2
-   - Does: reads the token from the address, keeps it for the tab and removes it from the address bar. Creates the API client and starts the store. With no token it shows how to open the page from the address the server prints.
+   - Does: reads the token from the address, keeps it for the tab and removes it from the address bar. Creates the API client and starts the store. The browser title, page brand and welcome copy say **Grid** only. With no token it shows how to open the page from the address the server prints.
+   - Does: the top application strip contains connection state, Approvals and machine-wide Settings; it is not an otherwise empty product-title row. The open project's name and its actions stay in the project toolbar, not in the application strip.
+   - Does: the strip also has **Running** with a machine-wide live count. The count includes Shells, Background and Engines, not Recent.
+   - Does: removes the fixed `<html class="dark">` that `ui/index.html` has today. A small first-paint theme step reads the stored choice and operating-system preference and applies `light` or `dark` to the root before the page is painted, so the page does not flash the wrong theme.
    - Fails: a server that cannot be reached shows a banner with a retry button.
 
 2. **Talk to the server** — `ui/src/api/client.ts` (`createApi`), `ui/src/api/types.ts`
    - Model: mai-code-2-flash
    - Does: one function per route in the server API, each sending the token as a bearer header and returning the parsed answer. `connect` opens the WebSocket (token in the query) and calls back with each event; when the connection drops it tries again every two seconds and reports each change of connection.
+   - Does: exposes the Running snapshot and opaque background-stop routes. The app strip uses structural snapshots; the open page adds `metrics=true`. Detailed shapes and stop scope belong to [running-view](./running-view.md), steps 3 and 10.
    - Fails: a failed call throws an `ApiError` carrying the server's `error` text and the status.
 
 3. **Fold events into a card's view** — `ui/src/state/events.ts` (`applyEvent`, `applyEvents`, `emptyCardView`)
    - Model: mai-code-2-flash
-   - Does: turns the logged events of one card into what the page shows: chat items (the human's messages, the model's thinking, the agent's replies, tool calls, notices), the reply being written, the plan, state, cost, tokens and assignments. Text deltas grow a streaming reply; the finished reply replaces it. Thinking deltas grow a streaming thinking item, which finishes when reply text, a tool call, an error, or run end arrives. Tool events add a tool call, update its output and finish it. An event whose number the view has already seen changes nothing. The functions are pure: they return a new view and never change the one given.
+   - Does: turns the logged events of one card into what the page shows: chat items (the human's messages, the model's thinking, the agent's replies, tool calls, notices), the reply being written, the plan, state, cost, tokens and assignments. A process-tracking failure is a warning notice. Text deltas grow a streaming reply; the finished reply replaces it. Thinking deltas grow a streaming thinking item, which finishes when reply text, a tool call, an error, or run end arrives. Tool events add a tool call, update its output and finish it. An event whose number the view has already seen changes nothing. The functions are pure: they return a new view and never change the one given.
 
 4. **Keep the data** — `ui/src/state/store.ts` (`useApp`), `ui/src/state/groups.ts` (`groupProjects`)
    - Model: mai-code-2-flash
@@ -42,24 +57,48 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 5. **Sidebar and projects** — `ui/src/shell/Sidebar.tsx`, `ui/src/shell/ProjectDialog.tsx`, `ui/src/dialogs/FolderPickerDialog.tsx`, `ui/src/shell/SettingsDialog.tsx`
    - Model: mai-code-2
-   - Does: lists projects in collapsible groups (avoiding a redundant group header when a group holds only one project with the same name as the group), marks a project that has an agent running, and switches projects on click without stopping anything. The new-project dialog has three tabs: New (name, group, working folder showing the server's default `<home>/.aic/projects/<slug>/work` path as placeholder/hint, a git switch and an optional remote address), From a local folder (a path, typed or picked from a folder list the server provides), and From a git address. The settings dialog edits the open project's name, group, working folder, remote, the card limits with the recommended values beside them, and whether a lead may add cards.
+   - Does: shows **Grid** once at the top of the sidebar. Lists projects in collapsible groups (avoiding a redundant group header when a group holds only one project with the same name as the group), marks a project that has an agent running, and switches projects on click without stopping anything. Group names are plain section headings, not fields or select controls.
+   - Does: the 260 px sidebar may collapse to an icon rail. At 1024 px or below, it starts as the rail when another side panel is open and remains fully usable by tooltip and accessible name. The New project action stays in the sidebar header. The footer is removed; project and machine settings have their own entry points instead.
+   - Does: the new-project dialog has three tabs: New (name, group, working folder showing the server's default `<home>/.aic/projects/<slug>/work` path as a hint, a git switch and an optional remote address), Local folder (a typed or picked path), and Git repository (an address and optional destination). The project settings dialog edits the open project's name, group, working folder, remote, card limits with recommendations, and whether a lead may add cards.
    - Fails: the server's error text is shown in the dialog, which stays open.
 
-6. **Cards** — `ui/src/cards/Board.tsx`, `ui/src/cards/Card.tsx`
+6. **Project actions and cards** — `ui/src/cards/Board.tsx`, `ui/src/cards/Card.tsx`
    - Model: mai-code-2
-   - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row, each one's workers beneath it. A card is always compact (name, model and reasoning effort, state, device, what it is doing, cost); clicking it opens the big view (step 18) in a modal. The card's header always shows its device (including `local`) as a compact dropdown picker so the user can switch it directly from the minimized card (stopping the agent if it is running). The board toolbar also provides a **Refresh** button (reloads the project list and open project detail/cards without reloading the page) and two separate global buttons: **Reset status** (clears stopped/failed/aborted status and stale task state across non-running cards without clearing chats) and **Reset chats** (asks confirmation, then starts a fresh chat session on every card while keeping notes, plan and scripts on disk). Running cards show an animated pulse/spinner, live elapsed time since the run started, and a concise live tool/command snippet when a tool is running. Connector lines between a lead and a worker animate while that worker has an active assignment. A failed card shows why. Under its action line a compact card shows, when present, the plan's progress (`done/total steps` with a subtle progress bar) and, for a card with workers, how many workers it has and how many are running or failed. Buttons: start, stop the agent, system prompt, model, settings, remove. An "add card" button asks for a name and an optional parent.
+   - Does: the project toolbar keeps the title visible at 1024 px. **Add card** is the only primary action. Git, Refresh and Media use the same secondary style. Memory, Clone, Project settings, Project prompts and Project devices live in one labelled **Project** menu or an overflow menu when space is short. Memory opens and adds to shared project memory. Clone creates a named copy without chat logs or old notes.
+   - Does: **Reset status** and **Reset chats** live under a separated **Reset** group in the Project menu. Reset status uses a neutral style and clears stopped, failed or aborted state and stale task state only. Reset chats uses destructive styling and stops agents and starts fresh sessions after confirmation, while notes, plans and scripts stay on disk. Refresh reloads project and card data without reloading the page.
+   - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row and workers beneath them. Clicking a card opens the big view (step 18). The header keeps a labelled device picker; changing a running card's device stops the agent.
+   - Does: a compact card keeps its name, state, device, model, reasoning effort, activity, tokens and speed in a stable order. Running cards show an animated working indicator, elapsed time and a concise live tool or command summary. A worker connector animates while its assignment is active. A failed card shows a readable summary; the full error is available in the big view. Plan progress and worker counts stay compact below the summary.
+   - Does: visible card actions stay to Start, Stop run and Open. System prompt, Model, Settings, Stop agent and Remove remain reachable in a labelled Actions menu. The menu separates Remove and Stop agent from ordinary actions. Add card asks for a name, optional parent and device.
+   - Does: `kind:"ai"` cards keep chat and model controls; `kind:"runner"` cards show device, task, elapsed time, live command output and Stop, with no chat, model or token count. Task links open the selected task conversation.
+   - Does: an open question appears beside the asking card and in the header tray. The same question form also appears in Tasks and above that card's composer.
 
 7. **Chat** — `ui/src/chat/CardChat.tsx`, `ui/src/chat/convert.ts` (`toThreadMessages`)
    - Model: mai-code-2
-   - Does: feeds the card's chat items to the assistant-ui thread through its external-store runtime: the store stays the source of truth and assistant-ui only draws. `toThreadMessages` turns chat items into thread messages: a human message becomes a user message; a run of thinking, replies and tool calls with no human message between becomes one assistant message whose parts are collapsible reasoning, text and tool calls with their results; a notice becomes a system message. The message list keeps bottom padding so the composer never overlaps the last line of a reply. For worker cards (cards with a `parent`), the composer is locked behind a 1-click "Enable direct chat" toggle by default, showing a short note that messages sent directly go to the worker and `Main` only sees the worker's next assignment report. The chat bar includes: an Attach file button, a **Thinking** enable/disable toggle (switching between `off` and the last active level or `medium`), a **Thinking level** dropdown (`Default`, `Off`, `Minimal`, `Low`, `Medium`, `High`, `Extra high`, `Max`) that saves via `setThinking`, and a **Show thinking** toggle (persisted under `aic.showThinking`, on by default) to show or hide reasoning blocks in the thread. Sending calls the API; the Stop button aborts the run.
+   - Does: feeds the card's chat items to the assistant-ui thread through its external-store runtime: the store stays the source of truth and assistant-ui only draws. `toThreadMessages` turns chat items into thread messages: human, assistant reasoning/text/tools and system notices. The message list leaves enough space for the composer.
+   - Does: a worker card's composer is locked behind **Enable direct chat**, with the existing warning that direct messages go to the worker rather than `Main`.
+   - Does: there is one attachment entry point, in the composer or its toolbar, not one in the composer and another below it. The control is labelled **Attach file**.
+   - Does: **Reasoning** is one labelled group: an enable switch, a level dropdown (`Default`, `Off`, `Minimal`, `Low`, `Medium`, `High`, `Extra high`, `Max`) and a labelled Show reasoning control. The switch moves between off and the last active level or `medium`; values save through `setThinking`. `aic.showThinking` keeps the choice to show reasoning blocks, on by default.
+   - Does: Sending calls the API; one labelled **Stop run** control ends the run. Controls remain visible on keyboard focus and do not overflow a narrow chat.
+   - Does: the small chat selector switches between direct chat and recent task conversations. Task view filters events by `task_id`.
+   - Does: with an open question, the form appears directly above the composer. Composer help says: `A plain chat message goes to the card's direct chat and does not answer this question.`
 
 8. **Sub-cards** — `ui/src/cards/PlanPanel.tsx`, `ui/src/cards/ActivityPanel.tsx`, `ui/src/cards/ScriptsPanel.tsx`
    - Model: mai-code-2
-   - Does: three panels attached to a card's big view (step 18), each shown only when it has content and each hideable. Plan: the checklist with todo, doing and done marks and when it last changed, plus the card's assignments with their status; truncated lines show full text on hover/expand. Activity: the tool calls, newest first, each showing a concise 1-line summary (e.g. `bash · cargo test…`) and status, with JSON arguments collapsed by default; running ones are marked with their output so far and have a stop button that aborts the run. Each tool's expanded arguments and output stay in their own bounded, scrollable box, with long lines wrapped, so a large edit or command output cannot overlap or freeze the panel. Scripts: each script's name and description, shared ones marked.
+   - Does: three panels attach to a card's big view (step 18). Each is shown only when it has content and is hideable. Their headers use the same height, chevron, icon and badge treatment.
+   - Does: Plan shows the checklist with clear Pending, Running, Done, Failed and Needs review states, when it changed, and assignments. Truncated task text expands in place instead of relying only on hover.
+   - Does: Activity lists tools newest first, stays closed by default and lazy-loads details. It shows active tools with output so far and one Stop action while closed. An AI command's confirmation says it stops the card's whole run. Expanded rows show a concise one-line summary, status, collapsed JSON or command arguments, bounded output boxes, wrapped long lines and copy actions.
+   - Does: Scripts lists name, description and Shared status. Empty panels disappear; failures stay inline beside the section that could not load.
 
 9. **Popups** — `ui/src/dialogs/PromptDialog.tsx`, `ui/src/dialogs/ModelDialog.tsx`, `ui/src/state/thinking.ts` (`THINKING_LEVELS`, `thinkingLabel`)
    - Model: mai-code-2
-   - Does: the prompt popup shows the card's own prompt for editing, the switch between adding to and replacing the engine's prompt, and, read-only, the full prompt the agent is given. The model popup lists the engine's models with full names and a search box, always highlights the card's current model and opens its group, notes that switching in the middle of a chat can raise cost, and has a Reasoning effort list: Default, Off, Minimal, Low, Medium, High, Extra high and Max. "Save" is available when a different model from the list is chosen or the effort changed; it sends the chosen model and, when the effort changed, the new level (Default sends null). `thinkingLabel` turns a saved level into its display word (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+   - In: one card, plus a loaded own prompt and full added prompt for that card.
+   - Does: the card prompt popup shows the card's own prompt and the read-only full Grid-owned prompt. The replace switch is gone; it says the engine's own prompt is always first and cannot be shown.
+   - Does: it links to **Project prompts**. The section editor itself is shared through [prompts](./prompts.md), steps 7 to 10.
+   - Does: the model popup lists available models with full names and a search box, highlights the current model and opens its group. It explains in plain text that opening the list may start the card and that switching during a chat can raise cost. Reasoning effort uses the same levels as card chat.
+   - Does: loading, no results and a failed list get useful states with Retry where possible. The list has a bounded height that grows to its content before taking the full screen. Save is available only after a valid model or effort change; Default sends null.
+   - Does: `thinkingLabel` turns a saved level into its display word (`default`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+   - Out: a saved card prompt, a chosen model/effort, or the Project prompts editor.
+   - Fails: load and save errors remain in the popup.
 
 10. **Git panel** — `ui/src/shell/GitPanel.tsx`
     - Model: mai-code-2
@@ -67,20 +106,25 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 
 11. **Network access** — `ui/src/shell/ServerDialog.tsx`
     - Model: mai-code-2
-    - Does: a "Network" button at the foot of the sidebar opens a dialog with one switch, "Let other devices on this network open this page". Beside it, always visible, is the warning: the connection is not encrypted, so anyone who can watch the network can take the access token and run commands on this device through the agents; on a network that is not fully trusted, use an SSH port forward. With the switch on, the dialog lists each address from the server with this page's token added, and a button to copy it. Turning the switch on asks for confirmation first; turning it off does not.
+    - Does: the machine-wide Settings entry opens **Network access**. The dialog has one switch, "Let other devices on this network open this page". Beside it, always visible, is the warning: the connection is not encrypted, so anyone who can watch the network can take the access token and run commands on this device through the agents; on a network that is not fully trusted, use an SSH port forward.
+    - Does: with the switch on, the dialog lists each address from the server with this page's token added and a labelled Copy action. Enabling asks for confirmation first; disabling does not.
     - Fails: the server's error text is shown in the dialog and the switch goes back to what the server reports.
 
-12. **Devices** — `ui/src/shell/DevicesDialog.tsx`
+12. **Devices** — `ui/src/shell/DevicesDialog.tsx`, `ui/src/state/devices.ts` (`deviceCheckView`)
     - Model: mai-code-2
-    - Does: a "Devices" button beside the project settings opens a dialog listing where this project's cards can run. "This machine" is always first. Each row has a Test button that asks the server to check the device and shows the engine's version, or what went wrong. A form adds another machine: a short name, the SSH host (as you would type it after `ssh`), its system (Linux or Windows) and, optionally, the command that starts the engine there. A device can be removed unless a card is set to it. A line explains that nothing is installed on the other machine, that the engine must already be there, and that SSH uses passwordless key auth (`BatchMode=yes`, no password stored). A collapsible hint shows a sample `~/.ssh/config` snippet for setting user, port and identity file.
+    - Does: **Project devices** opens from the open project's Project menu because devices are stored per project. **This machine** is first. It says "The Grid server runs here", not jargon about the core.
+    - Does: `deviceCheckView` is a pure function that turns Not tested, Checking, a successful result with an optional version, or a failed result with an error into the row's label and detail text. `DevicesDialog` renders that view; status is not communicated by colour or dots alone. Test, Edit and Remove have visible labels.
+    - Does: the add form uses a short name, SSH host, Linux or Windows, and an optional engine start command. The command placeholder and all examples are implementation-neutral, for example `Leave empty to use the agent engine on PATH`. Remove confirms unless a card uses the device, in which case the reason is visible.
+    - Does: a plain explanation says nothing is installed remotely, the engine must already exist there and SSH uses passwordless key auth (`BatchMode=yes`), with no password stored. A collapsible hint shows a sample `~/.ssh/config`.
 
 13. **Card settings** — `ui/src/dialogs/CardSettingsDialog.tsx`, and the add-card form in `ui/src/cards/Board.tsx`
     - Model: mai-code-2
-    - Does: "Settings" in a card's menu opens a dialog to change its name, the device it runs on (This machine by default, or one of the project's devices), its working folder, its tools (a comma-separated list; empty means the engine's default), and its reasoning effort (Default or one of the levels listed in step 9). Saving calls the thinking route when the effort changed. The add-card form also offers the device. Changing the device of a card whose agent is running says that the agent will be stopped. A card that is not on this machine shows its device's name on the card.
+    - Does: Settings in a card's Actions menu opens a dialog to change its name, device (This machine by default, or one project device), working folder, tools (a comma-separated list; empty means the agent engine's default), and reasoning effort. Saving calls the thinking route when the effort changed. The add-card form also offers the device.
+    - Does: field labels and help use one description style. A running-card device change names the stop consequence before Save. A remote card shows its device name on the compact card.
 
-14. **Failures and notices in the chat** — `ui/src/chat/ChatRows.tsx` (new), `ui/src/chat/CardChat.tsx`, `ui/src/chat/convert.ts`
+14. **Failures and notices in the chat** — `ui/src/chat/ChatRows.tsx`, `ui/src/chat/CardChat.tsx`, `ui/src/chat/convert.ts`
     - A failed model call (`model_error`) is a row of its own in the thread, drawn as an error alert with the provider's text word for word, such as `404: model not available to this API key`. The newest such row has two buttons: "Change model", which opens the model picker, and "Retry", which sends the card's last human message again. Retry is disabled while a run is in progress.
-    - A notice from the engine (Pi retrying, compacting, an extension failing) is a row with a warning icon and colour, so `Pi is retrying in 4s (try 2 of 3): ...` stands out. "Run aborted" stays a quiet line.
+    - An agent-engine notice is a row with a warning icon and text, not colour alone. The page shows the notice text as given and does not rewrite it. The accepted retry wording from [pi-engine](./pi-engine.md) is `The engine is retrying in 4s (try 2 of 3): <message>`. "Run aborted" stays a quiet line.
     - `toThreadMessages` passes each of these on as a system message that carries its kind and level, so the row can be drawn differently.
 
 15. **Waiting for the model** — `ui/src/chat/ChatRows.tsx`, `ui/src/state/elapsed.ts` (`formatElapsed`, `WAIT_WARNING_MS`)
@@ -88,66 +132,143 @@ Files that are set up or generated, not written by hand, and so appear in no ste
     - After 20 seconds the row adds: `Still waiting. The model may be slow or stuck.`
     - The time is counted from the run's start as the server stamped it; a time in the future (clocks that disagree) shows as `0s`.
 
-16. **The face of a card** — `ui/src/cards/Card.tsx`
-    - The model is shown at the bottom right of the card, as `<route> · <model>` (see step 17), with the full ID on hover; clicking it opens the model picker. When the card has a reasoning effort set, its word (`low`, `high` and so on) follows the model, separated by a dot. It is no longer in the header.
-   - The card footer shows total tokens and model speed (`tok/s`): live while running (from server `tokens_per_sec` or live `thinking_delta`/`text_delta` rate via `streamTokensPerSec`), and the last response's speed after it finishes.
+16. **The face of a card** — `ui/src/cards/Card.tsx`, `ui/src/state/format.ts`
+    - The model is shown at the bottom right as `<route> · <model>` (see step 17). `ui/src/state/format.ts` keeps the provider/route visible, shortens long IDs in the middle and supplies the full ID in an accessible tooltip. Clicking opens the model picker. Reasoning effort follows on the same line when set.
+    - The card footer shows compact total tokens and model speed (`tok/s`): live while running (from server `tokens_per_sec` or live `thinking_delta`/`text_delta` rate via `streamTokensPerSec`), and the last response's speed after it finishes. The formatters are pure and have unit tests.
     - A collapsed card's one line shows, in this order of preference: what the agent is doing now; the last model error, in the error colour; the start of the last reply; `Ready`.
-    - While the card is idle and its last run failed, a small `model error` badge sits beside the state.
-    - One stop control at a time: while a run is in progress the footer has a labelled "Stop run" button and nothing else that stops; "Stop agent" (which ends the process and asks first) is an entry in the card's menu, shown whenever the agent is alive.
+    - State and device badges use the same size and never carry the card's only meaning. Error and state also have text and an accessible name. An error summary wraps to two lines or opens the full view rather than ending as unexplained ellipsis.
+    - One stop control is shown at a time: a running card has a labelled **Stop run** and no duplicate stop. **Stop agent** ends the process, asks first and stays in the Actions menu whenever the agent is alive. Icon-only controls have visible tooltips and useful accessible names.
 
 17. **Model picker** — `ui/src/dialogs/ModelDialog.tsx`, `ui/src/state/models.ts`, `ui/src/state/modelPrefs.ts`
     - Models are grouped, each group collapsible. A gateway model's ID is a path such as `contact/tokenrouter/deepseek-v4.1-flash-1214-free`: its group is the first two parts (`contact/tokenrouter`), or the first part when there are only two; the row shows the rest. A model whose ID has no `/` is grouped by its provider. Each row shows the name once, a badge with the upstream (the last part of the group), and a `free` badge when the ID ends in `-free` or `:free`.
     - Above the groups: a search box (every word typed must appear in the ID), a "Free only" switch, and how many models are shown out of how many. Two sections come first when they have entries: Favourites (a star on each row toggles it) and Recent (the last eight models chosen in this browser).
     - A model whose last call failed in this browser is marked with the error text, until a call with it succeeds.
-    - When the card's saved model is not in the list, a banner says so and shows the raw ID; this banner appears only after a successful load, and a reload starts with a fresh list. The saved value may be a full `provider/id` or an ID alone, including a multi-part ID with slashes. "Use model" stays disabled until a model from the list is chosen, so it can never do nothing silently.
+    - When the card's saved model is not in the list, a banner explains that the saved model is unavailable and shows the raw ID in a copyable, bounded field. This appears only after a successful load. A reload starts with a fresh list. The saved value may be a full `provider/id` or an ID alone, including a multi-part ID with slashes. Save stays disabled until a valid model or effort change exists.
+    - The successful empty state says how many models were requested, offers Retry and links the human to the machine Settings entry for provider sign-in. It does not say the page failed when it merely found no available model.
     - Favourites, recent and failed models are kept in the browser's local storage under `aic.models`; they are not sent to the server.
 
 18. **Big card view** — `ui/src/cards/CardModal.tsx`, `ui/src/cards/Card.tsx`, `ui/src/state/store.ts`
     - Model: mai-code-2
-    - Does: clicking a compact card on the canvas, or its Open button, opens a modal filling most of the window with that card's full view. The modal has the card's name, state, always-visible device dropdown switcher (`local` or any project device), model and reasoning effort in its header, a "New session" button (clears chat, keeps notes/plan/scripts on disk, asks first when a run is active), the chat filling the height on the left (same `CardChat` as before), and the Plan, Activity and Scripts panels on the right. The card's menu actions (system prompt, model, settings, stop, remove) stay available from the compact card and the modal.
+    - Does: clicking a compact card, or Open, fills most of the window with that card's full view. The header has the name, state and device, followed by model, reasoning effort, tokens and secondary actions. It no longer repeats large technical values as the main heading.
+    - Does: chat fills the left column with a readable maximum text width, not wide empty margins. Plan, Activity, Scripts and Context & Shared Memory use a consistent accordion stack in the right column. The same `CardChat` is used, including its one attachment entry and one Stop control.
+    - Does: **New session** is secondary and always confirms before clearing chat, because chat can be lost even when no run is active. It keeps notes, plan and scripts on disk. The card's Actions menu (system prompt, model, settings, stop agent, remove) remains available here.
     - Does: only one card's modal is open at a time. Closing it (the close button or Escape) returns to the canvas with the card still compact. Sending, stopping and streaming keep working while the modal is open because the data stays in the store; a card is never expanded inline on the canvas and opening a project no longer opens a card by itself.
     - Fails: the same errors as the chat and panels show there (a failed call, a panel that could not load).
 
 19. **Canvas** — `ui/src/cards/Board.tsx`, `ui/src/state/viewport.ts` (`zoomAt`, `clampZoom`, `panBy`, `fitView`, `resetView`), `ui/src/state/viewportStore.ts` (`loadViewport`, `saveViewport`, `clearViewport`)
     - Model: mai-code-2
-    - Does: the open project's cards sit on one canvas surface. A wheel over the canvas zooms in or out around the pointer, between a minimum and a maximum scale; dragging empty canvas moves the view. A "Fit cards" button scales and centres the view so every card is inside the canvas (never above 100%, with a small margin), and the current zoom is shown as a percentage beside the buttons. A "Reset view" button puts the zoom back to 100% and the view back at the top left. Zooming and panning change only the view, never the card positions or the project data.
+    - Does: the open project's cards sit on one dotted canvas. A wheel zooms around the pointer and dragging empty canvas pans it. Zooming and panning change only the view, never positions or project data.
+    - Does: a reserved canvas control strip sits above or below the card surface, never on top of a card. It holds the current zoom, **Fit cards** and **Reset view**. Wheel zoom stays within a minimum and maximum. Fit centres every card, never above 100%, with a margin. Reset returns to 100% at the top left.
+    - Does: **Auto-arrange** and **Fit cards** do different named jobs: arrange chooses the fixed parent/worker layout; fit only changes the viewport. At 1024 px the strip wraps or moves to an overflow menu; no button is clipped.
     - Does: the view is kept per project in the browser's local storage under `aic.viewports`; switching projects loads that project's saved view, or the reset view when there is none, and a reload keeps it. Reset view removes the saved view for the project. A missing or broken stored value falls back to the reset view.
     - Does: card positions are still computed from the parent relation (lead above its workers, connector lines as before). Cards are not draggable and positions are not saved.
     - Fails: with no project open the canvas is not shown (welcome screen as before).
 
 20. **Tasks tab** — `ui/src/shell/TasksDrawer.tsx` (`TasksContent`, `useActiveTaskCount`)
     - Model: mai-code-2
-    - Does: rendered as the second tab (`Tasks`) in the right-side panel (step 22). Lists running tools (with Stop button), plans for every card grouped by card (with collapsible checklist showing every `todo`, `doing`, and `done` item plus progress bar), and active/recent assignments across the open project's cards (zero extra LLM calls). Clicking a card or row opens that card's modal.
+    - Does: rendered as the second tab. Lists task groups, progress, all seven states, dependencies, archives, commands and questions. Clicking a task opens its card with that task's events. Open questions use the same form as chat. No extra model call is made.
+    - Does: this count stays project-local. AI Stop explains that it stops the whole run; the authoritative all-project shell and process inventory is Running.
 
 21. **Resource bar** — `ui/src/shell/ResourceBar.tsx`
     - Model: mai-code-2
-    - Does: a slim, collapsible MobaXterm-style bar pinned to the bottom of the window showing CPU %, RAM used/total, Disk %, and Network up/down (polled from `GET /api/system/resources` every 2–3 s, working on both Windows and Linux), plus the active card count and total session cost.
+    - Does: a slim, collapsible status bar is pinned to the bottom. It uses the page's proportional UI font and clear labels with tooltips, not terminal decoration. It shows CPU, RAM, disk, network, active cards and total session cost, polled every 2–3 s on Windows and Linux.
+    - Does: at narrow widths it keeps connection/activity and cost, and puts secondary resource readings in an expanded view. A failed poll keeps the last reading with an unobtrusive stale indicator.
+    - Does: it continues machine totals on every page. Per-process CPU and memory belong to [running-view](./running-view.md) and are polled only while Running is open.
 
 22. **Docked right-side panel (Project Chat & Tasks)** — `ui/src/shell/MainChatDrawer.tsx`, `ui/src/shell/ProjectChatPanel.tsx`
     - Model: mai-code-2
-    - Does: a collapsible, resizable VS Code-style panel docked on the right side of the canvas. When collapsed, the slim right rail shows two clickable icons: `Chat` on top and `Tasks` below it (with an active count badge). When open, header tabs switch between the project's multi-thread **Project Chat** (see [project-chats](./project-chats.md), replacing docked `Main`) and `TasksContent` (step 20). `ProjectChatPanel` stays mounted and hidden via CSS when collapsed or when the `Tasks` tab is active, so an in-flight reply stream is not lost when toggling the panel. Open state, active tab, and width are remembered in `localStorage` (`aic.mainDrawerOpen`, `aic.mainDrawerTab`, `aic.mainDrawerWidth`).
+    - Does: a collapsible, resizable panel docks beside the canvas. This step owns only the frame, tabs, width, resize handle and rail; User Chat content belongs to [project-chats](./project-chats.md).
+    - Does: the collapsed rail has labelled, keyboard-reachable **User Chat** and **Tasks** actions, with an active task count. The open header tabs switch between User Chat and Tasks. The resize handle supports pointer and keyboard use and announces its purpose.
+    - Does: default width is comfortable for a chat. At 1024 px the drawer starts at no more than about 360 px or collapses to its rail, and it never squeezes project buttons into clipped fragments. Open state, tab and width remain in `aic.mainDrawerOpen`, `aic.mainDrawerTab` and `aic.mainDrawerWidth`.
+    - Does: `ProjectChatPanel` stays mounted and hidden when collapsed or on Tasks, so the stream is not lost.
+
+23. **Consistent visual system** — `ui/src/index.css`, `ui/src/shell/ApprovalsBell.tsx`
+    - Model: mai-code-2
+    - Does: uses one spacing rhythm and font hierarchy with separate light and dark CSS-variable palettes in `ui/src/index.css`. The existing dark values become the Dark palette; no component is recoloured one by one. Geist is the UI font; monospace is reserved for IDs, paths, code and output.
+    - Does: both palettes meet WCAG AA for normal text, badges, focus rings, destructive colours, code blocks and assistant-ui message surfaces. Icons and status badges do not rely on colour alone.
+    - Does: primary, secondary, ghost and destructive buttons have one meaning each. Empty, loading and failure states stay inline and specific. A failed read preserves the last good value where safe and says what retry does.
+    - Does: every icon-only control, including Approvals, has a useful accessible name and tooltip. Focus is visible, dialogs trap and restore it, Escape closes one layer, and tabs and menus work by keyboard.
+
+24. **Dialog states and destructive actions** — `ui/src/shell/ProjectDialog.tsx`, `ui/src/shell/GitPanel.tsx`, `ui/src/cards/Board.tsx`, `ui/src/cards/CardModal.tsx`
+    - Model: mai-code-2
+    - Does: project forms and the Git panel show clear loading, empty and failure text in place. Disabled actions give the reason in visible help or a tooltip and keep the last good value where safe.
+    - Does: destructive actions use a confirmation that names the scope and says what stays. This includes Reset chats, New session and card removal.
+    - Does: the Git panel gives each unavailable action its own reason. Chat reset and new-session confirmations keep notes, plans and scripts on disk.
+    - Does: pointer-only canvas and modal controls have keyboard equivalents. Dialog focus returns to the control that opened it.
+
+25. **Card context** — `ui/src/cards/ContextPanel.tsx`
+    - Model: mai-code-2
+    - Does: Context has Notes, Detail, Plan and Shared memory tabs, useful empty, loading and failure states, and **Save to context** for promoting a key finding to project memory.
+    - Does: it uses a friendly context name first. A full file value remains available as secondary detail, not as the main label.
+    - Fails: a read failure clears only the affected tab, keeps the dialog useful and shows the server error inline.
+
+26. **Media viewer** — `ui/src/cards/MediaViewerCard.tsx`
+    - Model: mai-code-2
+    - Does: Media stays reachable from the project toolbar as a canvas viewer. It loads a folder, lists files, previews or plays images, audio, video, PDF, text and HTML, supports previous/next and open, and confirms deletion.
+    - Does: it uses a friendly folder or file label first. Raw absolute paths, including temporary Windows paths, move into a labelled field, tooltip or Copy detail rather than the primary card title.
+    - Fails: folder and preview failures appear inline with Retry; a failed preview does not hide the file list.
+
+27. **Settings entry points** — `ui/src/shell/App.tsx`, `ui/src/shell/Sidebar.tsx`, `ui/src/shell/ServerDialog.tsx`, `ui/src/cards/Board.tsx`, `ui/src/dialogs/PromptsDialog.tsx`
+    - Model: mai-code-2
+    - In: machine Settings or the open project's Project menu.
+    - Does: the application strip has a labelled **Settings** menu for machine settings: **Appearance**, **Agent prompts**, **Agent engine**, **Provider sign-in** and **Network access**. **Agent prompts** opens the all-projects scope of the dialog in [prompts](./prompts.md).
+    - Appearance offers Light, Dark and System and is described in step 28. Agent engine and Provider sign-in open their own flows; this flow describes only the entry points.
+    - The Project menu contains project settings, **Project prompts**, Project devices, Memory, Clone and the separated Reset group. **Project prompts** opens the dialog for this project only.
+    - Git remains the visible secondary toolbar action. Project prompts and devices belong in Project because their data is project-scoped.
+    - Does: neither machine Settings nor the Project menu duplicates chat or task controls. At narrow widths, long entries become a labelled overflow menu without hiding an action.
+    - Out: the matching existing settings dialog or the prompt dialog at global/project scope.
+    - Fails: Project prompts has no action when no project is open; dialog errors stay inline.
+
+28. **Appearance** — `ui/src/state/theme.ts` (`resolveTheme`, `loadThemeChoice`, `saveThemeChoice`), `ui/src/shell/App.tsx`, `ui/src/index.css`, `ui/index.html`, `ui/src/components/ui/sonner.tsx`
+    - Model: mai-code-2
+    - Does: offers the stored choices `light`, `dark` and `system`, shown as Light, Dark and System. System follows the operating system and changes live when its preference changes. A new browser defaults to System.
+    - Does: `loadThemeChoice` safely reads `aic.theme`; missing, unknown or broken storage gives System. `saveThemeChoice` safely keeps the choice in local storage, like model favourites, and sends nothing to the server. `resolveTheme` maps a stored choice plus the current system preference to `light` or `dark`.
+    - Does: `App` owns the browser-only appearance state, listens for system preference changes while System is selected and applies the resolved class to the root. The first-paint code in `ui/index.html` applies the same result before React starts. `ui/src/index.css` supplies both palettes.
+    - Does: toasts receive the resolved `light` or `dark` value from `App`; `ui/src/components/ui/sonner.tsx` no longer calls `next-themes`. `next-themes` is dropped for this page because there is no provider anywhere and a second theme source would duplicate and disagree with the pure, local-storage-backed state.
+    - Fails: unavailable or unreadable local storage does not stop the page or lose the in-memory choice; local changes remain valid for the tab.
+
+29. **Running page** — `ui/src/shell/RunningPanel.tsx`, `ui/src/state/running.ts`, `ui/src/state/store.ts`, `ui/src/api/client.ts`, `ui/src/api/types.ts`
+     - Model: mai-code-2
+     - Does: follows [running-view](./running-view.md) for Shells, Background, Engines and Recent across every project. The strip's 10-second structural count never refreshes process metrics; the page's 2-second poll does.
+     - Does: uses `started_ms` to count elapsed time in the page, shows one top-most Background row with child count, and sums CPU and memory for its represented tree.
+     - Does: an AI shell Stop confirms the whole run. A runner Stop ends that one command and its task becomes failed. Stop agent warns that timed-out forced stop can also end leftovers.
+     - Does: a runner task awaiting approval is shown as `waiting for approval`, remains active, and owns its runner card before a process exists.
+     - Does: `tracking:false` on an engine is visible with a sentence that its Background processes cannot be tracked. Remote-card process rows are never invented.
+     - Out: a view-and-stop page; no interactive terminal.
+     - Fails: a snapshot error keeps the last good data stale. A stop error stays beside its row.
 
 ## Tests
 
-- `ui/src/state/events.test.ts`: every event type, streaming replies, tool calls, duplicate events, a failed model call, waiting for the first word, notice levels, and that the given view is not changed.
+- `ui/src/state/events.test.ts`: every event type, streaming replies, tool calls, process-tracking failures as warning notices, duplicate events, a failed model call, waiting for the first word, notice levels, engine-neutral notice text passing through unchanged, and that the given view is not changed.
+- `ui/src/state/tasks.test.ts`, `ui/src/state/questions.test.ts`, and `ui/src/state/events.test.ts`: task states and progress; task-ID chat filtering and selector; question form and composer warning; manual close without an answer; runner kind and approval-wait state.
 - `ui/src/state/groups.test.ts`: grouping and order.
+- `ui/src/state/devices.test.ts`: Not tested, Checking, a successful check with and without a version, and a failed check with its error, all reduced to the label and detail text for the dialog.
 - `ui/src/state/models.test.ts`: groups, relative names, the upstream, free models, search, the card's label, bare multi-part saved IDs, and a saved model that is no longer listed.
 - `ui/src/state/modelPrefs.test.ts`: recent, favourites and failed models, kept across reloads and safe with broken storage.
+- `ui/src/state/format.test.ts`: compact token counts and rates, invalid numbers, provider-preserving middle truncation and bounded labels.
 - `ui/src/state/elapsed.test.ts`: how a wait is written.
 - `ui/src/state/viewport.test.ts`: zoom around a point, the scale limits, panning, fitting the view and resetting it.
 - `ui/src/state/viewportStore.test.ts`: loading, saving and clearing a project's viewport, and a broken stored value.
 - `ui/src/state/thinking.test.ts`: the reasoning-effort levels and their display words.
+- `ui/src/state/theme.test.ts`: each stored choice with light and dark system preferences; live resolved values; the missing, invalid and unreadable stored cases; and safe successful and failed saves.
 - `ui/src/api/client.test.ts`: addresses, the token header, bodies, network access, devices, thinking and errors, with a stand-in for `fetch`.
+- `ui/src/state/running.test.ts`: immutable snapshot and event folding, stale events, timestamp-based elapsed values, output bounds, the 100-row recent list, AI/runner stop scope, tracking false, child counts and all-project grouping.
+- `ui/src/api/client.test.ts`: `GET /api/running`, `metrics=true`, opaque background stop IDs, token headers and errors.
+- `ui/src/state/prompts.test.ts` and `ui/src/api/client.test.ts`: prompt section badges, reset labels, unsaved edits, exact global/project routes and visible errors. Full cases are in [prompts](./prompts.md).
 - `ui/src/chat/convert.test.ts`: how chat items become thread messages.
 - `npm run build` in `ui/`: the whole UI type-checks and builds.
-- By hand in a browser against `aic-server` running the fake Pi: steps 1 to 19.
+- By hand in a browser against `aic-server` running its stand-in engine: the lead agent checks every screen in the screenshot list in both Light and Dark at 1440×900 and 1024×700, including the System choice and a live operating-system change. Check no clipped text or action; one brand; no underlying engine name; project and machine settings; every dialog and destructive confirmation; keyboard focus, dialog Escape and tab/menu use; empty, loading, failed and stale-resource states; the canvas controls never overlap a card; the right panel never hides the toolbar; raw paths are not used as primary labels; and AA contrast for text, badges, focus rings, destructive colours, code blocks and assistant-ui message surfaces.
 
 ## Decisions
 
 - 2026-12-19 [active] A failed model call is shown where the human is looking, in the provider's own words, with the two things that can be done about it beside it (change the model, try again). Before this the chat showed nothing, which cost the human several attempts to understand on the first real run.
-- 2026-12-19 [active] There is no automatic retry by the tool. Pi's own retries are shown as they happen, and Retry is a button. Chosen by the human.
+- 2026-12-19 [replaced] There is no automatic retry by the tool. Pi's own retries are shown as they happen, and Retry is a button. Chosen by the human.
+- 2027-01-01 [must] There is still no automatic retry by the tool. The engine's own retries are shown as they happen and Retry is a button. The page shows translated retry text such as `The engine is retrying in 4s (try 2 of 3): <message>` unchanged and never names the underlying engine package; provider error text also remains word for word.
+- 2027-01-01 [active] The page supports Light, Dark and System appearance, with System as the new-browser default and a local `aic.theme` choice. The human chose this for office readability. The existing dark palette remains the Dark theme; Light is a second CSS-variable palette.
 - 2026-12-19 [active] Recent, favourite and failed models are remembered in the browser's local storage, not by the server. It is the smallest thing that works; the cost is that another browser starts empty.
 - 2026-12-19 [active] The wait is counted from the server's time stamp of the run's start, so a reloaded page shows the true wait. If the two clocks disagree the number is off by that much, and never below zero.
+- 2027-01-01 [must] The page exposes one prompt-section editor at machine and project scope. Card Prompt no longer offers replacement of the engine's own prompt.
+- 2027-01-01 [must] Running is machine-wide, view-and-stop only, and its per-process polling starts only while the page is open.
 
 - 2026-12-19 [active] React, TypeScript and Vite, with shadcn/ui for common parts and assistant-ui for the chat, as the human asked once Node.js was installed. This replaces the short-lived plan for a UI with no build step.
 - 2026-12-19 [must] Only `api/` talks to the server, only `state/` holds data, and only `chat/` imports assistant-ui.

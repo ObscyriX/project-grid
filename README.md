@@ -1,34 +1,91 @@
-# aic: agent cards
+# Grid
 
-A local web app where each card is one AI agent session with its own chat, system prompt, model, notes and plan. A lead card can hand tasks to worker cards and gets their reports back. Agents run on [Pi](https://docs.pi.dev/latest/rpc); the tool starts and drives Pi, and does not install or configure it.
+Grid is a local web app for running AI agents as cards. Each card has its own chat, model, system prompt, notes and plan. A lead card can give work to worker cards and receive their reports.
 
-For a short explanation in plain words, read [context/how-it-works.md](context/how-it-works.md). What it is and why is in [context/plan.md](context/plan.md). How each part behaves is in [context/flows/](context/flows/). Rules for agents working on this repo are in [AGENTS.md](AGENTS.md).
+Grid has three useful entry points:
+
+- the page, for projects, cards, User Chat and Tasks;
+- `aic-server`, for the server behind the page;
+- `aic`, for a script or another agent that drives a running server.
+
+Read [How it works](context/how-it-works.md) for a plain-language tour and [Using Grid](context/using-grid.md) for practical advice. [The plan](context/plan.md) records the decisions and what has not yet been verified.
 
 ## What you need
 
-- Rust, to build the core.
-- Node.js, to build the UI once. It is not needed to run the tool.
-- Pi, installed and already working with your gateway, on every device where agents run. `pi --model <name>` should work in a shell before you start.
-- git, only if you want the commit, push and pull buttons.
+- Rust, to build the server and command line.
+- Node.js 22.19 or newer and npm, to build the page and to download the optional portable agent engine.
+- Git, only if you want Grid's commit, push, fetch and pull actions.
+- An agent engine for each device where cards run. Locally you may use an engine already installed on PATH, give an explicit command, or download Grid's portable copy.
+- A provider or gateway configured in that engine, or provider sign-in through Grid's page for the portable copy.
 
-## On Windows, the short way
+Grid does not install anything on a remote device.
 
+## Set up the engine and providers
+
+Choose one local engine setup.
+
+### Use an engine you already have
+
+Install and configure the agent engine outside Grid, then make sure its normal command works in a new command prompt. Grid uses the existing provider and gateway settings from that engine.
+
+You can override its command for one server run:
+
+```text
+target\release\aic-server.exe --ui ui\dist --engine-command <your-command-and-arguments>
 ```
-build.bat          build everything (once, and after the code changes)
-run.bat            start it; it finds Pi by itself, also when Pi is a .cmd file
-run.bat demo       start it with the stand-in for Pi, to try the tool without Pi
-run.bat check --model <a model Pi knows>      the first-run check, see below
-run-debug.bat      as run.bat, and writes a searchable log of the run under logs\ (see "Debug mode")
-clean.bat          remove everything build.bat can make again, before zipping the folder
+
+On Windows, a human-selected command may include `cmd /c` when the installed command requires it.
+
+### Download the portable copy
+
+Start Grid, open **Settings → Agent engine**, and press **Download engine**. Nothing is downloaded at server start, a status read, a card start, or from a script. Only this button, or the install API it calls, starts the download.
+
+The page checks for Node.js 22.19 or newer. npm runs the download into `<root>/engine/.installing`, verifies the installed copy, and then makes it `<root>/engine/runtime`. A successful copy is pinned by Grid. The page can show missing, downloading, ready, outdated or failed states and can remove or re-install the copy.
+
+**Important:** the portable engine uses its own settings folder at `<root>/engine/agent`. It does not read the settings of an engine installed on PATH. If you rely on an already configured engine, do not download the portable copy until you are ready to copy or recreate that engine's provider settings in `engine/agent`.
+
+Grid resolves a local card's engine in this order:
+
+1. a human `--engine-command`;
+2. a ready portable copy under `<root>/engine/runtime`;
+3. the engine command on PATH.
+
+Once a portable copy is ready, it therefore takes precedence over PATH for local cards. A remote card always uses that remote device's configured command or PATH; it never uses the local portable copy.
+
+The portable download has been checked with a stand-in install command. It has not yet downloaded the package from a real registry.
+
+### Providers and gateways
+
+Open **Settings → Provider sign-in** to paste an API token for a built-in provider or to save an OpenAI-compatible custom gateway. Grid uses token paste only; it does not start browser OAuth or a terminal login. Saving and replacing a credential affects the portable engine only.
+
+Custom gateways can be edited, refreshed to discover their current models, or removed from the same page. Grid stores these settings only in the portable engine's private `<root>/engine/agent` folder. Removing the portable runtime keeps them.
+
+These actions do not restart or reconfigure a running card. A future local card sees the saved state; if a card that is already running does not observe a changed provider or model list, restart that card. Remote cards keep using the provider setup on their own device.
+
+## Build on Windows
+
+```text
+build.bat
+run.bat
+run.bat demo
+run.bat check --model <known-model>
+run-debug.bat
+clean.bat
 ```
 
-Options of `aic-server` can follow `run.bat`, for example `run.bat --port 9000 --lan`. The rest of this page says what these scripts do, and is what to follow on Linux.
+`build.bat` builds the core, installs the page packages and builds the page. It needs Rust, Node.js and npm. It stops a running `aic-server.exe` before building.
 
-To build on Windows, Rust needs Microsoft's C++ build tools, and both builds download packages, so the machine needs to reach crates.io and the npm registry.
+`run.bat` starts the release server with the built page. `run.bat demo` uses the stand-in engine and keeps its projects in `%TEMP%\aic-demo`. `run.bat check --model <known-model>` runs the first-run check. `run-debug.bat` starts the same server with debug output in `logs\`. `clean.bat` removes build output.
 
-## Build
+Options accepted by the server can follow `run.bat`, for example:
 
+```text
+run.bat --port 9000 --lan
 ```
+
+## Build on another system
+
+```sh
 cargo build --release
 cd ui
 npm install
@@ -36,167 +93,228 @@ npm run build
 cd ..
 ```
 
+The package downloads from Cargo and npm require network access during the build.
+
 ## Run
 
-```
+```sh
 target/release/aic-server --ui ui/dist
 ```
 
-It prints an address such as `http://127.0.0.1:8790/?token=...`. Open it in a browser on the same device. The address carries the access token; anyone who has it can run commands through your agents, so treat it like a password.
+On Windows:
 
-Options, also shown by `aic-server --help`:
+```text
+target\release\aic-server.exe --ui ui\dist
+```
+
+The server prints an address such as:
+
+```text
+http://127.0.0.1:8790/?token=<token>
+```
+
+Open that complete address in a browser. The token is the access secret: anyone who has it can send commands through the server's agents. Treat it like a password.
+
+`aic-server --help` shows:
 
 | Option | Meaning |
 |---|---|
-| `--port N` | Port to listen on. Default 8790. |
-| `--lan` | Also listen on this device's network addresses, so another device on the same network can open the page. Remembered for the next start. |
-| `--no-lan` | Listen on `127.0.0.1` only. This is how a new install starts. Remembered for the next start. |
-| `--root DIR` | Where projects are kept. Default `.aic` in your home folder, or `AIC_HOME`. |
-| `--ui DIR` | The built UI, `ui/dist`. |
-| `--engine-command CMD...` | The command that starts Pi. Default `pi`. |
+| `--port N` | Listening port; default 8790. |
+| `--root DIR` | Grid data folder; otherwise `AIC_HOME` or `.aic` in the home folder. |
+| `--ui DIR` | Built page folder, normally `ui/dist`. |
+| `--lan` | Also listen on this device's network addresses. |
+| `--no-lan` | Listen on loopback only. |
+| `--debug-dir DIR` | Write a searchable debug log under `DIR`. |
+| `--engine-command CMD...` | Explicit command for the local agent engine. |
+| `--engine-install-command CMD...` | Replace the portable-engine install command. This is mainly for tests and controlled environments. |
 
-On Windows, when Pi is installed as a `.cmd` file, start it through `cmd`:
+The same command has a check sub-command:
 
+```text
+aic-server check [--engine-command CMD...] [--model M] [--out FILE]
 ```
-target\release\aic-server --ui ui\dist --engine-command cmd /c pi
+
+The output default is `engine-check.jsonl`. The check uses the same local engine resolution as normal server start.
+
+## Use the page
+
+Create or open a project from the left sidebar. Each new project starts with a **Main** card. The canvas shows lead cards above their workers. Click a card to open its full chat, plan, activity and scripts.
+
+The project toolbar has:
+
+- **Add card**;
+- **Media**, **Refresh**, and **Git**;
+- the **Project** menu, with **Memory**, **Clone**, **Project settings**, **Project devices**, **Reset status**, and **Reset chats**.
+
+The canvas controls show **Auto-arrange**, **Fit cards** and **Reset view**. The cards are placed from their parent relationships. **Auto-arrange** currently fits the arranged cards in view rather than saving a different arrangement.
+
+The right-side panel has **User Chat** and **Tasks**. User Chat is project-wide. It can inspect card status, errors and plans from a read-only snapshot, and it can create a worker card. It cannot run shell or file tools, edit repository code, change a card, stop a card or reset a card. The Tasks tab shows active work, plans and assignments.
+
+Machine-wide **Settings** contains:
+
+- **Appearance** — Light, Dark or System. System follows the operating system and is the default for a new browser.
+- **Agent engine** — download, remove or re-install the portable local engine.
+- **Provider sign-in** — save or remove built-in provider tokens and manage custom OpenAI-compatible gateways for the portable engine.
+- **Network access** — switch access from other devices on or off and copy the current addresses.
+
+## Choose a model
+
+Open a card's model picker and choose a model that the active engine reports. The picker shows provider-qualified names, search, favourites and recent choices. A provider or model failure appears in the chat with its own message.
+
+Project User Chat has its own saved model and thinking setting. Its model defaults to the Main card's model.
+
+## First-run check
+
+Grid has had one real-engine first conversation, streaming reply and model-list request. That does not prove every tool call or hand-off shape.
+
+Before relying on a real engine, run:
+
+```text
+target\release\aic-server.exe check --model <known-model> --out engine-check.jsonl
 ```
+
+Or on Windows:
+
+```text
+run.bat check --model <known-model>
+```
+
+The check sends one short prompt and records every raw engine record it receives. It exits 0 only after the agent settles.
+
+## Try the stand-in
+
+On Windows:
+
+```text
+run.bat demo
+```
+
+Or start the release server directly with `target/release/fake-pi` as `--engine-command` (`target\release\fake-pi.exe` on Windows). The stand-in has these models:
+
+| Model | Behaviour |
+|---|---|
+| `scenario:echo` | Repeats the message. |
+| `scenario:tool` | Makes a tool call, then replies. |
+| `scenario:slow` | Produces a long reply that can be stopped. |
+| `scenario:error` | Returns a model error. |
+| `scenario:retry` | Fails temporarily, retries and replies. |
+| `scenario:wait` | Waits eight seconds before replying. |
+
+## Where data is kept
+
+Grid's data root is `AIC_HOME`, or `.aic` in the user's home folder:
+
+```text
+.aic\
+  server.json
+  server-settings.json
+  engine\
+    runtime\
+    agent\
+  projects\<project>\
+    project.json
+    work\
+    cards\<card>\
+      prompt.md
+      notes.md
+      notes-detail.md
+      plan.md
+      system-prompt.md
+      scripts\
+    chats\
+    scripts\
+    memory.md
+```
+
+`server.json` contains the current address and access token, so the CLI can find the running server. `server-settings.json` keeps the network-access choice. Card and project chat session files live below `chats\`.
+
+The project can have a separate configured working folder. That is the folder where an agent runs and can edit files. Grid's `.aic` project folder holds its metadata and hand-over files; it is not a promise that the agent cannot edit the working folder.
+
+A remote card keeps its working instructions, notes and plan under that remote user's `.aic` tree. Grid brings some of those files home before a Git commit.
+
+## Network access
+
+Open **Settings → Network access**. The switch is off for a new install. With it on, Grid listens on the device's current network addresses as well as loopback and the dialog lists addresses with this page's token.
+
+This is plain HTTP. Anyone who can watch the network can read the token, chats and commands. Use a trusted network only. For an untrusted network, prefer an SSH port forward:
+
+```sh
+ssh -L 8790:127.0.0.1:8790 user@server-device
+```
+
+SSH provides login and encryption; the Grid server stays on the remote device's loopback address.
+
+## Agents on another device
+
+Remote devices are project settings. Open **Project → Project devices**.
+
+1. Make sure `ssh <host>` works from the server device without a password prompt and that the agent engine works there.
+2. Add the device's short ID, SSH host, operating system and optional engine command.
+3. Press **Test**.
+4. Pick that device in **Add card** or in a card's settings.
+
+The server writes the card's instructions and hand-over files on the remote device and starts the existing engine through SSH. It installs nothing. A dropped remote agent is restarted up to three times on the same session, after delays; a reply in progress can be lost.
+
+Real SSH and remote-file behaviour have been tested only with stand-ins, not a working remote host.
 
 ## Debug mode
 
-When something misbehaves, start the tool in debug mode. It runs the same, and also keeps a record of what it did.
+Start the server with:
 
+```text
+run-debug.bat
 ```
-run-debug.bat            on Windows; "run-debug.bat demo" with the stand-in for Pi
-aic-server --ui ui/dist --debug-dir logs       anywhere
+
+or:
+
+```text
+aic-server --ui ui/dist --debug-dir logs
 ```
 
-Each start makes a new folder, `logs/run-<date>-<time>/`, and `logs/latest.txt` names the newest. With `run-debug.bat`, `logs` is beside the script. The same entries are printed in the window as they happen.
+Each run creates `logs/run-<date>-<time>/`. `logs/latest.txt` names the newest run.
 
-| File | Holds |
+| File | Contents |
 |---|---|
-| `errors.jsonl` | Only what went wrong. Start here. |
-| `all.jsonl` | Everything, in order: each request, each card starting and stopping, each hand-off. |
-| `engine/<project>.<card>.jsonl` | For one card: the exact command that started Pi, every record sent to it and received from it, and how it ended. |
-| `README.md` | How to search the files, with the list of event names. |
+| `errors.jsonl` | Failures and errors; start here. |
+| `all.jsonl` | Requests, card state, hand-offs and other server events. |
+| `engine/<project>.<card>.jsonl` | Exact launch, engine traffic and exit for that card. |
+| `README.md` | The event names and search examples. |
 
-Every line is one JSON object with the same keys, so it can be searched instead of read: `"card":"main"` finds everything about one card, `"event":"engine.exit"` finds every engine that stopped. To have an AI find a fault, give it the run folder and tell it to read `README.md` in it first.
+The logs hide the server access token, but they include what agents read and write. Keep them private and delete old runs when they are no longer useful.
 
-The access token is never written. Everything else is: the log holds all that your agents read and wrote, so keep it private. Old runs are not deleted; remove the `logs` folder when you are done.
+## Command line
 
-## Where it keeps its data
+`aic` is a client of a running server. On the same device it reads the address and token from `AIC_HOME/server.json`, or `.aic/server.json` in the home folder. `AIC_SERVER` and `AIC_TOKEN`, or `--server` and `--token`, can override discovery.
 
-Everything the tool saves is in one folder, `.aic` in your home folder: `C:\Users\<you>\.aic` on Windows, `/home/<you>/.aic` on Linux. It is created the first time the core starts. Nothing is written into the folder where the tool itself is, or into the folders your agents work in.
+Examples:
 
-```
-.aic/
-  server.json            the running core's address and access token (how `aic` finds it)
-  server-settings.json   whether network access is on
-  projects/<project>/
-    project.json         the project's cards, devices and limits
-    cards/<card>/        the card's instructions, notes and plan
-    chats/<card>/        the saved chat (kept out of git)
-    scripts/             scripts the agents saved for reuse
+```text
+target\release\aic.exe projects
+target\release\aic.exe cards <project>
+target\release\aic.exe send <project> <card> "Describe the fault" --wait --json
+target\release\aic.exe wait <project> --timeout 1200 --json
+target\release\aic.exe read <project> <card> --json
+target\release\aic.exe chat list <project> --json
 ```
 
-A card that runs on another machine keeps its instructions, notes and plan in `.aic` in the home folder there. `run.bat demo` uses `%TEMP%\aic-demo` instead, so trying the tool leaves your real folder alone.
-
-No environment variable is needed. These are optional:
-
-| Variable | Meaning |
-|---|---|
-| `AIC_HOME` | Use this folder instead of `.aic` in your home folder. `--root` does the same for one run. |
-| `AIC_SERVER`, `AIC_TOKEN` | For the `aic` command only, to reach a core on another device. |
-
-Pi's own settings (its gateway, its keys, its model list) are Pi's and stay wherever Pi keeps them. The core starts Pi as you would from a shell, so whatever makes `pi` work in a new command prompt makes it work here.
-
-## Using it from another device
-
-**Over SSH (recommended).** Run the core on the other device, forward its port, and open the printed address in a browser here:
-
-```
-ssh -L 8790:127.0.0.1:8790 user@that-device
-```
-
-SSH does the login and the encryption, and nothing is opened to the network.
-
-**Over the local network.** Start with `--lan`, or press Network at the foot of the sidebar and switch it on. The program and the dialog list the addresses to open, such as `http://192.168.1.20:8790/?token=...`. Your firewall may ask whether to allow it.
-
-This connection is not encrypted. Anyone who can watch that network can read the token and then run commands on the device through your agents. Use it on a network you trust, and use SSH everywhere else.
-
-## Agents on another machine
-
-The core can stay here while a card's agent runs somewhere else.
-
-1. Make sure `ssh <host>` works from this device without asking for a password, and that Pi is installed and working on the other machine.
-2. Open a project, press Devices, and add the machine: a name, the SSH host, and whether it is Linux or Windows.
-3. Press Test. It runs `pi --version` over there and shows the answer, or the error.
-4. Add a card and pick that device, or change an existing card under its Settings.
-
-Nothing is installed on the other machine. The core writes the card's instructions, notes and plan under `~/.aic` there and starts Pi through SSH. This path has been tested only against a stand-in, never over a real SSH connection.
-
-## First run against real Pi
-
-The tool has so far been run only against a stand-in for Pi written from Pi's documentation. Before relying on it, run:
-
-```
-target/release/aic-server check --model <a model Pi knows> --out pi-check.jsonl
-```
-
-This starts Pi, sends one short prompt and saves every record Pi sends to `pi-check.jsonl`. If it does not end with exit code 0, or the UI then misbehaves, that file shows where real Pi differs from what the tool expects.
-
-## Try it without Pi
-
-The stand-in can be used for a demo:
-
-```
-target/release/aic-server --ui ui/dist --engine-command target/release/fake-pi
-```
-
-Set a card's model to one of these to see how the page behaves:
-
-| Model | What the stand-in does |
-|---|---|
-| `scenario:echo` | Repeats what you send |
-| `scenario:tool` | Makes a tool call, then replies |
-| `scenario:slow` | A long reply you can stop |
-| `scenario:error` | The model call fails with a 404, as a gateway does for a model your key cannot use |
-| `scenario:retry` | A temporary failure: it waits, retries and then replies |
-| `scenario:wait` | Says nothing for eight seconds before replying |
-
-## From a script or another agent
-
-`aic` is a command-line client of the running core. On the same device it finds the core by itself.
-
-```
-target/release/aic projects
-target/release/aic cards <project>
-target/release/aic send <project> <card> "do this" --wait --json
-target/release/aic status <project> <card> --json
-target/release/aic read <project> <card>
-target/release/aic stop <project> <card>
-```
-
-`aic --help` lists every command and option.
-
-For another AI agent (Copilot, Claude Code, Codex, or anything else that can run a shell command), [skills/aic/SKILL.md](skills/aic/SKILL.md) explains the commands, the usual sequence, how to wait for a lead and its workers, and the exit codes. It is written in the common skill format (a `SKILL.md` with a name and a description), so you can copy the `skills/aic` folder to wherever your agent keeps its skills, or simply tell the agent to read that file. It also needs `aic` on its PATH, or the full path to it.
-
-The agent can give tasks to cards and read results. It cannot create projects or cards, or start the core; you do that.
-
-## Where things are written down
-
-| File | What it is for |
-|---|---|
-| [context/plan.md](context/plan.md) | The main record. What the tool is, every decision with its date and reason, what is built, what was planned and dropped, and what has never been verified. Start here to see where the project stands. |
-| [context/how-it-works.md](context/how-it-works.md) | The same tool explained in plain words, with no code. |
-| [context/flows/](context/flows) | One file per path through the system, saying what each step does and which code does it. This is what to read instead of the code. |
-| [context/tasks/](context/tasks) | One brief per piece of work given to a sub-agent, with its plan, its real test output and its handover. This is the history of who built what. |
-| [skills/aic/SKILL.md](skills/aic/SKILL.md) | Instructions for another AI agent that uses the tool through `aic`. |
-| [AGENTS.md](AGENTS.md) | The rules agents follow when changing this repository. |
+`aic` can add cards, but it cannot create a project or start the server. `aic --help` lists its commands and options. Read [the aic skill](skills/aic/SKILL.md) for every command, JSON shape and exit code.
 
 ## Tests
 
-```
+```text
 cargo test --workspace
 cd ui
 npm test
 ```
+
+## Project documents
+
+| File | Purpose |
+|---|---|
+| [context/plan.md](context/plan.md) | What Grid is, the decisions, the current status and what is not verified. |
+| [context/how-it-works.md](context/how-it-works.md) | Plain-language explanation. |
+| [context/using-grid.md](context/using-grid.md) | Practical advice for one card, leads and workers. |
+| [context/flows/](context/flows/) | One behaviour path per part, with the files that implement it. |
+| [context/tasks/](context/tasks/) | Task briefs and results. |
+| [skills/aic/SKILL.md](skills/aic/SKILL.md) | Complete command-line instructions for another AI agent. |
+| [AGENTS.md](AGENTS.md) | Rules for changing this repository. |

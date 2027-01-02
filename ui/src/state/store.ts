@@ -1,9 +1,34 @@
 import { create } from 'zustand'
 
-import type { Api } from '../api/client'
+import { ApiError, type Api } from '../api/client'
 import type { CardStatus, Envelope, ProjectDetail, ProjectSummary } from '../api/types'
 import { applyEvent, applyEvents, emptyCardView, type CardView } from './events'
 import { createModelPrefs, type ModelPrefs, type PrefsStorage } from './modelPrefs'
+import {
+  applyRunningEvent,
+  applyRunningSnapshot,
+  emptyRunningView,
+  runningFetchDecision,
+  type RunningViewState,
+  type RunningFetchReason,
+} from './running'
+import {
+  applyTaskFailure,
+  applyTaskLoading,
+  applyTaskSnapshot,
+  applyTaskEvent,
+  emptyTaskView,
+  type TaskViewState,
+} from './tasks'
+import {
+  applyQuestionEvent,
+  applyQuestionFailure,
+  applyQuestionLoading,
+  applyQuestionSnapshot,
+  parseQuestion,
+  emptyQuestionView,
+  type QuestionViewState,
+} from './questions'
 
 /** All the page's data. Views read it with `useApp(selector)` and call its actions. */
 export interface AppState {
@@ -22,8 +47,26 @@ export interface AppState {
   views: Record<string, CardView>
   /** The card shown expanded, or null. */
   expanded: string | null
+  /** Whether the machine-wide Running page is open. */
+  runningOpen: boolean
+  /** Immutable machine-wide Running snapshot and live event fold. */
+  running: RunningViewState
+  /** A non-404 fetch failure or route state message. */
+  runningError: string | null
+  /** The server predates the Running route. */
+  runningRouteMissing: boolean
   /** This browser's model picker favourites, recents and failures. */
   modelPrefs: ModelPrefs
+  /** Immutable task queue data for the open project. */
+  tasks: TaskViewState
+  tasksError: string | null
+  questions: QuestionViewState
+  questionsError: string | null
+  chatTaskId: string | null
+  refreshTasks(): Promise<void>
+  refreshArchivedTasks(): Promise<void>
+  refreshQuestions(): Promise<void>
+  selectChatTask(taskId: string | null): void
 
   /** Keeps the API, loads the project list, opens the project last open (or the first) and connects the live stream. */
   init(api: Api): Promise<void>
@@ -34,6 +77,15 @@ export interface AppState {
   refreshDetail(): Promise<void>
   /** Folds one live event in. Public so tests can call it. */
   handleEvent(event: Envelope): void
+  /** Opens the machine-wide Running page. */
+  openRunning(): void
+  /** Returns from Running to the project canvas. */
+  closeRunning(): void
+  /** Polls the running snapshot; metric=true is for the open page. */
+  refreshRunning(
+    metrics?: boolean,
+    reason?: RunningFetchReason,
+  ): Promise<void>
   expand(card: string | null): void
 }
 
@@ -44,6 +96,11 @@ export const useApp = create<AppState>()((set, get) => {
   let lastReloadAt = 0
   let pendingDetailReload = false
   let pendingProjectsReload = false
+  let structuralPoll: ReturnType<typeof setInterval> | null = null
+  let metricPoll: ReturnType<typeof setInterval> | null = null
+  let runningEventTimer: ReturnType<typeof setTimeout> | null = null
+  let visibilityListening = false
+  const refreshedRunnerTasks = new Set<string>()
   const liveBuffer = new Map<string, Envelope[]>()
   const fullLoadedCards = new Set<string>()
   let prefsStorage: PrefsStorage
@@ -70,6 +127,225 @@ export const useApp = create<AppState>()((set, get) => {
 
   function readError(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
+  }
+
+  async function refreshTasks(archived = false): Promise<void> {
+    const state = get()
+    const api = state.api
+    const project = state.openId
+    if (!api || !project) return
+    set((latest) => ({
+      tasks: applyTaskLoading(
+        latest.tasks.project === project ? latest.tasks : emptyTaskView(project),
+      ),
+      tasksError: null,
+    }))
+    try {
+      const groups = await api.taskGroups(project, archived)
+      set((latest) => ({
+        tasks: applyTaskSnapshot(
+          latest.tasks.project === project ? latest.tasks : emptyTaskView(project),
+          groups,
+          archived,
+        ),
+        tasksError: null,
+      }))
+    } catch (error) {
+      const message = readError(error)
+      set((latest) => ({
+        tasks: applyTaskFailure(
+          latest.tasks.project === project ? latest.tasks : emptyTaskView(project),
+          message,
+        ),
+        tasksError: message,
+      }))
+    }
+  }
+
+  async function refreshQuestions(): Promise<void> {
+    const state = get()
+    const api = state.api
+    const project = state.openId
+    if (!api || !project) return
+    set((latest) => ({
+      questions: applyQuestionLoading(
+        latest.questions.project === project
+          ? latest.questions
+          : emptyQuestionView(project),
+      ),
+      questionsError: null,
+    }))
+    try {
+      const questionApi = api as typeof api & {
+        questions?: (project: string, state?: 'open') => Promise<{ questions: unknown[] }>
+        listQuestions?: (project: string, state?: 'open') => Promise<{ questions: unknown[] }>
+      }
+      const load = questionApi.questions ?? questionApi.listQuestions
+      if (!load) {
+        set((latest) => ({
+          questions: applyQuestionSnapshot(
+            latest.questions.project === project
+              ? latest.questions
+              : emptyQuestionView(project),
+            [],
+          ),
+          questionsError: null,
+        }))
+        return
+      }
+      const data = await load(project, 'open')
+      const parsed = data.questions
+        .map((item) => parseQuestion(item))
+        .filter((item): item is NonNullable<typeof item> => item !== null)
+      set((latest) => ({
+        questions: applyQuestionSnapshot(
+          latest.questions.project === project
+            ? latest.questions
+            : emptyQuestionView(project),
+          parsed,
+        ),
+        questionsError: null,
+      }))
+    } catch (error) {
+      const message = readError(error)
+      set((latest) => ({
+        questions: applyQuestionFailure(
+          latest.questions.project === project
+            ? latest.questions
+            : emptyQuestionView(project),
+          message,
+        ),
+        questionsError: message,
+      }))
+    }
+  }
+
+  async function refreshRunning(
+    metrics = false,
+    reason: RunningFetchReason = 'open',
+  ): Promise<void> {
+    const hidden = typeof document !== 'undefined' && document.hidden
+    if (!runningFetchDecision({ reason, hidden })) return
+    const api = get().api
+    if (!api) return
+    set((state) => ({
+      running: { ...state.running, loading: true },
+    }))
+    try {
+      const snapshot = await api.getRunning(metrics)
+      set((state) => ({
+        running: applyRunningSnapshot(state.running, snapshot),
+        runningError: null,
+        runningRouteMissing: false,
+      }))
+    } catch (error) {
+      const status = error instanceof ApiError ? error.status : 0
+      const message = readError(error)
+      if (status === 404) stopMetricPoll()
+      set((state) => ({
+        running: {
+          ...state.running,
+          loading: false,
+          stale: status !== 404 && activeRunningHasData(state.running),
+        },
+        runningError: status === 404
+          ? 'This server does not have the Running page yet. Restart Grid after updating.'
+          : message,
+        runningRouteMissing: status === 404,
+      }))
+    }
+  }
+
+  function activeRunningHasData(view: RunningViewState): boolean {
+    return view.shells.length > 0 ||
+      view.background.length > 0 ||
+      view.engines.length > 0 ||
+      view.recent.length > 0
+  }
+
+  const runningEventQueue: Envelope[] = []
+
+  function flushRunningEvents(): void {
+    runningEventTimer = null
+    if (runningEventQueue.length === 0) return
+    const queue = runningEventQueue.splice(0)
+    set((state) => {
+      let running = state.running
+      for (const envelope of queue) {
+        running = applyRunningEvent(running, envelope)
+      }
+      return { running }
+    })
+  }
+
+  function scheduleRunningEvent(envelope: Envelope): void {
+    runningEventQueue.push(envelope)
+    if (runningEventTimer === null) {
+      runningEventTimer = setTimeout(flushRunningEvents, 250)
+    }
+  }
+
+  function stopStructuralPoll(): void {
+    if (structuralPoll !== null) {
+      clearInterval(structuralPoll)
+      structuralPoll = null
+    }
+  }
+
+  function stopMetricPoll(): void {
+    if (metricPoll !== null) {
+      clearInterval(metricPoll)
+      metricPoll = null
+    }
+  }
+
+  function startStructuralPoll(): void {
+    stopStructuralPoll()
+    void refreshRunning(false, 'open')
+    if (typeof document !== 'undefined' && document.hidden) return
+    structuralPoll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      void refreshRunning(false, 'poll')
+    }, 10_000)
+  }
+
+  function startMetricPoll(): void {
+    if (!get().runningOpen) return
+    if (get().runningRouteMissing) return
+    stopMetricPoll()
+    void refreshRunning(true, 'open')
+    if (typeof document !== 'undefined' && document.hidden) return
+    metricPoll = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      void refreshRunning(true, 'poll')
+    }, 2_000)
+  }
+
+  function openRunningPage(): void {
+    set((state) => ({
+      runningOpen: true,
+      running: { ...state.running, loading: true },
+    }))
+    startMetricPoll()
+  }
+
+  function closeRunningPage(): void {
+    stopMetricPoll()
+    set({ runningOpen: false })
+  }
+
+  function bindVisibilityPolling(): void {
+    if (visibilityListening || typeof document === 'undefined') return
+    visibilityListening = true
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopStructuralPoll()
+        stopMetricPoll()
+      } else {
+        startStructuralPoll()
+        if (get().runningOpen) startMetricPoll()
+      }
+    })
   }
 
   function readStorage(key: string): string | null {
@@ -195,7 +471,15 @@ export const useApp = create<AppState>()((set, get) => {
         expanded: null,
         ready: true,
         error: null,
+        tasks: emptyTaskView(id),
+        tasksError: null,
+        questions: emptyQuestionView(id),
+        questionsError: null,
+        chatTaskId: null,
       })
+      void refreshTasks(false)
+      void refreshTasks(true)
+      void refreshQuestions()
     } catch (error) {
       loadingProjectId = null
       for (const key of [...liveBuffer.keys()]) {
@@ -311,12 +595,56 @@ export const useApp = create<AppState>()((set, get) => {
         }
       }
       set({ views })
+      void refreshTasks(false)
+      void refreshTasks(true)
     } catch (error) {
       set({ error: readError(error) })
     }
   }
 
   function handleEvent(event: Envelope): void {
+    scheduleRunningEvent(event)
+    if (
+      event.event.type === 'group_changed' ||
+      event.event.type === 'groups_changed' ||
+      event.event.type === 'tasks_changed' ||
+      event.event.type === 'question_changed'
+    ) {
+      if (event.project === get().openId) {
+        set((state) => ({
+          tasks: applyTaskEvent(state.tasks, {
+            project: event.project,
+            card: event.card,
+            seq: event.seq,
+            at_ms: event.at_ms,
+            event: event.event,
+          }),
+          questions: event.event.type === 'question_changed'
+            ? applyQuestionEvent(state.questions, {
+                project: event.project,
+                card: event.card,
+                seq: event.seq,
+                at_ms: event.at_ms,
+                event: event.event,
+              })
+            : state.questions,
+        }))
+      }
+      if (event.event.type === 'tasks_changed' || event.event.type === 'question_changed') {
+        return
+      }
+      return
+    }
+    if (event.event.type === 'runner_output' || event.event.type === 'runner_finished') {
+      const taskId = event.event.task_id
+      const id = `runner:${event.project}:${event.card}:${taskId}`
+      const known = get().running.shells.some((shell) => shell.id === id)
+      const refreshKey = `${event.project}:${event.card}:${taskId}`
+      if (!known && !refreshedRunnerTasks.has(refreshKey)) {
+        refreshedRunnerTasks.add(refreshKey)
+        void refreshRunning(false, 'open')
+      }
+    }
     if (loadingProjectId === event.project) {
       const key = bufferKey(event.project, event.card)
       const existing = liveBuffer.get(key) ?? []
@@ -386,18 +714,39 @@ export const useApp = create<AppState>()((set, get) => {
     detail: null,
     views: {},
     expanded: null,
+    runningOpen: false,
+    running: emptyRunningView(),
+    runningError: null,
+    runningRouteMissing: false,
     modelPrefs,
+    tasks: emptyTaskView(),
+    tasksError: null,
+    questions: emptyQuestionView(),
+    questionsError: null,
+    chatTaskId: null,
 
     init: async (api) => {
       stopStream?.()
       stopStream = null
       streamDropped = false
       set({ api })
+      bindVisibilityPolling()
+      startStructuralPoll()
 
       await refreshProjects()
       const state = get()
       if (state.projects.length === 0) {
-        set({ openId: null, detail: null, views: {}, expanded: null })
+        set({
+          openId: null,
+          detail: null,
+          views: {},
+          expanded: null,
+          tasks: emptyTaskView(),
+          tasksError: null,
+          questions: emptyQuestionView(),
+          questionsError: null,
+          chatTaskId: null,
+        })
         removeStorage('aic.lastProject')
       } else {
         const remembered = readStorage('aic.lastProject')
@@ -431,7 +780,14 @@ export const useApp = create<AppState>()((set, get) => {
     refreshProjects,
     openProject,
     refreshDetail,
+    refreshTasks: () => refreshTasks(false),
+    refreshArchivedTasks: () => refreshTasks(true),
+    refreshQuestions,
+    selectChatTask: (taskId) => set({ chatTaskId: taskId }),
     handleEvent,
+    openRunning: openRunningPage,
+    closeRunning: closeRunningPage,
+    refreshRunning,
     expand: (card) => {
       set({ expanded: card })
       if (!card) return

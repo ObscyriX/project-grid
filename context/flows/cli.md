@@ -45,11 +45,13 @@ Exit codes: 0 done; 1 the server refused (its error text goes to stderr); 2 wron
    | `aic chat stop <project> <chat>` | Aborts an active run on a User Chat thread | `{"aborted": true/false}` |
    | `aic chat context <project> <chat>` | Shows the User Chat system prompt and project snapshot | `{"system_prompt","snapshot"}` |
    | `aic chat delete <project> <chat>` | Deletes a User Chat thread | `{"ok": true}` |
+   | `aic task add\|list\|show\|link\|done\|retry\|skip\|archive ...` | Uses the exact task, group, sequence and question commands from [task queue](./task-queue.md) and [question cards](./question-cards.md) | The documented task, group or question JSON |
 
    - `--wait` notes the card's last event number before sending, then reads the events after it every 200 ms until one is `run_settled`, or a `state` of `stopped` or `failed`. The reply is the text of the last `assistant_message` among them. The default time limit is 600 seconds.
    - When the run a `--wait` is waiting for has a `model_error` event, the model call failed: the error text goes to stderr as `aic: the model call failed: <text>`, the exit code is 5, and with `--json` the answer is `{"reply", "state", "seq", "error"}`, where `reply` is `null` unless some text arrived first. Without a failure, `error` is `null`.
    - `aic status` shows the card's last model error on a line of its own when there is one.
    - `aic --help` (or `-h`) prints every command with its arguments, every option, and the three ways the server is found, and exits 0 without contacting a server.
+   - CLI task creation sends `source:"cli"`. A command task then uses the approval gate, because an AI card with shell access can call the CLI; this is an accident guard, not a security boundary.
    - Fails: exit 1 with the server's error; exit 2 with a usage line for an unknown command or missing argument; exit 3 when no server is found or the connection fails; exit 4 on a `--wait` timeout. When `--json` is set, errors are printed to stderr as `{"error": "<text>"}`.
 
 The same commands are described for a calling agent in `skills/aic/SKILL.md`. When a command, option or exit code here changes, that file changes with it.
@@ -57,6 +59,7 @@ The same commands are described for a calling agent in `skills/aic/SKILL.md`. Wh
 ## Tests
 
 - `core/cli/tests/cli.rs`: each command, as text and as JSON, against a real server started inside the test with the fake Pi; the three ways of finding the server; each exit code, including a failed model call during a wait.
+- `core/cli/tests/tasks.rs`: task/group/question/command grammar, exact JSON, `source:"cli"`, approval refusal, and existing exit codes.
 
 ## Decisions
 
@@ -65,3 +68,4 @@ The same commands are described for a calling agent in `skills/aic/SKILL.md`. Wh
 - 2026-12-19 [active] `aic read --since` omits `thinking_delta` and `text_delta` by default (pass `--include-deltas` for raw chunks), so calling agents are not flooded by hundreds of per-token events.
 - 2026-12-19 [active] `aic stop` waits up to 5 seconds for `run_settled` before returning status so callers immediately see `idle` rather than a transient `running`.
 - 2026-12-19 [active] `find_server` must exit with code 3 when `server.json` is not found (currently a bug exits 1).
+- 2027-01-01 [must] The CLI never opens `tasks.db`. It is an HTTP client, and command tasks it creates require the same pre-start approval as AI-created commands.

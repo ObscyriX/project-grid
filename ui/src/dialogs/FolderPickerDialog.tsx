@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ChevronRight, CornerLeftUp, Folder, FolderOpen, Loader2 } from 'lucide-react'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -11,6 +12,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 import { useApp } from '../state/store'
 
@@ -73,7 +75,7 @@ export function FolderPickerDialog({
 
   useEffect(() => {
     if (!open) return
-    void load(initialPath || undefined)
+    queueMicrotask(() => void load(initialPath || undefined))
   }, [open, initialPath, load])
 
   const filtered = filter.trim()
@@ -101,16 +103,21 @@ export function FolderPickerDialog({
               void load(pathInput)
             }}
           >
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="outline"
-              disabled={!parentPath || loading}
-              onClick={() => parentPath && void load(parentPath)}
-              title="Parent folder"
-            >
-              <CornerLeftUp className="size-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="outline"
+                  disabled={!parentPath || loading}
+                  aria-label="Open parent folder"
+                  onClick={() => parentPath && void load(parentPath)}
+                >
+                  <CornerLeftUp className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Parent folder</TooltipContent>
+            </Tooltip>
             <Input
               value={pathInput}
               onChange={(event) => setPathInput(event.target.value)}
@@ -129,7 +136,16 @@ export function FolderPickerDialog({
             className="h-7 text-xs"
           />
 
-          {error && <p className="text-xs text-destructive">{error}</p>}
+          {error && (
+            <Alert variant="destructive">
+              <AlertDescription className="space-y-2">
+                <p>{error}</p>
+                <Button size="xs" variant="outline" onClick={() => void load(pathInput)}>
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
 
           <ScrollArea className="h-64 rounded-md border bg-background p-1">
             {loading ? (

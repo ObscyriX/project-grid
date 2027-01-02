@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import {
   AlertTriangle,
@@ -9,7 +9,7 @@ import {
   ListTodo,
   X,
 } from 'lucide-react'
-import { toast } from 'sonner'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -63,7 +63,7 @@ const STATE_STYLES: Record<
   },
   done: {
     label: 'Done',
-    className: 'text-emerald-500',
+    className: 'text-chart-2',
     icon: <Check className="size-3.5" />,
   },
   failed: {
@@ -73,7 +73,7 @@ const STATE_STYLES: Record<
   },
   needs_review: {
     label: 'Needs review',
-    className: 'text-amber-500',
+    className: 'text-chart-3',
     icon: <AlertTriangle className="size-3.5" />,
   },
 }
@@ -134,29 +134,32 @@ export function PlanPanel({ cardId }: { cardId: string }) {
     : view?.assignments ?? []
   const [loadedPlan, setLoadedPlan] = useState<Plan | null>(null)
   const requested = useRef(false)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
   const [open, setOpen] = useState(true)
 
-  useEffect(() => {
-    if (
-      requested.current ||
-      view?.plan ||
-      !api ||
-      !projectId
-    ) {
-      return
-    }
+  const load = useCallback(() => {
+    if (view?.plan || !api || !projectId) return
     requested.current = true
+    setLoading(true)
+    setError('')
     void api.plan(projectId, cardId)
       .then(setLoadedPlan)
       .catch((caught: unknown) => {
-        toast.error(
+        requested.current = false
+        setError(
           caught instanceof Error ? caught.message : 'Could not load the plan',
         )
       })
+      .finally(() => setLoading(false))
   }, [api, cardId, projectId, view?.plan])
 
+  useEffect(() => {
+    if (!requested.current) queueMicrotask(load)
+  }, [load])
+
   const plan = view?.plan ?? loadedPlan
-  if (!plan && assignments.length === 0) return null
+  if (!plan && assignments.length === 0 && !loading && !error) return null
 
   return (
     <Card size="sm">
@@ -177,6 +180,19 @@ export function PlanPanel({ cardId }: { cardId: string }) {
         </CardHeader>
         <CollapsibleContent>
           <CardContent className="space-y-3">
+            {loading && (
+              <p className="text-xs text-muted-foreground">Loading plan…</p>
+            )}
+            {error && (
+              <Alert variant="destructive">
+                <AlertDescription className="space-y-2">
+                  <p>{error}</p>
+                  <Button size="xs" variant="outline" onClick={load}>
+                    Retry
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
             {plan && (
               <>
                 <ul className="space-y-1.5">

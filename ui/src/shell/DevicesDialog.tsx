@@ -35,7 +35,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import type { Device, DeviceCheck } from '../api/types'
+import type { Device } from '../api/types'
+import { deviceCheckView, type DeviceCheckState } from '../state/devices'
 import { useApp } from '../state/store'
 
 type Props = {
@@ -50,48 +51,8 @@ Host build-box
   Port 2222
   IdentityFile ~/.ssh/id_ed25519
 
-# aic connects with BatchMode=yes, so login must never ask:
+# Grid connects with BatchMode=yes, so login must never ask:
 # the key above (or an ssh-agent entry) has to work without a password.`
-
-type CheckState =
-  | { state: 'checking' }
-  | { state: 'done'; result: DeviceCheck }
-
-type DotState = 'ok' | 'fail' | 'unknown'
-
-function StatusDot({
-  state,
-  label,
-  detail,
-}: {
-  state: DotState
-  label: string
-  detail: string
-}) {
-  const colour =
-    state === 'ok'
-      ? 'bg-emerald-500'
-      : state === 'fail'
-        ? 'bg-destructive'
-        : 'bg-muted-foreground/40'
-  return (
-    <span
-      className="inline-flex items-center gap-1 text-xs text-muted-foreground"
-      title={`${label}: ${detail}`}
-    >
-      <span className={`inline-block size-2 rounded-full ${colour}`} aria-hidden="true" />
-      <span>
-        {label}
-      </span>
-    </span>
-  )
-}
-
-function engineVersion(text: string | null): string | null {
-  if (!text) return null
-  const match = text.match(/(?:version\s+|v)?(\d+\.\d+(?:\.\d+)?)/i)
-  return match ? match[1] : null
-}
 
 export function DevicesDialog({ open, onOpenChange }: Props) {
   const api = useApp((state) => state.api)
@@ -102,9 +63,10 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
   const [os, setOs] = useState<'linux' | 'windows'>('linux')
   const [engineCommand, setEngineCommand] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
-  const [checks, setChecks] = useState<Record<string, CheckState>>({})
+  const [checks, setChecks] = useState<Record<string, DeviceCheckState>>({})
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const [removeId, setRemoveId] = useState<string | null>(null)
   const [hintOpen, setHintOpen] = useState(false)
   const devices = detail?.project.devices ?? []
 
@@ -138,7 +100,20 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
     setError('')
     try {
       const result = await api.checkDevice(detail.project.id, id)
-      setChecks((current) => ({ ...current, [id]: { state: 'done', result } }))
+      setChecks((current) => ({
+        ...current,
+        [id]: result.ok
+          ? { state: 'reachable', result: { ...result, ok: true, error: null } }
+          : {
+              state: 'failed',
+              result: {
+                ...result,
+                ok: false,
+                engine: null,
+                error: result.error ?? 'The device did not respond',
+              },
+            },
+      }))
     } catch (caught) {
       const message =
         caught instanceof Error ? caught.message : 'The device check failed'
@@ -146,7 +121,7 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
       setChecks((current) => ({
         ...current,
         [id]: {
-          state: 'done',
+          state: 'failed',
           result: { ok: false, engine: null, error: message },
         },
       }))
@@ -192,56 +167,11 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
         return next
       })
       if (editingId === id) resetForm()
+      setRemoveId(null)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not remove the device')
     } finally {
       setBusy('')
-    }
-  }
-
-  const checkText = (id: string) => {
-    const check = checks[id]
-    if (!check || check.state === 'checking') return null
-    return check.result.ok
-      ? check.result.engine ?? 'Engine responded'
-      : check.result.error ?? 'The engine did not respond'
-  }
-
-  const checkSucceeded = (id: string) => {
-    const check = checks[id]
-    return check?.state === 'done' && check.result.ok
-  }
-
-  const statusDots = (id: string) => {
-    const check = checks[id]
-    if (!check || check.state === 'checking') {
-      return {
-        reachable: 'unknown' as DotState,
-        engine: 'unknown' as DotState,
-        version: 'unknown' as DotState,
-        reachableDetail: check?.state === 'checking' ? 'Checking…' : 'Not tested',
-        engineDetail: 'Not tested',
-        versionDetail: 'Not tested',
-      }
-    }
-    if (!check.result.ok) {
-      return {
-        reachable: 'fail' as DotState,
-        engine: 'unknown' as DotState,
-        version: 'unknown' as DotState,
-        reachableDetail: check.result.error ?? 'Unreachable',
-        engineDetail: 'Not checked',
-        versionDetail: 'Not checked',
-      }
-    }
-    const version = engineVersion(check.result.engine)
-    return {
-      reachable: 'ok' as DotState,
-      engine: 'ok' as DotState,
-      version: (version ? 'ok' : 'unknown') as DotState,
-      reachableDetail: 'Reachable',
-      engineDetail: check.result.engine ?? 'Engine found',
-      versionDetail: version ?? check.result.engine ?? 'No version reported',
     }
   }
 
@@ -262,6 +192,7 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
             : ''
 
   return (
+    <>
     <Dialog
       open={open}
       onOpenChange={(next) => {
@@ -271,10 +202,10 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>
-            Devices
+            Project devices
           </DialogTitle>
           <DialogDescription>
-            Choose where this project's cards can run and verify each engine.
+            Choose where this project's cards can run and verify the agent engine.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-2">
@@ -286,7 +217,7 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
           <Collapsible open={hintOpen} onOpenChange={setHintOpen}>
             <CollapsibleTrigger asChild>
               <Button
-                variant="ghost"
+                variant="destructive"
                 size="sm"
                 className="h-auto gap-2 px-2 text-xs text-muted-foreground"
               >
@@ -308,12 +239,13 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
           {[
             {
               id: 'local',
-              host: 'Where the core runs',
+              host: 'The Grid server runs here',
               os: '',
             },
             ...devices,
           ].map((device) => {
-            const dots = statusDots(device.id)
+            const check = checks[device.id] ?? { state: 'not-tested' as const }
+            const checkView = deviceCheckView(check)
             const usedBy = (detail?.project.cards ?? []).filter(
               (card) => card.device === device.id,
             )
@@ -370,7 +302,7 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
                             ? `Used by ${usedBy.map((card) => card.name).join(', ')}`
                             : undefined
                         }
-                        onClick={() => void remove(device.id)}
+                        onClick={() => setRemoveId(device.id)}
                       >
                         {busy === `remove:${device.id}` ? (
                           <Loader2 className="animate-spin" />
@@ -382,32 +314,20 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
                     </>
                   )}
                 </div>
-                <div className="mt-2 flex flex-wrap items-center gap-3">
-                  <StatusDot
-                    state={dots.reachable}
-                    label="Reachable"
-                    detail={dots.reachableDetail}
-                  />
-                  <StatusDot
-                    state={dots.engine}
-                    label="Engine"
-                    detail={dots.engineDetail}
-                  />
-                  <StatusDot
-                    state={dots.version}
-                    label="Version"
-                    detail={dots.versionDetail}
-                  />
-                </div>
-                {checkText(device.id) && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
                   <Badge
-                    className="mt-2 whitespace-normal"
-                    variant={checkSucceeded(device.id)
-                      ? 'secondary'
-                      : 'destructive'}
+                    variant={check.state === 'failed' ? 'destructive' : 'secondary'}
                   >
-                    {checkText(device.id)}
+                    {checkView.label}
                   </Badge>
+                  <span className="min-w-0 flex-1 text-muted-foreground">
+                    {checkView.detail}
+                  </span>
+                </div>
+                {device.id !== 'local' && usedBy.length > 0 && (
+                  <p className="mt-2 text-xs text-muted-foreground">
+                    Cannot remove: used by {usedBy.map((card) => card.name).join(', ')}.
+                  </p>
                 )}
               </div>
             )
@@ -475,7 +395,7 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
             </Label>
             <Input
               id="device-command"
-              placeholder="node /home/dev/pi/dist/cli.js"
+              placeholder="Leave empty to use the agent engine on PATH"
               value={engineCommand}
               onChange={(event) => setEngineCommand(event.target.value)}
             />
@@ -525,5 +445,46 @@ export function DevicesDialog({ open, onOpenChange }: Props) {
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    <Dialog
+      open={removeId !== null}
+      onOpenChange={(next) => {
+        if (!busy && !next) setRemoveId(null)
+      }}
+    >
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Remove {removeId}?</DialogTitle>
+          <DialogDescription>
+            This removes the device from this project. Project files and cards
+            are kept, but the device will no longer be available to the cards.
+          </DialogDescription>
+        </DialogHeader>
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        <DialogFooter>
+          <Button
+            variant="outline"
+            disabled={!!busy}
+            onClick={() => setRemoveId(null)}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant="destructive"
+            disabled={!removeId || !!busy}
+            onClick={() => {
+              if (removeId) void remove(removeId)
+            }}
+          >
+            {busy.startsWith('remove:') && <Loader2 className="animate-spin" />}
+            Remove device
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   )
 }

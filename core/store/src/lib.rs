@@ -1,12 +1,12 @@
 //! Projects, cards and their files on disk. The only package that knows the folder layout.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,8 @@ pub struct ProjectChatMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     pub at_ms: u64,
 }
 
@@ -99,6 +101,8 @@ pub struct CardPosition {
 pub struct Card {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: CardKind,
     pub engine: String,
     /// "local", or the id of a device in the project.
     pub device: String,
@@ -114,8 +118,6 @@ pub struct Card {
     /// The card that manages this one, if any.
     #[serde(default)]
     pub parent: Option<String>,
-    #[serde(default)]
-    pub replace_system_prompt: bool,
     /// "human" or "lead".
     pub created_by: String,
     /// Optional saved canvas coordinates for free/auto-arranged layout.
@@ -125,6 +127,8 @@ pub struct Card {
     #[serde(default)]
     pub depends_on: Vec<String>,
 }
+
+pub type PromptOverrides = BTreeMap<String, String>;
 
 #[derive(Debug, Clone, Default)]
 pub struct NewProject {
@@ -136,11 +140,20 @@ pub struct NewProject {
 #[derive(Debug, Clone, Default)]
 pub struct NewCard {
     pub name: String,
+    pub kind: CardKind,
     pub model: Option<String>,
     pub tools: Option<Vec<String>>,
     pub thinking: Option<String>,
     pub parent: Option<String>,
     pub created_by: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardKind {
+    #[default]
+    Ai,
+    Runner,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +325,7 @@ impl Store {
             cards: vec![Card {
                 id: "main".to_string(),
                 name: "Main".to_string(),
+                kind: CardKind::Ai,
                 engine: "pi".to_string(),
                 device: "local".to_string(),
                 working_dir: None,
@@ -319,7 +333,6 @@ impl Store {
                 tools: None,
                 thinking: None,
                 parent: None,
-                replace_system_prompt: false,
                 created_by: "human".to_string(),
                 position: None,
                 depends_on: Vec::new(),
@@ -334,7 +347,7 @@ impl Store {
         fs::create_dir_all(dir.join("work")).map_err(|error| StoreError::Io(error.to_string()))?;
         fs::write(
             dir.join(".gitignore"),
-            "chats/\nwork/\ncards/*/system-prompt.md\n",
+            "chats/\nwork/\ncards/*/system-prompt.md\ntasks.db\ntasks.db-wal\ntasks.db-shm\n",
         )
         .map_err(|error| StoreError::Io(error.to_string()))?;
         write_project_json(&dir.join("project.json"), &project)?;
@@ -366,6 +379,7 @@ impl Store {
         if let Err(error) = copy_project_contents(source, &destination) {
             return Err(error);
         }
+        ensure_task_gitignore_in(&destination)?;
         fs::create_dir_all(destination.join("chats"))
             .map_err(|error| StoreError::Io(error.to_string()))?;
         fs::create_dir_all(destination.join("work"))
@@ -374,10 +388,49 @@ impl Store {
         Ok(project)
     }
 
+    pub fn load_global_prompts(&self) -> Result<PromptOverrides, StoreError> {
+        read_prompt_file(&self.root.join("prompts.json"))
+    }
+
+    pub fn save_global_prompts(&self, prompts: &PromptOverrides) -> Result<(), StoreError> {
+        write_prompt_file(&self.root.join("prompts.json"), prompts)
+    }
+
+    pub fn load_project_prompts(&self, project: &str) -> Result<PromptOverrides, StoreError> {
+        let dir = self.project_dir(project);
+        if !dir.join("project.json").is_file() {
+            return Err(StoreError::NotFound(project.to_string()));
+        }
+        read_prompt_file(&dir.join("prompts.json"))
+    }
+
+    pub fn save_project_prompts(
+        &self,
+        project: &str,
+        prompts: &PromptOverrides,
+    ) -> Result<(), StoreError> {
+        let dir = self.project_dir(project);
+        if !dir.join("project.json").is_file() {
+            return Err(StoreError::NotFound(project.to_string()));
+        }
+        write_prompt_file(&dir.join("prompts.json"), prompts)
+    }
+
     pub fn load_project(&self, project: &str) -> Result<Project, StoreError> {
         let file = self.project_dir(project).join("project.json");
         let bytes = fs::read(&file).map_err(|_| StoreError::NotFound(project.to_string()))?;
-        serde_json::from_slice(&bytes).map_err(|_| StoreError::NotFound(project.to_string()))
+        let project_data = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::NotFound(project.to_string()))?;
+        let _ = ensure_task_gitignore_in(&self.project_dir(project));
+        Ok(project_data)
+    }
+
+    pub fn ensure_task_gitignore(&self, project: &str) -> Result<(), StoreError> {
+        let dir = self.project_dir(project);
+        if !dir.join("project.json").is_file() {
+            return Err(StoreError::NotFound(project.to_string()));
+        }
+        ensure_task_gitignore_in(&dir)
     }
 
     pub fn save_project(&self, project: &Project) -> Result<(), StoreError> {
@@ -416,7 +469,9 @@ impl Store {
         position: CardPosition,
     ) -> Result<Card, StoreError> {
         if !position.x.is_finite() || !position.y.is_finite() {
-            return Err(StoreError::Invalid("position must be finite numbers".to_string()));
+            return Err(StoreError::Invalid(
+                "position must be finite numbers".to_string(),
+            ));
         }
         let mut project = self.load_project(project_id)?;
         let card = project
@@ -440,7 +495,9 @@ impl Store {
         let source = self.load_project(source_project)?;
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
-            return Err(StoreError::Invalid("project name cannot be empty".to_string()));
+            return Err(StoreError::Invalid(
+                "project name cannot be empty".to_string(),
+            ));
         }
         let created = self.create_project(NewProject {
             name: trimmed.to_string(),
@@ -459,6 +516,14 @@ impl Store {
                 let _ = self.write_card_file(&cloned.id, &card.id, CardFile::Prompt, &prompt);
             }
         }
+        let source_prompts = self.project_dir(source_project).join("prompts.json");
+        if source_prompts.is_file() {
+            fs::copy(
+                &source_prompts,
+                self.project_dir(&cloned.id).join("prompts.json"),
+            )
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        }
         self.save_project(&cloned)?;
         Ok(cloned)
     }
@@ -469,6 +534,18 @@ impl Store {
 
     fn chat_file(&self, project: &str, chat_id: &str) -> PathBuf {
         self.chats_dir(project).join(format!("{chat_id}.json"))
+    }
+
+    fn chat_lock(path: &Path) -> Arc<Mutex<()>> {
+        static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+        let mut locks = LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        locks
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn safe_chat_id(chat_id: &str) -> Result<(), StoreError> {
@@ -510,7 +587,11 @@ impl Store {
                 }
             }
         }
-        out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| b.id.cmp(&a.id)));
+        out.sort_by(|a, b| {
+            b.updated_ms
+                .cmp(&a.updated_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         Ok(out)
     }
 
@@ -540,20 +621,38 @@ impl Store {
         };
         let dir = self.chats_dir(project);
         fs::create_dir_all(&dir).map_err(|err| StoreError::Io(err.to_string()))?;
-        let bytes = serde_json::to_vec_pretty(&chat)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
-        fs::write(self.chat_file(project, &id), bytes)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
+        let path = self.chat_file(project, &id);
+        let lock = Self::chat_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        write_project_chat_json(&path, &chat)?;
         Ok(chat)
     }
 
     /// Loads one saved assistant chat thread.
-    pub fn load_project_chat(&self, project: &str, chat_id: &str) -> Result<ProjectChat, StoreError> {
+    pub fn load_project_chat(
+        &self,
+        project: &str,
+        chat_id: &str,
+    ) -> Result<ProjectChat, StoreError> {
         let _ = self.load_project(project)?;
         Self::safe_chat_id(chat_id)?;
         let file = self.chat_file(project, chat_id);
         let bytes = fs::read(&file).map_err(|_| StoreError::NotFound(chat_id.to_string()))?;
         serde_json::from_slice(&bytes).map_err(|_| StoreError::NotFound(chat_id.to_string()))
+    }
+
+    /// Loads one saved assistant chat thread with only its newest `limit` messages.
+    pub fn load_project_chat_tail(
+        &self,
+        project: &str,
+        chat_id: &str,
+        limit: usize,
+    ) -> Result<ProjectChat, StoreError> {
+        let mut chat = self.load_project_chat(project, chat_id)?;
+        if chat.messages.len() > limit {
+            chat.messages = chat.messages.split_off(chat.messages.len() - limit);
+        }
+        Ok(chat)
     }
 
     /// Appends a message to a saved assistant chat thread and updates `updated_ms`.
@@ -576,6 +675,24 @@ impl Store {
         text: &str,
         thinking: Option<&str>,
     ) -> Result<ProjectChat, StoreError> {
+        self.append_project_chat_message_with_thinking_and_outcome(
+            project, chat_id, role, text, thinking, None,
+        )
+    }
+
+    /// Appends a message with optional thinking and terminal outcome.
+    pub fn append_project_chat_message_with_thinking_and_outcome(
+        &self,
+        project: &str,
+        chat_id: &str,
+        role: &str,
+        text: &str,
+        thinking: Option<&str>,
+        outcome: Option<&str>,
+    ) -> Result<ProjectChat, StoreError> {
+        let path = self.chat_file(project, chat_id);
+        let lock = Self::chat_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         let mut chat = self.load_project_chat(project, chat_id)?;
         let now = now_ms();
         let thinking = thinking
@@ -586,13 +703,11 @@ impl Store {
             role: role.to_string(),
             text: text.to_string(),
             thinking,
+            outcome: outcome.map(str::to_string),
             at_ms: now,
         });
         chat.updated_ms = now;
-        let bytes = serde_json::to_vec_pretty(&chat)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
-        fs::write(self.chat_file(project, chat_id), bytes)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
+        write_project_chat_json(&path, &chat)?;
         Ok(chat)
     }
 
@@ -605,15 +720,17 @@ impl Store {
     ) -> Result<ProjectChat, StoreError> {
         let trimmed = title.trim();
         if trimmed.is_empty() {
-            return Err(StoreError::Invalid("chat title cannot be empty".to_string()));
+            return Err(StoreError::Invalid(
+                "chat title cannot be empty".to_string(),
+            ));
         }
+        let path = self.chat_file(project, chat_id);
+        let lock = Self::chat_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         let mut chat = self.load_project_chat(project, chat_id)?;
         chat.title = trimmed.to_string();
         chat.updated_ms = now_ms();
-        let bytes = serde_json::to_vec_pretty(&chat)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
-        fs::write(self.chat_file(project, chat_id), bytes)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
+        write_project_chat_json(&path, &chat)?;
         Ok(chat)
     }
 
@@ -624,13 +741,15 @@ impl Store {
         chat_id: &str,
         model: Option<String>,
     ) -> Result<ProjectChat, StoreError> {
+        let path = self.chat_file(project, chat_id);
+        let lock = Self::chat_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         let mut chat = self.load_project_chat(project, chat_id)?;
-        chat.model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        chat.model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
         chat.updated_ms = now_ms();
-        let bytes = serde_json::to_vec_pretty(&chat)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
-        fs::write(self.chat_file(project, chat_id), bytes)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
+        write_project_chat_json(&path, &chat)?;
         Ok(chat)
     }
 
@@ -651,13 +770,13 @@ impl Store {
                 )));
             }
         }
+        let path = self.chat_file(project, chat_id);
+        let lock = Self::chat_lock(&path);
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         let mut chat = self.load_project_chat(project, chat_id)?;
         chat.thinking = thinking;
         chat.updated_ms = now_ms();
-        let bytes = serde_json::to_vec_pretty(&chat)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
-        fs::write(self.chat_file(project, chat_id), bytes)
-            .map_err(|err| StoreError::Io(err.to_string()))?;
+        write_project_chat_json(&path, &chat)?;
         Ok(chat)
     }
 
@@ -666,6 +785,8 @@ impl Store {
         let _ = self.load_project(project)?;
         Self::safe_chat_id(chat_id)?;
         let file = self.chat_file(project, chat_id);
+        let lock = Self::chat_lock(&file);
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         if !file.is_file() {
             return Err(StoreError::NotFound(chat_id.to_string()));
         }
@@ -694,18 +815,28 @@ impl Store {
         if saved.cards.len() as u32 >= saved.limits.max_cards {
             return Err(StoreError::LimitReached(project.to_string()));
         }
+        if new.kind == CardKind::Runner
+            && (new.model.is_some() || new.tools.is_some() || new.thinking.is_some())
+        {
+            return Err(StoreError::Invalid(
+                "runner cards cannot have a model, tools, or thinking".to_string(),
+            ));
+        }
 
         let card = Card {
             id,
             name: new.name,
-            engine: "pi".to_string(),
+            kind: new.kind,
+            engine: match new.kind {
+                CardKind::Ai => "pi".to_string(),
+                CardKind::Runner => String::new(),
+            },
             device: "local".to_string(),
             working_dir: None,
             model: new.model,
             tools: new.tools,
             thinking: new.thinking,
             parent: new.parent,
-            replace_system_prompt: false,
             created_by: new.created_by,
             position: None,
             depends_on: Vec::new(),
@@ -731,6 +862,21 @@ impl Store {
         else {
             return Err(StoreError::NotFound(card.id));
         };
+        if saved.cards[index].kind != card.kind {
+            return Err(StoreError::Invalid(
+                "a card's kind cannot be changed".to_string(),
+            ));
+        }
+        if card.kind == CardKind::Runner
+            && (!card.engine.is_empty()
+                || card.model.is_some()
+                || card.tools.is_some()
+                || card.thinking.is_some())
+        {
+            return Err(StoreError::Invalid(
+                "runner cards cannot have an engine, model, tools, or thinking".to_string(),
+            ));
+        }
         saved.cards[index] = card;
         write_project_json(&self.project_dir(project).join("project.json"), &saved)
     }
@@ -789,8 +935,15 @@ impl Store {
         text: &str,
     ) -> Result<(), StoreError> {
         let saved = self.load_project(project)?;
-        if !saved.cards.iter().any(|existing| existing.id == card) {
-            return Err(StoreError::NotFound(card.to_string()));
+        let saved_card = saved
+            .cards
+            .iter()
+            .find(|existing| existing.id == card)
+            .ok_or_else(|| StoreError::NotFound(card.to_string()))?;
+        if saved_card.kind == CardKind::Runner && file == CardFile::Prompt {
+            return Err(StoreError::Invalid(
+                "runner cards cannot have an engine prompt".to_string(),
+            ));
         }
         let dir = self.card_dir(project, card);
         fs::create_dir_all(&dir).map_err(|error| StoreError::Io(error.to_string()))?;
@@ -995,6 +1148,68 @@ fn card_file_name(file: CardFile) -> &'static str {
     }
 }
 
+fn read_prompt_file(path: &Path) -> Result<PromptOverrides, StoreError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PromptOverrides::new());
+        }
+        Err(error) => {
+            return Err(StoreError::Io(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|error| {
+        StoreError::Io(format!(
+            "cannot read prompt JSON {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn write_prompt_file(path: &Path, prompts: &PromptOverrides) -> Result<(), StoreError> {
+    let Some(parent) = path.parent() else {
+        return Err(StoreError::Io(format!(
+            "prompt path {} has no parent",
+            path.display()
+        )));
+    };
+    fs::create_dir_all(parent).map_err(|error| StoreError::Io(error.to_string()))?;
+    let bytes =
+        serde_json::to_vec_pretty(prompts).map_err(|error| StoreError::Io(error.to_string()))?;
+    let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("prompts.json");
+    let temp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        serial
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        file.write_all(&bytes)
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        file.flush()
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        file.sync_all()
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        drop(file);
+        fs::rename(&temp, path).map_err(|error| StoreError::Io(error.to_string()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 fn write_project_json(path: &Path, project: &Project) -> Result<(), StoreError> {
     let Some(parent) = path.parent() else {
         return Err(StoreError::Io("project path has no parent".to_string()));
@@ -1027,6 +1242,36 @@ fn write_project_json(path: &Path, project: &Project) -> Result<(), StoreError> 
             }
         }
     }
+}
+
+fn write_project_chat_json(path: &Path, chat: &ProjectChat) -> Result<(), StoreError> {
+    let Some(parent) = path.parent() else {
+        return Err(StoreError::Io("chat path has no parent".to_string()));
+    };
+    fs::create_dir_all(parent).map_err(|error| StoreError::Io(error.to_string()))?;
+    let bytes =
+        serde_json::to_vec_pretty(chat).map_err(|error| StoreError::Io(error.to_string()))?;
+    let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".chat.json.tmp-{}-{}", std::process::id(), serial));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        file.write_all(&bytes)
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        file.flush()
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        file.sync_all()
+            .map_err(|error| StoreError::Io(error.to_string()))?;
+        drop(file);
+        fs::rename(&temp, path).map_err(|error| StoreError::Io(error.to_string()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn read_event_max(file: &Path) -> u64 {
@@ -1105,7 +1350,13 @@ fn copy_project_contents(source: &Path, destination: &Path) -> Result<(), StoreE
     for entry in fs::read_dir(source).map_err(|error| StoreError::Io(error.to_string()))? {
         let entry = entry.map_err(|error| StoreError::Io(error.to_string()))?;
         let name = entry.file_name();
-        if name == "chats" || name == "work" || name == ".git" {
+        if name == "chats"
+            || name == "work"
+            || name == ".git"
+            || name == "tasks.db"
+            || name == "tasks.db-wal"
+            || name == "tasks.db-shm"
+        {
             continue;
         }
         let source_path = entry.path();
@@ -1121,6 +1372,47 @@ fn copy_project_contents(source: &Path, destination: &Path) -> Result<(), StoreE
         }
     }
     Ok(())
+}
+
+fn ensure_task_gitignore_in(project_dir: &Path) -> Result<(), StoreError> {
+    const TASK_LINES: [&str; 3] = ["tasks.db", "tasks.db-wal", "tasks.db-shm"];
+
+    let path = project_dir.join(".gitignore");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(StoreError::Io(format!(
+                "cannot read {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let missing: Vec<&str> = TASK_LINES
+        .into_iter()
+        .filter(|required| !text.lines().any(|line| line.trim() == *required))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut addition = String::new();
+    if !text.is_empty() && !text.ends_with('\n') {
+        addition.push_str(newline);
+    }
+    for line in missing {
+        addition.push_str(line);
+        addition.push_str(newline);
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| StoreError::Io(format!("cannot append {}: {error}", path.display())))?;
+    file.write_all(addition.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|error| StoreError::Io(format!("cannot append {}: {error}", path.display())))
 }
 
 fn now_ms() -> u64 {

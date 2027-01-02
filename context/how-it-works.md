@@ -1,103 +1,199 @@
-# How it works, in plain words
+# How Grid works
 
-A short tour of what this tool is and what happens inside it. For the details, each part has its own file in [flows/](./flows/), and the reasons behind the choices are in [plan.md](./plan.md).
+This is a short tour in plain words. For exact routes, rules and implementing files, read [the flows](flows/).
 
 ## The idea
 
-You work with AI agents through **cards**. A card is one agent with its own chat. You can use a single card like an ordinary chat assistant, or add more cards and let one of them, the **lead**, hand out work to the others, the **workers**.
+You work with AI agents through **cards**. A card has its own chat, model, system prompt, notes, plan and working folder. Use one card as an ordinary assistant, or give a lead card several worker cards.
 
-You watch all the cards on one page. Each shows what it is doing right now, and you can open any of them to read its chat or talk to it.
+The page watches all the cards on a canvas. You can open any card to read its conversation or send it another message.
+
+Each project also has a separate **User Chat**. It is a control view for questions about the project and for creating a worker. It is not a repository agent and has no tools. The **Tasks** tab shows work, plans and assignments without making extra model calls.
 
 ## The pieces
 
+```text
+you, in a browser
+       |
+    the page
+       |
+    the server
+       |
+    agent engine, once per working card
+       |
+    model provider or gateway
 ```
-   you, in a browser
-          |
-       the page            draws the cards and chats
-          |
-       the core            starts the agents, keeps the records
-          |
-   Pi, once per card       the agent itself: talks to the model, runs commands
-          |
-     your gateway          the AI models
-```
 
-- **Pi** is an existing agent program. It does the real agent work: it sends your message to a model, and reads files, edits them and runs commands when the model asks. This tool does not replace Pi. It starts one Pi for each card and listens to it.
-- **The core** is a program that runs on the machine where the work happens. It starts and stops the Pi programs, writes down everything they report, and passes messages between cards.
-- **The page** only shows what the core knows and sends your clicks and messages to it. It keeps no project data of its own, so you can close it and open it again without losing anything.
+The page draws the state and sends user actions to the server.
 
-You install Pi and connect it to your gateway yourself. The tool assumes that is done.
+The server keeps projects, card sessions, events, notes and plans. It starts and stops agent processes, carries out hand-offs and serves the built page.
 
-## What happens when you send a message
+The agent engine sends messages to the chosen model. When the model asks to use tools, the engine performs those tool calls with the permissions of the process that started it. Grid translates and records the resulting events.
 
-1. You type in a card and press Enter. The page sends the text to the core.
-2. If that card's Pi is not running yet, the core starts it, giving it the card's model, its instructions and the folder to work in.
-3. The core passes your message to Pi.
-4. Pi reports back piece by piece: the words of the reply as they are written, each command it runs and what came out, and how many tokens it used.
-5. The core gives every piece a number, saves it to the card's log, and sends it to the page straight away. That is why you see the reply appear as it is written.
-6. When Pi says it has nothing more to do, the card goes back to idle.
+For a local card, a human `--engine-command` wins first. A ready portable copy under Grid's data root is next. The engine command on PATH is last. Remote cards use the engine configured on their own device.
 
-Because every piece is numbered and saved, a page that lost its connection asks for "everything after number 214" and catches up exactly, with nothing missing and nothing shown twice.
+## The portable engine
 
-## How a lead hands out work
+Grid can download a pinned portable engine from **Settings → Agent engine**. The human must have Node.js 22.19 or newer and npm. Opening the status or starting the server does not download anything. The download begins only after the human presses the button and the server accepts the install request.
 
-A lead is simply a card that has other cards under it. The tool adds a few lines to the lead's instructions explaining how to hand out a task: write a small marked block in its reply, naming a worker and saying what to do.
+The runtime goes to `<root>/engine/runtime`. Its settings live separately in `<root>/engine/agent`.
 
-1. The lead writes a reply containing one or more of these blocks.
-2. The core spots them and sends each task to the worker named. Several tasks in one reply start their workers at the same time.
-3. Each worker does its task in its own chat.
-4. When a worker finishes, the core sends its answer back to the lead as a new message, saying how many workers are still busy.
-5. The lead reads the reports and carries on.
+That separation matters. The portable engine does not see the provider or gateway settings of an engine already installed on PATH. Provider sign-in from the page is not built yet, so configure providers in the engine itself and be careful before making the portable copy become the preferred local engine.
 
-Workers cannot hand work onward, and a report can never be mistaken for a task. Those two rules are what stop cards from triggering each other in a circle.
+Removing the portable runtime keeps the separate agent settings. Re-installing therefore does not clear them. Nothing is installed or removed on a remote device.
+
+## A card turn
+
+When you send a card a message:
+
+1. The server starts the card's agent if it is not already alive.
+2. The card receives its chosen model, reasoning effort, tools, working folder, system prompt and relevant skill folders.
+3. The engine receives the message and begins a run.
+4. The server numbers every event as it arrives: text, thinking, tools, usage, model errors and state.
+5. The event log is saved, sent to the live page connection and folded into the card view.
+6. A settled run becomes idle. A stopped agent or a crash has the matching stopped or failed state.
+
+The numbered log lets the page reconnect and ask for everything after its last number. A page reload does not lose completed events.
+
+## A lead and its workers
+
+A lead is a card with worker cards below it. The server adds hand-off rules to that card's system prompt. The lead can write a marked `aic-assign` block naming one worker and a self-contained task.
+
+Several blocks in one finished lead reply start at the same time. The rules tell the lead to give parallel workers non-overlapping files, or separate worktrees. Ordered work needs one assignment, a report, and then the next assignment.
+
+A fresh assignment clears the worker's chat session. It keeps the worker's notes, detailed notes, plan and scripts.
+
+When a worker settles, the server sends its report to the lead as an ordinary message. The report says how many sibling workers are still running. A worker's response is never searched for new assignment blocks, so a worker cannot hand work onward.
+
+A lead may make 20 assignments by default before a human message resets the count. This is a hand-off limit, not a task retry rule.
 
 ## What each card keeps
 
-Every card has a folder with a few plain text files:
+The server gives every card paths for these plain files:
 
-- **Its instructions**, which you can read and change from the card.
-- **Short notes**: what the card is for, where things stand and what comes next. The agent reads these before each task, so a fresh session, or a different model, can pick up where the last one stopped.
-- **Detailed notes**: a longer running record, read only when the short notes are not enough.
-- **A plan**: a checklist the agent keeps as it works. The page shows it beside the card so you can follow progress.
-- **Scripts**: commands the agent saved because it expects to need them again.
+- `prompt.md` — the card's own instruction text;
+- `notes.md` — short purpose, state, decisions, reasons and next step;
+- `notes-detail.md` — dated detailed findings;
+- `plan.md` — a checklist for multi-step work;
+- shared and private `scripts` folders;
+- local project `memory.md`, when present.
 
-The agent keeps the notes, the plan and the scripts because its instructions tell it to. Nothing forces it, so it can forget. The plan shows when it was last changed, which makes a stale one easy to spot.
+The generated card rules tell the agent to read and maintain these files. They are useful hand-over files, but the runtime cannot force a model to update them correctly.
+
+The server also keeps the assembled `system-prompt.md`, the numbered card event log and the engine session data. A fresh card session clears chat history but keeps the hand-over files.
+
+## Project memory and shared scripts
+
+Project memory holds durable facts and decisions for local cards. Shared scripts belong to the project. A card's own scripts belong only to that card. The card rules tell local cards where both script folders are.
+
+Remote cards do not automatically receive a copy of the local project's memory. Their notes, detailed notes and plan can be brought home before a Git action.
+
+## User Chat
+
+Project User Chat threads live separately from card sessions. They are stored as project chat JSON files and remain available after the panel is hidden or the browser reconnects.
+
+The server gives User Chat:
+
+- a bounded snapshot of card identity, state, errors, plans and project memory;
+- a short system prompt;
+- no agent tools.
+
+User Chat may explain that snapshot and create a worker card through a valid server-owned action. It cannot run shell or file tools, edit repository code, change a card, stop a card, reset a card or wait for work. Use cards for execution.
+
+The **Tasks** tab reads card state and saved assignments. It does not make another model call.
+
+## Settings and themes
+
+The machine-wide Settings menu has:
+
+- **Appearance** — Light, Dark or System;
+- **Agent engine**;
+- **Provider sign-in**;
+- **Network access**.
+
+Appearance is saved in the browser. A new browser starts on System.
+
+The Project menu contains project actions and Project devices. It keeps project settings separate from settings of the machine running Grid.
+
+## Approval requests and repeated tools
+
+Approval mode is global for the current server process. It starts in automatic mode and a mode change is not restored after a server restart.
+
+The runtime receives a `ToolStarted` event after the engine has begun the tool call. When a policy asks for a human decision, Grid records an approval request. A rejection aborts the current run. An approval is therefore not a gate that prevents the tool from starting.
+
+Eight identical tool calls in a row trigger the loop guard and abort the run.
 
 ## Where things are saved
 
-Everything for a project lives in one folder: the list of cards, each card's files, and the saved chats. Nothing is written into the folder your agents work in, such as a code repository.
+The Grid root is `AIC_HOME`, or `.aic` in the user's home folder. It contains:
 
-The cards, instructions, notes and plans can be saved with git from buttons on the page and pushed somewhere, so a project can be moved to another machine or shared. Chats stay out of git.
+- `server.json`, for the current server address and token;
+- `server-settings.json`, for the network choice;
+- `engine/runtime` and `engine/agent` for the optional portable copy;
+- `projects/<project>/project.json` and each card's files;
+- `projects/<project>/chats` for project chats and card sessions;
+- project and card scripts.
 
-## Working on another machine
+A project's configured working folder is separate from those metadata files. That working folder is where an agent runs and can edit files. A default project working folder is created under the project's Grid folder, but a human can choose another location.
 
-There are two ways, and both use SSH, which you set up yourself.
+## Remote cards
 
-- **Run everything over there.** The core and Pi both run on the other machine, and your browser reaches the page through an SSH port forward. If the connection drops, the agents keep working and the page catches up when it is back.
-- **Run the core here and only Pi over there.** The core starts each Pi through SSH. If the connection drops, that agent stops; the core starts it again, up to three times, and the chat continues, though a reply that was being written is lost.
+The server can start a card on a configured remote device through SSH. The engine must already be installed there, and SSH must work without a password prompt. Grid does not install the engine or store a password.
 
-For the second way, you add the other machine once in the project's Devices list, press Test to see that Pi answers there, and then pick that machine on any card. Each card has its own choice, so a lead can sit here while its workers run on a server. Nothing gets installed over there: the core only writes the card's few text files and starts the Pi you already have.
+The remote card receives its instructions and hand-over files under the remote user's `.aic` project tree. If the remote process ends unexpectedly, Grid tries to start it again after 2, 5 and 10 seconds. The run that was in progress is lost, but the session is reused.
 
-There is also a switch, off unless you turn it on, that lets other devices on the same network open the page without SSH. It is convenient at home. It is not encrypted, so on a network you do not fully trust, use SSH.
+## Network access
 
-## When the model does not answer
+By default, the server listens on loopback. **Settings → Network access** can also open each current IPv4 network address.
 
-Sometimes the trouble is not the tool or the agent but the model: the name is wrong, your key has no access to it, or it is slow. The chat then shows the provider's own message in red, with a button to pick another model and a button to try again. While a model is thinking, the chat shows how long you have been waiting, with a Stop button, so you can tell slow from stuck. The model list marks the models that failed last time you tried them.
+This connection is plain HTTP. The access token, page data and messages are not encrypted. Anyone who can observe the network can take the token and run commands through the agents. Use SSH port forwarding when the network is not fully trusted.
 
-## When something goes wrong
+## Models, waiting and failure
 
-Start the tool in debug mode and it writes down what it does: each request from the page, each agent starting and stopping, each task handed over, and every message that passes between a card and Pi. Problems are also collected in one short file, so you, or an AI you ask, can look there first and then search the rest by card or by kind of event instead of reading it all.
+The model picker starts from the models reported by the card's engine. A failed model call remains visible on the card with the provider's own text until the next run begins.
 
-## Other programs can use it too
+While a run waits for its first response, the page counts the wait and offers Stop. The finished page view keeps token and speed information.
 
-A small command, `aic`, lets a script or another AI agent do what you do on the page: list cards, give one a task, wait for the answer and read it.
+An agent run can fail, stop or time out. A card model failure does not mean the agent process itself has died. The card's state and last error tell the two cases apart.
+
+## Debugging
+
+Start `aic-server` with `--debug-dir DIR`. Each run gets:
+
+- `errors.jsonl`;
+- `all.jsonl`;
+- one `engine/<project>.<card>.jsonl` file per card that starts.
+
+The access token is hidden. Other agent inputs and outputs are not, so keep the folder private. Start with `errors.jsonl`, then search the other files by project, card or event name.
+
+## Other tools
+
+`aic` gives shell tools and other agents a command-line client. It can list projects and cards, send and read messages, add cards, change prompts and models, reset or stop runs, manage media, wait for a whole project, and drive User Chat.
+
+It cannot start the server, create a project, switch network access or call page-only settings. The complete contract is in [the aic skill](../skills/aic/SKILL.md).
 
 ## What has and has not been proven
 
-Everything was built and tested against a stand-in for Pi that plays back fixed replies. That checks the tool's own logic thoroughly. It does not check three things, which only real use can:
+A real engine has completed one first chat, streamed a reply and listed a large model catalogue. That run found and fixed one failed-model display problem.
 
-- that real Pi behaves the way its documentation says;
-- that a real model follows the instructions for notes, plans and handing out work;
-- that the remote paths work over a real SSH connection, and that anything works on Linux.
+The following have not been proven:
 
-The first thing to do on a machine that has Pi is run the built-in check, described in the [README](../README.md).
+- real-engine tool calls, card hand-offs, notes, plans and engine retries;
+- real-engine behaviour for a failed reply shape;
+- building or running the Linux-only code;
+- a real SSH session, especially remote Windows forms;
+- whether a gateway passes tool calls;
+- the model picker with the full real catalogue;
+- several page dialogs and stop controls by hand;
+- a browser on a second device through network access;
+- a device Test against an SSH host that answers;
+- remote restart, file sync and scripts over real SSH;
+- that real models follow the generated rules;
+- the portable engine against a real package registry download;
+- the accepted form of one provider's stored token;
+- when a running process re-reads changed credentials;
+- whether a custom provider key in the portable settings file is accepted;
+- system-certificate handling on every Node.js 22.19-or-newer release;
+- portable download, provider and certificate work on Linux.
+
+Provider sign-in is a separate limit: it is not merely unverified; its server routes are blocked and not built. The page entry currently cannot work.

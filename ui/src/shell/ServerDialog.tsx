@@ -13,6 +13,11 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import type { ServerInfo } from '../api/types'
 import { useApp } from '../state/store'
 
@@ -37,7 +42,6 @@ export function ServerDialog({ open, onOpenChange }: Props) {
 
   useEffect(() => {
     if (!open || !api) return
-    setError('')
     void api
       .serverInfo()
       .then(setInfo)
@@ -84,7 +88,10 @@ export function ServerDialog({ open, onOpenChange }: Props) {
       <Dialog
         open={open}
         onOpenChange={(next) => {
-          if (!busy) onOpenChange(next)
+          if (!busy) {
+            if (!next) setError('')
+            onOpenChange(next)
+          }
         }}
       >
         <DialogContent className="sm:max-w-2xl">
@@ -124,16 +131,21 @@ export function ServerDialog({ open, onOpenChange }: Props) {
               {addresses.map((address) => (
                 <div key={address} className="flex gap-2">
                   <Input readOnly value={address} aria-label="Network address" />
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    onClick={() => void copy(address)}
-                  >
-                    {copied === address ? <Check /> : <Copy />}
-                    <span className="sr-only">
-                      Copy address
-                    </span>
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        aria-label="Copy network address"
+                        onClick={() => void copy(address)}
+                      >
+                        {copied === address ? <Check /> : <Copy />}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {copied === address ? 'Copied' : 'Copy network address'}
+                    </TooltipContent>
+                  </Tooltip>
                 </div>
               ))}
             </div>

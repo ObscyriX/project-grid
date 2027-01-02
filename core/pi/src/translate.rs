@@ -17,8 +17,11 @@ impl Translator {
     pub fn translate(&mut self, kind: &EventKind) -> Vec<AgentEvent> {
         match kind {
             EventKind::BadRecord(record) => vec![AgentEvent::Notice {
-                text: format!("bad Pi record: {record}"),
+                text: format!("bad engine record: {record}"),
             }],
+            EventKind::ProcessTrackingFailed { text } => {
+                vec![AgentEvent::ProcessTrackingFailed { text: text.clone() }]
+            }
             EventKind::Exited { code, stderr_tail } => vec![AgentEvent::Exited {
                 code: *code,
                 detail: stderr_tail.clone(),
@@ -114,7 +117,7 @@ impl Translator {
                     (None, None) => {}
                 }
                 vec![AgentEvent::Notice {
-                    text: format!("Pi is retrying{detail}: {message}"),
+                    text: format!("The engine is retrying{detail}: {message}"),
                 }]
             }
             "auto_retry_end" => {
@@ -125,7 +128,7 @@ impl Translator {
                     return Vec::new();
                 };
                 vec![AgentEvent::Notice {
-                    text: format!("Pi retry failed: {message}"),
+                    text: format!("The engine retry failed: {message}"),
                 }]
             }
             "compaction_start" => {
@@ -133,7 +136,7 @@ impl Translator {
                     return Vec::new();
                 };
                 vec![AgentEvent::Notice {
-                    text: format!("Pi is compacting the session: {reason}"),
+                    text: format!("The engine is compacting the session: {reason}"),
                 }]
             }
             "extension_error" => {
@@ -141,7 +144,7 @@ impl Translator {
                     return Vec::new();
                 };
                 vec![AgentEvent::Notice {
-                    text: format!("Pi extension error: {error}"),
+                    text: format!("The engine extension error: {error}"),
                 }]
             }
             _ => Vec::new(),

@@ -9,11 +9,13 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 
 ## Steps
 
-1. **Start** — `core/pi/src/engine.rs` (`PiEngine::start`)
-   - In: an `AgentSpec`.
-   - Does: copies the spec into a `SessionSpec` (`engine_command` becomes `pi_command`), builds the command and starts a `PiSession`. When the spec carries a wrapper (a card on another device), the built program, arguments, working folder and variables are handed to it, and what it returns is started instead, in the current folder. Starts a task that passes every session event through step 2 and sends the results on, in order.
+1. **Resolve and start** — `core/pi/src/engine.rs` (`PiEngine::resolve_launch`, `PiEngine::start`), `core/agent/src/lib.rs` (`EngineLaunch`, `EngineLaunchResolver`), `core/server/src/runtime.rs` (`start_card`)
+   - In: an `AgentSpec`, the local store root, an optional human engine command, and whether the card is local or remote.
+   - Does: for a local card, a human command wins; otherwise a verified copy under `<root>/engine/runtime` wins; otherwise the command on PATH wins. The concrete package paths, launcher, package version and `PI_CODING_AGENT_DIR` name stay here in `core/pi`. The portable copy gets `PI_CODING_AGENT_DIR=<root>/engine/agent`; the resolved variables are added to the engine-neutral `AgentSpec`. A PATH engine keeps its normal user agent directory.
+   - Does: copies the spec into a `SessionSpec` (`engine_command` becomes `pi_command`), builds the command and starts a `PiSession`. Neither spec has a replacement choice. A card on another device is not resolved to the local portable copy: the remote device's configured command or PATH is used, then the wrapper carries that command and its variables. Starts a task that passes every session event through step 2 and sends the results on, in order.
+   - Does: for a local card, passes `AgentProcessOwner` and the opaque `AgentProcessLifecycle` from `AgentSpec` into the session. A remote card passes neither.
    - Out: the agent handle and the event receiver. The stream closes after `Exited`.
-   - Fails: `AgentError::Invalid` for a spec `build_command` refuses or a wrapper that fails; `AgentError::StartFailed` when the program cannot be started.
+   - Fails: `AgentError::Invalid` for a spec `build_command` refuses or a wrapper that fails; `AgentError::StartFailed` when the program cannot be started. A process-attach failure is an event, not a start error. Missing-engine wording is "the agent engine is not installed or is not on PATH", not the package name.
 
 2. **Translate** — `core/pi/src/translate.rs` (`Translator::translate`)
    - In: one `EventKind` from the session.
@@ -24,15 +26,18 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
      - `message_update` with `text_delta` or `thinking_delta` gives `TextDelta` or `ThinkingDelta`. Every `message_update` that carries `usage` is remembered.
      - After an assistant `message_end`, the remembered usage is sent once as `Usage` (input, output, `cost.total`) and forgotten.
      - `tool_execution_start`, `_update` and `_end` give `ToolStarted`, `ToolOutput` and `ToolFinished`; result text is the text blocks of the result joined.
-     - `auto_retry_start`, a failed `auto_retry_end`, `compaction_start` and `extension_error` give a `Notice` that includes Pi's message. For `auto_retry_start` the notice also says how long Pi will wait and which try it is, when the record carries `delayMs`, `attempt` and `maxAttempts`: `Pi is retrying in 4s (try 2 of 3): <message>`.
-     - A bad record gives a `Notice`; `Exited` gives `Exited` with the stderr tail as `detail`.
+     - `auto_retry_start`, a failed `auto_retry_end`, `compaction_start` and `extension_error` give a `Notice` that includes the engine's message. For `auto_retry_start` the notice says how long the engine will wait and which try it is: `The engine is retrying in 4s (try 2 of 3): <message>`.
+     - A bad record gives an "invalid engine record" `Notice`; retry failure, compaction and extension notices also say "engine". `Exited` gives `Exited` with the stderr tail as `detail`.
+     - `ProcessTrackingFailed` gives the engine-neutral `AgentEvent::ProcessTrackingFailed` with text. It does not end the stream or the engine.
    - Out: zero or more `AgentEvent`s.
    - Fails: never. A record with a missing or unexpected field gives nothing.
 
 3. **Act on the agent** — `core/pi/src/engine.rs` (`impl Agent`)
+   - `core/agent/src/lib.rs` (`AgentSpec.tools` doc comment)
    - In: calls from the card runtime.
-   - Does: `send` sends `prompt` with `streamingBehavior: "followUp"`, so a message sent during a run is queued by Pi and handled after it. `abort` first sends `clear_queue` so queued follow-ups are dropped, then sends `abort`. `models` sends `get_available_models` and reads `provider`, `id` and `name` (falling back to `id`) from each entry. `set_model` sends `set_model` with `provider` and `modelId`. `set_thinking` sends `set_thinking_level` with `level`. `stop` stops the session.
-   - Launch: `build_command` adds `--thinking <level>` when the spec carries a reasoning effort. Without one it is left out, so Pi uses its own default.
+   - Does: `send` sends `prompt` with `streamingBehavior: "followUp"`, so a message sent during a run is queued by Pi and handled after it. `abort` first sends `clear_queue` so queued follow-ups are dropped, then sends `abort`. `models` sends `get_available_models` and reads `provider`, `id` and `name` (falling back to `id`) from each entry. `set_model` sends `set_model` with `provider` and `modelId`. `set_thinking` sends `set_thinking_level` with `level`. `stop` stops the session, using the lifecycle's orderly then whole-tree fallback.
+   - Launch: `build_command` adds `--thinking <level>` when the spec carries a reasoning effort. Without one it is left out, so Pi uses its own default. A prompt file always adds `--append-system-prompt`; this keeps the engine's own prompt first.
+   - Launch: `AgentSpec.tools = None` omits the tool flag and uses the engine defaults: `read`, `bash`, `edit` and `write`. An empty list adds `--no-tools`, disabling built-in, extension, custom and MCP tools. A non-empty list adds `--tools a,b`, replacing the selection with that allowlist.
    - Out: `Ok`, or the model list, or the exit code.
    - Fails: `PiError` maps to `AgentError`: `CommandRejected` to `Rejected`, `Timeout` to `Timeout`, `SessionEnded` to `Ended`, `InvalidSpec` to `Invalid`, `StartFailed` to `StartFailed`, `Io` to `Other`.
 
@@ -49,8 +54,10 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 ## Tests
 
 - `core/pi/tests/translate.rs`: each mapping in step 2, usage sent once, a failed reply with and without text or a message, the retry notice with its wait and try, and records that give nothing.
-- `core/pi/tests/pi_engine.rs`, against the [fake Pi](./fake-pi.md): the exact event list for a basic run; a tool run; listing and setting models; setting and rejecting a thinking level; abort; aborting with a queued follow-up clears the queue first; a message sent during a run; a model call that fails; crash; bad specs; and a tap that sees the command, the records both ways and the exit, without the values of variables.
-- `core/pi/tests/launch.rs`: `replace_system_prompt` gives `--system-prompt` in place of `--append-system-prompt`, and `thinking` adds `--thinking <level>`.
+- `core/pi/tests/pi_engine.rs`, against the [fake Pi](./fake-pi.md): the exact event list for a basic run; a tool run; listing and setting models; setting and rejecting a thinking level; abort; aborting with a queued follow-up clears the queue first; a message sent during a run; a model call that fails; crash; bad specs; local lifecycle/owner hand-off and remote omission; attach failure translated without ending the session; and a tap that sees the command, the records both ways and the exit, without the values of variables.
+- `core/pi/tests/launch.rs`: a prompt file always gives `--append-system-prompt` and never `--system-prompt`; `thinking` adds `--thinking <level>`; no `tools` field emits no tool flag and keeps the defaults, an empty list emits `--no-tools` and not `--tools ""`, and a non-empty list emits the comma-separated `--tools` allowlist; and a portable launch adds the isolated agent-directory variable but a remote or PATH launch does not.
+- `core/server/tests/runtime.rs`: resolution is human override, then portable, then PATH; a portable local card gets the isolated variable; a remote card does not use the local portable command; and a missing engine gives an engine-neutral error.
+- `ui/src/state/events.test.ts`: retry notices use the words "The engine" and no concrete engine name.
 
 ## Decisions
 
@@ -62,3 +69,10 @@ The interface itself (`AgentSpec`, `AgentEvent`, `Agent`, `Engine`, `AgentError`
 - 2026-12-19 [active] The tap is part of the engine-neutral interface and carries plain text, so the debug log can show an engine's own records without any package but `core/pi` knowing their shape.
 - 2026-12-19 [active] `Usage` is one event per finished assistant reply, not one per text delta, so a session total is a plain sum.
 - 2026-12-19 [active] A card's reasoning effort is Pi's thinking level: passed as `--thinking <level>` at start when set, and changed on a live agent with the `set_thinking_level` command. When unset no flag is passed, so Pi keeps its own default for the chosen model.
+- 2027-01-01 [active] For a local card, command resolution is human `--engine-command`, a verified portable engine, then PATH. Only an explicit command or a remote device controls a remote card.
+- 2027-01-01 [active] The portable local engine receives `PI_CODING_AGENT_DIR=<root>/engine/agent`. Its settings, credentials and custom endpoints are isolated from the user's ordinary agent directory.
+- 2027-01-01 [active] The engine also accepts `--agent-dir <dir>`, which takes precedence over `PI_CODING_AGENT_DIR` and is passed to child processes. Grid keeps the designed environment variable: it is inherited by the engine process and keeps the concrete engine flag inside this package, while satisfying the same isolated-directory requirement.
+- 2027-01-01 [must] In the engine-neutral interface, no `tools` value means the engine defaults, an empty list means no tools and a non-empty list is an allowlist. The empty case maps to `--no-tools`, because the User Chat must run without tools and the behaviour of `--tools ""` is not documented.
+- 2027-01-01 [must] User-visible translated notices and errors say "engine" or "agent engine". Internal package names, commands and raw records stay inside `core/pi` or diagnostic files.
+- 2027-01-01 [must] `AgentSpec`, `SessionSpec` and `build_command` have no prompt-replacement choice. Every prompt file is appended after the engine's own prompt.
+- 2027-01-01 [must] Process ownership and lifecycle are engine-neutral interface values. The adapter contains no Job Object, process-group or PID-walking knowledge.

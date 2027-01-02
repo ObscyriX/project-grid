@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Check, ChevronDown, Loader2, Star } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Check, ChevronDown, Copy, Loader2, Star } from 'lucide-react'
+import { toast } from 'sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -70,17 +71,24 @@ function ModelRow({
       className={`flex cursor-pointer items-start gap-2 rounded-md px-2 py-2 hover:bg-muted${isCurrent ? ' bg-muted/60' : ''}`}
       onClick={() => onSelect(entry.key)}
     >
-      <button
-        type="button"
-        className="mt-0.5 text-muted-foreground"
-        aria-label={favorite ? 'Remove favourite' : 'Add favourite'}
-        onClick={(event) => {
-          event.stopPropagation()
-          onFavorite(entry.key)
-        }}
-      >
-        <Star className={favorite ? 'size-4 fill-current text-amber-400' : 'size-4'} />
-      </button>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <button
+            type="button"
+            className="mt-0.5 text-muted-foreground"
+            aria-label={favorite ? 'Remove favourite' : 'Add favourite'}
+            onClick={(event) => {
+              event.stopPropagation()
+              onFavorite(entry.key)
+            }}
+          >
+            <Star className={favorite ? 'size-4 fill-current text-chart-3' : 'size-4'} />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent>
+          {favorite ? 'Remove favourite' : 'Add favourite'}
+        </TooltipContent>
+      </Tooltip>
       <Tooltip>
         <TooltipTrigger asChild>
           <div className="min-w-0 flex-1">
@@ -130,49 +138,46 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
   const [query, setQuery] = useState('')
   const [freeOnly, setFreeOnly] = useState(false)
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
-  const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
+  const [saveError, setSaveError] = useState('')
   const [loading, setLoading] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState(false)
   const [, refreshPrefs] = useState(0)
 
-  useEffect(() => {
-    if (!open || !api || !projectId) return
-    let active = true
+  const loadModels = useCallback(async () => {
+    if (!api || !projectId) return
     setLoading(true)
     setLoaded(false)
     setModels([])
-    setError('')
+    setLoadError('')
+    setSaveError('')
     setSelected('')
     setEffort(card.thinking ?? null)
     setQuery('')
     setFreeOnly(false)
-    void api
-      .models(projectId, card.id)
-      .then((next) => {
-        if (!active) return
-        setModels(next)
-        setLoaded(true)
-        const current = findModel(next, card.model)
-        const entry = current
-          ? describeModel(current.provider, current.id)
-          : null
-        setSelected(entry?.key ?? '')
-        setOpenGroups(entry ? { [entry.group]: true } : {})
-      })
-      .catch((caught: unknown) => {
-        if (!active) return
-        setError(
-          caught instanceof Error ? caught.message : 'Could not load models',
-        )
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-    return () => {
-      active = false
+    try {
+      const next = await api.models(projectId, card.id)
+      setModels(next)
+      setLoaded(true)
+      const current = findModel(next, card.model)
+      const entry = current
+        ? describeModel(current.provider, current.id)
+        : null
+      setSelected(entry?.key ?? '')
+      setOpenGroups(entry ? { [entry.group]: true } : {})
+    } catch (caught) {
+      setLoadError(
+        caught instanceof Error ? caught.message : 'Could not load available models',
+      )
+    } finally {
+      setLoading(false)
     }
-  }, [api, card.id, card.model, card.thinking, open, projectId])
+  }, [api, card.id, card.model, card.thinking, projectId])
+
+  useEffect(() => {
+    if (open) queueMicrotask(() => void loadModels())
+  }, [loadModels, open])
 
   const filtered = useMemo(
     () => filterModels(models, query, freeOnly),
@@ -211,6 +216,16 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
     modelPrefs.toggleFavorite(key)
     refreshPrefs((value) => value + 1)
   }
+  const copySavedModel = async () => {
+    if (!card.model) return
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard is not available')
+      await navigator.clipboard.writeText(card.model)
+      toast.success('Saved model ID copied')
+    } catch {
+      toast.error('Could not copy the saved model ID')
+    }
+  }
 
   const save = async () => {
     if (!api || !projectId) return
@@ -219,7 +234,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
       : undefined
     if (!model && !effortChanged) return
     setBusy(true)
-    setError('')
+    setSaveError('')
     try {
       if (model) {
         await api.setModel(projectId, card.id, model.provider, model.id)
@@ -231,7 +246,7 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
       if (model) modelPrefs.noteUsed(selected)
       onOpenChange(false)
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : 'The request failed')
+      setSaveError(caught instanceof Error ? caught.message : 'The request failed')
     } finally {
       setBusy(false)
     }
@@ -270,8 +285,22 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
         </DialogHeader>
         {missing && loaded && !loading && (
           <Alert>
-            <AlertDescription>
-              This card's model is no longer in the list: {card.model}
+            <AlertDescription className="space-y-2">
+              <p className="font-medium">Saved model unavailable</p>
+              <p>The saved model is not in the current list.</p>
+              <div className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 truncate rounded border bg-muted px-2 py-1 text-xs">
+                  {card.model}
+                </code>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button size="icon-xs" variant="outline" aria-label="Copy saved model ID" onClick={() => void copySavedModel()}>
+                      <Copy />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Copy saved model ID</TooltipContent>
+                </Tooltip>
+              </div>
             </AlertDescription>
           </Alert>
         )}
@@ -321,11 +350,23 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
         <p className="text-xs text-muted-foreground">
           {filtered.length} of {models.length} models
         </p>
-        <ScrollArea className="h-[28rem] rounded-lg border p-2">
+        <ScrollArea className="max-h-[28rem] rounded-lg border p-2">
           {loading ? (
             <p className="py-8 text-center text-sm text-muted-foreground">
-              Loading models…
+              Loading available models…
             </p>
+          ) : loadError ? (
+            <div className="space-y-2 py-6 text-center">
+              <p className="text-sm text-destructive">
+                Could not load available models
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {loadError}
+              </p>
+              <Button size="sm" variant="outline" onClick={() => void loadModels()}>
+                Retry
+              </Button>
+            </div>
           ) : (
             <div className="space-y-3">
               {favorites.length > 0 && (
@@ -378,17 +419,24 @@ export function ModelDialog({ card, open, onOpenChange }: Props) {
                 )
               })}
               {filtered.length === 0 && (
-                <p className="py-8 text-center text-sm text-muted-foreground">
-                  No models found
-                </p>
+                <div className="space-y-2 py-6 text-center text-sm text-muted-foreground">
+                  <p>
+                    {models.length === 0
+                      ? 'No models are available. Open Settings, then Provider sign-in, to add a provider or gateway.'
+                      : 'No models match these filters.'}
+                  </p>
+                  <Button size="sm" variant="outline" onClick={() => void loadModels()}>
+                    Retry
+                  </Button>
+                </div>
               )}
             </div>
           )}
         </ScrollArea>
-        {error && (
+        {saveError && (
           <Alert variant="destructive">
             <AlertDescription>
-              {error}
+              {saveError}
             </AlertDescription>
           </Alert>
         )}

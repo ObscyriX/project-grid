@@ -86,7 +86,7 @@ describe('toThreadMessages', () => {
   it('passes on what kind of row a notice or a failure is', () => {
     const messages = toThreadMessages([
       user('1', 'hi'),
-      notice('2', 'Pi is retrying in 4s (try 1 of 3): 429'),
+      notice('2', 'The engine is retrying in 4s (try 2 of 3): 429'),
       failure('3', '404 model not available'),
       notice('4', 'Run aborted', 'info'),
     ])
@@ -98,6 +98,12 @@ describe('toThreadMessages', () => {
     ])
     expect(text(messages[2])).toBe('404 model not available')
     expect(messages[0].metadata?.custom).toBeUndefined()
+  })
+
+  it('passes a notice text through unchanged', () => {
+    const noticeText = 'The engine is retrying in 4s (try 2 of 3): <message>'
+    const messages = toThreadMessages([notice('1', noticeText)])
+    expect(text(messages[0])).toBe(noticeText)
   })
 
   it('turns thinking items into reasoning parts inside the assistant message', () => {

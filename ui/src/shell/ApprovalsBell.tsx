@@ -11,9 +11,16 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 
 import type { ApprovalMode, PendingApproval } from '../api/types'
 import { useApp } from '../state/store'
+import { openQuestionCount } from '../state/questions'
+import { QuestionCard } from '../cards/QuestionCard'
 
 const POLL_MS = 4000
 
@@ -29,6 +36,7 @@ const MODES: { value: ApprovalMode; label: string }[] = [
  */
 export function ApprovalsBell() {
   const api = useApp((state) => state.api)
+  const questionView = useApp((state) => state.questions)
   const [open, setOpen] = useState(false)
   const [mode, setMode] = useState<ApprovalMode>('assisted')
   const [items, setItems] = useState<PendingApproval[]>([])
@@ -47,12 +55,15 @@ export function ApprovalsBell() {
   }, [api])
 
   useEffect(() => {
-    void refresh()
+    const initial = window.setTimeout(() => void refresh(), 0)
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void refresh()
     }, POLL_MS)
-    return () => clearInterval(timer)
+    return () => {
+      window.clearTimeout(initial)
+      clearInterval(timer)
+    }
   }, [refresh])
 
   const changeMode = async (next: ApprovalMode) => {
@@ -86,24 +97,29 @@ export function ApprovalsBell() {
 
   return (
     <>
-      <Button
-        size="sm"
-        variant="ghost"
-        className="relative gap-1.5"
-        aria-label="Approvals"
-        onClick={() => {
-          setOpen(true)
-          void refresh()
-        }}
-      >
-        <Bell className="size-4" />
-        <span className="hidden text-xs sm:inline">Approvals</span>
-        {items.length > 0 && (
-          <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-            {items.length}
-          </Badge>
-        )}
-      </Button>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="relative gap-1.5"
+            aria-label="Approvals"
+            onClick={() => {
+              setOpen(true)
+              void refresh()
+            }}
+          >
+            <Bell className="size-4" />
+            <span className="text-xs">Approvals</span>
+            {(items.length + openQuestionCount(questionView)) > 0 && (
+              <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+                {items.length + openQuestionCount(questionView)}
+              </Badge>
+            )}
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>Review pending approvals</TooltipContent>
+      </Tooltip>
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-w-xl">
@@ -113,7 +129,7 @@ export function ApprovalsBell() {
               Approvals
             </DialogTitle>
             <DialogDescription>
-              Global human-in-the-loop gate across all projects and cards.
+              Review approval requests across all projects and cards.
             </DialogDescription>
           </DialogHeader>
 
@@ -133,6 +149,13 @@ export function ApprovalsBell() {
           </div>
 
           <ScrollArea className="max-h-96">
+            {questionView.questions.length > 0 && (
+              <div className="mb-3 space-y-2 pr-2">
+                {questionView.questions.map((question) => (
+                  <QuestionCard key={question.id} question={question} compact />
+                ))}
+              </div>
+            )}
             {items.length === 0 ? (
               <p className="py-8 text-center text-xs text-muted-foreground">
                 No pending approvals right now.

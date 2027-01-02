@@ -2,6 +2,28 @@ use std::path::PathBuf;
 
 use aic_pi::{build_command, PiError, SessionSpec};
 
+/*
+Prompt launch contract fixed by these tests:
+
+#[derive(Debug, Clone)]
+pub struct SessionSpec {
+    pub pi_command: Vec<String>,
+    pub working_dir: PathBuf,
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub model: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub thinking: Option<String>,
+    pub system_prompt_file: Option<PathBuf>,
+    pub skill_dirs: Vec<PathBuf>,
+    pub env: Vec<(String, String)>,
+}
+pub fn build_command(spec: &SessionSpec) -> Result<LaunchCommand, PiError>;
+
+There is no `replace_system_prompt` field. A supplied prompt always becomes
+`--append-system-prompt <file>` and never `--system-prompt`.
+*/
+
 fn minimal() -> SessionSpec {
     SessionSpec {
         pi_command: vec!["pi".to_string()],
@@ -12,7 +34,6 @@ fn minimal() -> SessionSpec {
         tools: None,
         thinking: None,
         system_prompt_file: None,
-        replace_system_prompt: false,
         skill_dirs: Vec::new(),
         env: Vec::new(),
     }
@@ -34,13 +55,51 @@ fn thinking_adds_the_flag_and_no_thinking_leaves_it_out() {
 }
 
 #[test]
-fn replace_mode_uses_system_prompt_instead_of_append() {
+fn prompt_files_are_always_appended() {
     let mut spec = minimal();
     spec.system_prompt_file = Some(PathBuf::from("prompt.md"));
-    spec.replace_system_prompt = true;
     let cmd = build_command(&spec).unwrap();
-    assert!(cmd.args.ends_with(&["--system-prompt".to_string(), "prompt.md".to_string()]));
-    assert!(!cmd.args.contains(&"--append-system-prompt".to_string()));
+    assert!(cmd.args.ends_with(&[
+        "--append-system-prompt".to_string(),
+        "prompt.md".to_string()
+    ]));
+    assert!(!cmd.args.contains(&"--system-prompt".to_string()));
+}
+
+#[test]
+fn the_tool_free_user_chat_prompt_is_appended_too() {
+    let mut spec = minimal();
+    spec.tools = Some(Vec::new());
+    spec.system_prompt_file = Some(PathBuf::from("chat.system-prompt.md"));
+    let cmd = build_command(&spec).unwrap();
+
+    assert!(cmd.args.contains(&"--no-tools".to_string()));
+    assert!(cmd
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--append-system-prompt", "chat.system-prompt.md",]));
+    assert!(!cmd.args.contains(&"--system-prompt".to_string()));
+}
+
+#[test]
+fn tool_selection_distinguishes_defaults_none_and_allowlist() {
+    let defaults = build_command(&minimal()).unwrap();
+    assert!(!defaults.args.contains(&"--tools".to_string()));
+    assert!(!defaults.args.contains(&"--no-tools".to_string()));
+
+    let mut spec = minimal();
+    spec.tools = Some(Vec::new());
+    let none = build_command(&spec).unwrap();
+    assert!(none.args.contains(&"--no-tools".to_string()));
+    assert!(!none.args.contains(&"--tools".to_string()));
+
+    spec.tools = Some(vec!["read".into(), "bash".into()]);
+    let selected = build_command(&spec).unwrap();
+    assert!(selected
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--tools", "read,bash"]));
+    assert!(!selected.args.contains(&"--no-tools".to_string()));
 }
 
 fn is_invalid(spec: &SessionSpec) -> bool {

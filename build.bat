@@ -43,7 +43,7 @@ echo Rust was not found. Install it from https://rustup.rs and open a new comman
 exit /b 1
 
 :no_node
-echo Node.js was not found. Install it from https://nodejs.org and open a new command prompt.
+echo Node.js 22.19 or newer was not found. Install it from https://nodejs.org and open a new command prompt.
 exit /b 1
 
 :failed_ui

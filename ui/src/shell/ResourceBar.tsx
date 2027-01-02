@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Activity, ChevronDown, ChevronUp } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 
 import type { SystemResources } from '../api/types'
 import { useApp } from '../state/store'
@@ -44,8 +49,12 @@ export function ResourceBar() {
   const api = useApp((state) => state.api)
   const detail = useApp((state) => state.detail)
   const views = useApp((state) => state.views)
-  const [open, setOpen] = useState(true)
+  const connected = useApp((state) => state.connected)
+  const [open, setOpen] = useState(
+    () => !window.matchMedia('(max-width: 1024px)').matches,
+  )
   const [resources, setResources] = useState<SystemResources | null>(null)
+  const [stale, setStale] = useState(false)
 
   useEffect(() => {
     if (!api) return
@@ -53,9 +62,12 @@ export function ResourceBar() {
     const poll = async () => {
       try {
         const next = await api.systemResources()
-        if (!stopped) setResources(next)
+        if (!stopped) {
+          setResources(next)
+          setStale(false)
+        }
       } catch {
-        // The last reading stays on screen; the next poll tries again.
+        if (!stopped) setStale(true)
       }
     }
     void poll()
@@ -86,27 +98,42 @@ export function ResourceBar() {
 
   if (!open) {
     return (
-      <div className="flex h-6 shrink-0 items-center justify-end gap-2 border-t bg-muted/40 px-3 text-[11px] text-muted-foreground">
-        <Activity className="size-3" />
-        resources
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          className="size-5"
-          onClick={() => setOpen(true)}
-        >
-          <ChevronUp />
-          <span className="sr-only">Show resources</span>
-        </Button>
+      <div className="flex min-h-6 shrink-0 items-center gap-3 border-t bg-muted/40 px-3 py-0.5 text-[11px] text-muted-foreground">
+        <span className="inline-flex items-center gap-1.5">
+          <Activity className="size-3" />
+          {connected ? 'Connected' : 'Reconnecting'}
+        </span>
+        <span>{activeCards} active</span>
+        <span title="Total model cost this session">{formatCost(totalCost)}</span>
+        {stale && <span>Resources stale</span>}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="ml-auto size-5"
+              onClick={() => setOpen(true)}
+              aria-label="Show resource details"
+            >
+              <ChevronUp />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Show resource details</TooltipContent>
+        </Tooltip>
       </div>
     )
   }
 
   return (
-    <div className="flex h-7 shrink-0 items-center gap-4 border-t bg-muted/40 px-3 font-mono text-[11px] text-muted-foreground">
-      <span className="flex items-center gap-1.5" title="CPU use">
+    <div className="flex min-h-7 shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
+      <span className="flex items-center gap-1.5">
         <Activity className="size-3" />
-        {cpu}
+        {connected ? 'Connected' : 'Reconnecting'}
+      </span>
+      <span
+        title="CPU use"
+      >
+        CPU {cpu}
       </span>
       <span
         title={
@@ -126,22 +153,28 @@ export function ResourceBar() {
       >
         Disk {disk}
       </span>
-      <span title="Network down / up">
-        ↓ {down} ↑ {up}
+      <span title="Network received / sent">
+        Network ↓ {down} ↑ {up}
       </span>
-      <span className="ml-auto" title="Cards running or idle">
+      <span className="ml-auto max-[700px]:ml-0" title="Cards running or idle">
         {activeCards} active
       </span>
       <span title="Total model cost this session">{formatCost(totalCost)}</span>
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        className="size-5"
-        onClick={() => setOpen(false)}
-      >
-        <ChevronDown />
-        <span className="sr-only">Hide resources</span>
-      </Button>
+      {stale && <span className="font-medium">Resources stale</span>}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            className="size-5"
+            onClick={() => setOpen(false)}
+            aria-label="Hide resource details"
+          >
+            <ChevronDown />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>Hide resource details</TooltipContent>
+      </Tooltip>
     </div>
   )
 }

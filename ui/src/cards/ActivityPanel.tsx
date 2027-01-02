@@ -1,5 +1,6 @@
+/* oxlint-disable react/only-export-components -- Card.tsx shares the tool summary helper. */
 import { useState } from 'react'
-import { ChevronDown, Copy, Loader2, Square, Wrench } from 'lucide-react'
+import { ChevronDown, Copy, Loader2, Wrench } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -18,10 +19,10 @@ function lineClass(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) {
     return 'text-primary font-medium'
   }
-  if (line.startsWith('+') && !line.startsWith('+++')) return 'text-emerald-400'
-  if (line.startsWith('-') && !line.startsWith('---')) return 'text-rose-400'
-  if (/\b(FAILED|ERROR|error:|panic|panicked)\b/.test(line)) return 'text-rose-400'
-  if (/\.\.\. ok$|\bPASS\b|\bpassed\b/.test(line)) return 'text-emerald-400'
+  if (line.startsWith('+') && !line.startsWith('+++')) return 'text-chart-2'
+  if (line.startsWith('-') && !line.startsWith('---')) return 'text-destructive'
+  if (/\b(FAILED|ERROR|error:|panic|panicked)\b/.test(line)) return 'text-destructive'
+  if (/\.\.\. ok$|\bPASS\b|\bpassed\b/.test(line)) return 'text-chart-2'
   return ''
 }
 
@@ -92,7 +93,7 @@ async function copyText(text: string, label: string): Promise<void> {
   }
 }
 
-function ToolRow({ tool, onAbort }: { tool: ToolItem; onAbort: () => void }) {
+function ToolRow({ tool }: { tool: ToolItem }) {
   const [open, setOpen] = useState(false)
   const summary = toolSummary(tool.args)
   const call = fullCall(tool.args)
@@ -170,24 +171,12 @@ function ToolRow({ tool, onAbort }: { tool: ToolItem; onAbort: () => void }) {
             </div>
           </div>
         )}
-        {tool.status === 'running' && (
-          <Button
-            size="xs"
-            variant="outline"
-            onClick={() => void onAbort()}
-          >
-            <Square />
-            Stop
-          </Button>
-        )}
       </CollapsibleContent>
     </Collapsible>
   )
 }
 
 export function ActivityPanel({ cardId }: { cardId: string }) {
-  const api = useApp((state) => state.api)
-  const projectId = useApp((state) => state.detail?.project.id)
   const view = useApp((state) => state.views[cardId])
   // Closed by default; the detailed list is only mounted after it is opened once.
   const [open, setOpen] = useState(false)
@@ -198,18 +187,6 @@ export function ActivityPanel({ cardId }: { cardId: string }) {
   if (tools.length === 0) return null
 
   const runningTools = tools.filter((tool) => tool.status === 'running')
-
-  const abort = async () => {
-    if (!api || !projectId) return
-    try {
-      await api.abortCard(projectId, cardId)
-      await useApp.getState().refreshDetail()
-    } catch (caught) {
-      toast.error(
-        caught instanceof Error ? caught.message : 'Could not stop the run',
-      )
-    }
-  }
 
   return (
     <Card size="sm">
@@ -243,7 +220,7 @@ export function ActivityPanel({ cardId }: { cardId: string }) {
           {loaded && (
             <CardContent className="space-y-2">
               {tools.map((tool) => (
-                <ToolRow key={tool.id} tool={tool} onAbort={() => void abort()} />
+                <ToolRow key={tool.id} tool={tool} />
               ))}
             </CardContent>
           )}
@@ -254,27 +231,23 @@ export function ActivityPanel({ cardId }: { cardId: string }) {
           {runningTools.map((tool) => {
             const summary = toolSummary(tool.args)
             return (
-              <div
-                key={tool.id}
-                className="flex items-center gap-2 rounded-md border px-2 py-1.5"
-              >
-                <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
-                <span className="min-w-0 flex-1 truncate font-mono text-xs">
-                  <span>{tool.name}</span>
-                  {summary && (
-                    <span className="text-muted-foreground">
-                      : {summary}
-                    </span>
-                  )}
-                </span>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => void abort()}
-                >
-                  <Square />
-                  Stop
-                </Button>
+              <div key={tool.id} className="space-y-1 rounded-md border px-2 py-1.5">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs">
+                    <span>{tool.name}</span>
+                    {summary && (
+                      <span className="text-muted-foreground">
+                        : {summary}
+                      </span>
+                    )}
+                  </span>
+                </div>
+                {tool.output && (
+                  <div className="line-clamp-3 max-h-16 overflow-hidden font-mono text-xs text-muted-foreground">
+                    {tool.output}
+                  </div>
+                )}
               </div>
             )
           })}

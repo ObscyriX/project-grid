@@ -496,7 +496,7 @@ fn play_basic(
             }
         }
     } else {
-        for delta in ["Hello ", "from fake Pi"] {
+        for delta in ["Hello ", "from fake engine"] {
             result = emit_record(
                 out,
                 receiver,
@@ -524,7 +524,7 @@ fn play_basic(
     } else if slow {
         "x".repeat(50)
     } else {
-        "Hello from fake Pi".to_string()
+        "Hello from fake engine".to_string()
     };
     let assistant = text_assistant(&final_text);
 
@@ -839,7 +839,7 @@ fn play_wait(
         }
     }
 
-    let final_text = "Hello from fake Pi";
+    let final_text = "Hello from fake engine";
     let assistant = text_assistant(final_text);
     let records = [
         json!({
@@ -866,7 +866,7 @@ fn play_wait(
             "assistantMessageEvent": {
                 "type": "text_delta",
                 "contentIndex": 0,
-                "delta": "from fake Pi"
+                "delta": "from fake engine"
             }
         }),
         json!({
@@ -1053,7 +1053,7 @@ fn play_crash(out: &mut impl Write, prompt: &str) {
             std::process::exit(3);
         }
     }
-    eprintln!("fake-pi: simulated crash");
+    eprintln!("fake-engine: simulated crash");
     std::process::exit(3);
 }
 
@@ -1065,11 +1065,11 @@ fn validate_mode(args: &[String]) -> bool {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--version") {
-        println!("fake-pi {}", env!("CARGO_PKG_VERSION"));
+        println!("fake-engine {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if !validate_mode(&args) {
-        eprintln!("fake-pi: --mode rpc is required");
+        eprintln!("fake-engine: --mode rpc is required");
         std::process::exit(2);
     }
 
@@ -1095,7 +1095,7 @@ fn main() {
             | "wait"
             | "silent"
     ) {
-        eprintln!("fake-pi: unknown scenario: {scenario}");
+        eprintln!("fake-engine: unknown scenario: {scenario}");
         std::process::exit(2);
     }
 

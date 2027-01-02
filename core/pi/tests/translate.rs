@@ -12,6 +12,16 @@ fn usage(input: u64, output: u64, cost: f64) -> Value {
            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": cost}})
 }
 
+fn has_standalone_pi(text: &str) -> bool {
+    text.split(|character: char| !character.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("pi"))
+}
+
+fn assert_neutral_engine_notice(text: &str) {
+    assert!(text.to_ascii_lowercase().contains("engine"), "{text:?}");
+    assert!(!has_standalone_pi(text), "{text:?}");
+}
+
 #[test]
 fn run_start_and_settle() {
     let mut t = Translator::new();
@@ -128,12 +138,20 @@ fn retries_compaction_and_extension_errors_become_notices() {
         [AgentEvent::Notice { text }] => text.clone(),
         other => panic!("expected one notice, got {other:?}"),
     };
-    assert!(notice(one(&mut t, json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3,
-        "delayMs": 2000, "errorMessage": "529 overloaded"}))).contains("529 overloaded"));
-    assert!(notice(one(&mut t, json!({"type": "auto_retry_end", "success": false,
-        "finalError": "gave up"}))).contains("gave up"));
-    assert!(!notice(one(&mut t, json!({"type": "compaction_start", "reason": "threshold"}))).is_empty());
-    assert!(notice(one(&mut t, json!({"type": "extension_error", "error": "boom"}))).contains("boom"));
+    let retry = notice(one(&mut t, json!({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3,
+        "delayMs": 2000, "errorMessage": "529 overloaded"})));
+    assert!(retry.contains("529 overloaded"));
+    assert_neutral_engine_notice(&retry);
+    let failed = notice(one(&mut t, json!({"type": "auto_retry_end", "success": false,
+        "finalError": "gave up"})));
+    assert!(failed.contains("gave up"));
+    assert_neutral_engine_notice(&failed);
+    let compacting = notice(one(&mut t, json!({"type": "compaction_start", "reason": "threshold"})));
+    assert!(compacting.contains("threshold"));
+    assert_neutral_engine_notice(&compacting);
+    let extension = notice(one(&mut t, json!({"type": "extension_error", "error": "boom"})));
+    assert!(extension.contains("boom"));
+    assert_neutral_engine_notice(&extension);
     assert!(one(&mut t, json!({"type": "auto_retry_end", "success": true, "attempt": 2})).is_empty());
 }
 
@@ -141,7 +159,10 @@ fn retries_compaction_and_extension_errors_become_notices() {
 fn bad_records_and_exit() {
     let mut t = Translator::new();
     match t.translate(&EventKind::BadRecord("not json".into())).as_slice() {
-        [AgentEvent::Notice { text }] => assert!(text.contains("not json")),
+        [AgentEvent::Notice { text }] => {
+            assert!(text.contains("not json"));
+            assert_neutral_engine_notice(text);
+        }
         other => panic!("expected one notice, got {other:?}"),
     }
     assert_eq!(
@@ -224,12 +245,12 @@ fn a_retry_notice_says_how_long_and_which_try() {
         [AgentEvent::Notice { text }] => text.clone(),
         other => panic!("expected one notice, got {other:?}"),
     };
-    assert_eq!(text, "Pi is retrying in 4s (try 2 of 3): 429 slow down");
+    assert_eq!(text, "The engine is retrying in 4s (try 2 of 3): 429 slow down");
     let plain = one(&mut t, json!({"type": "auto_retry_start", "errorMessage": "429 slow down"}));
-    assert_eq!(plain, [AgentEvent::Notice { text: "Pi is retrying: 429 slow down".into() }]);
+    assert_eq!(plain, [AgentEvent::Notice { text: "The engine is retrying: 429 slow down".into() }]);
     let half = match one(&mut t, json!({"type": "auto_retry_start", "delayMs": 1500, "errorMessage": "x"})).as_slice() {
         [AgentEvent::Notice { text }] => text.clone(),
         other => panic!("expected one notice, got {other:?}"),
     };
-    assert!(half.contains('x') && half.starts_with("Pi is retrying"), "got {half}");
+    assert!(half.contains('x') && half.starts_with("The engine is retrying"), "got {half}");
 }

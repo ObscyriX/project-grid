@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aic_agent::{Agent, AgentError, AgentEvent, AgentSpec, AgentTap, Engine, ModelInfo, TapKind};
+use aic_agent::{
+    Agent, AgentError, AgentEvent, AgentSpec, AgentTap, Engine, EngineLaunch, EngineLaunchResolver,
+    ModelInfo, TapKind,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -13,6 +16,17 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Pi as an engine behind the tool's agent interface.
 pub struct PiEngine;
+
+impl EngineLaunchResolver for PiEngine {
+    fn resolve_launch(
+        &self,
+        root: &Path,
+        is_local: bool,
+        configured_command: Option<&[String]>,
+    ) -> Result<EngineLaunch, AgentError> {
+        crate::install::path_resolution(root, is_local, configured_command)
+    }
+}
 
 #[async_trait]
 impl Engine for PiEngine {
@@ -33,11 +47,12 @@ impl Engine for PiEngine {
             tools,
             thinking,
             system_prompt_file,
-            replace_system_prompt,
             skill_dirs,
             env,
             wrapper,
             tap,
+            process_owner,
+            process_lifecycle,
         } = spec;
 
         let session_spec = SessionSpec {
@@ -49,11 +64,11 @@ impl Engine for PiEngine {
             tools,
             thinking,
             system_prompt_file,
-            replace_system_prompt,
             skill_dirs,
             env,
         };
         let mut command = build_command(&session_spec).map_err(|error| map_error(error))?;
+        let remote = wrapper.is_some();
         if let Some(wrapper) = wrapper {
             let (program, args) = wrapper
                 .wrap(
@@ -86,7 +101,15 @@ impl Engine for PiEngine {
             tap.record(TapKind::Launch, &launch.to_string());
         }
 
-        let (session, mut session_events) = PiSession::start(command).await.map_err(map_error)?;
+        let (process_owner, process_lifecycle) = if remote {
+            (None, None)
+        } else {
+            (process_owner, process_lifecycle)
+        };
+        let (session, mut session_events) =
+            PiSession::start(command, process_owner, process_lifecycle)
+                .await
+                .map_err(map_error)?;
         let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
         let forwarding_tap = tap.clone();
         tokio::spawn(async move {
@@ -100,6 +123,7 @@ impl Engine for PiEngine {
                         crate::EventKind::BadRecord(text) => {
                             tap.record(TapKind::FromEngine, text);
                         }
+                        crate::EventKind::ProcessTrackingFailed { .. } => {}
                         crate::EventKind::Exited { code, stderr_tail } => {
                             let exit = json!({"code": code, "stderr": stderr_tail});
                             tap.record(TapKind::Exit, &exit.to_string());
@@ -152,11 +176,13 @@ impl Agent for PiAgent {
         let data = self
             .send_value(json!({"type": "get_available_models"}))
             .await?
-            .ok_or_else(|| AgentError::Other("Pi returned no model list".to_string()))?;
+            .ok_or_else(|| AgentError::Other("The engine returned no model list".to_string()))?;
         let models = data
             .get("models")
             .and_then(Value::as_array)
-            .ok_or_else(|| AgentError::Other("Pi returned an invalid model list".to_string()))?;
+            .ok_or_else(|| {
+                AgentError::Other("The engine returned an invalid model list".to_string())
+            })?;
 
         Ok(models
             .iter()

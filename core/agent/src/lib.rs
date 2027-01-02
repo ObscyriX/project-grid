@@ -1,7 +1,13 @@
 //! The tool's own agent interface. Nothing here knows about any engine.
 //! An engine (Pi today) implements `Engine` and `Agent` in its own package.
 
-use std::path::PathBuf;
+mod process;
+pub use process::{
+    AgentProcessIdentity, AgentProcessLifecycle, AgentProcessOwner, EngineProcess, PreparedProcess,
+    ProcessAttachment,
+};
+
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,12 +25,12 @@ pub struct AgentSpec {
     pub session_id: String,
     pub session_dir: PathBuf,
     pub model: Option<String>,
+    /// No value uses the engine defaults. An empty list disables tools; a non-empty list
+    /// is an allowlist.
     pub tools: Option<Vec<String>>,
     /// The engine's reasoning effort, when the card has one.
     pub thinking: Option<String>,
     pub system_prompt_file: Option<PathBuf>,
-    /// When true the prompt file replaces the engine's built-in prompt instead of adding to it.
-    pub replace_system_prompt: bool,
     pub skill_dirs: Vec<PathBuf>,
     pub env: Vec<(String, String)>,
     /// Set when the card runs on another device. The engine builds its command as usual, then
@@ -33,6 +39,8 @@ pub struct AgentSpec {
     /// Set in debug mode. The engine shows it the command it starts and every record that
     /// passes between the tool and the engine.
     pub tap: Option<Arc<dyn AgentTap>>,
+    pub process_owner: Option<AgentProcessOwner>,
+    pub process_lifecycle: Option<Arc<dyn AgentProcessLifecycle>>,
 }
 
 /// What an `AgentTap` is being shown.
@@ -72,24 +80,60 @@ pub trait CommandWrapper: Send + Sync + std::fmt::Debug {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     RunStarted,
-    UserMessage { text: String },
-    TextDelta { text: String },
-    ThinkingDelta { text: String },
+    UserMessage {
+        text: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
     /// A finished assistant reply. `text` is the whole reply.
-    AssistantMessage { text: String },
-    ToolStarted { call_id: String, name: String, args: Value },
-    ToolOutput { call_id: String, text: String },
-    ToolFinished { call_id: String, is_error: bool, text: String, duration_ms: Option<u64> },
+    AssistantMessage {
+        text: String,
+    },
+    ToolStarted {
+        call_id: String,
+        name: String,
+        args: Value,
+    },
+    ToolOutput {
+        call_id: String,
+        text: String,
+    },
+    ToolFinished {
+        call_id: String,
+        is_error: bool,
+        text: String,
+        duration_ms: Option<u64>,
+    },
     /// Tokens and cost of one finished assistant reply. Add these up for a session total.
-    Usage { input_tokens: u64, output_tokens: u64, cost: f64 },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cost: f64,
+    },
     /// The model call of this run failed. `text` is what the provider said, word for word.
     /// The agent itself is fine: the run still settles, and the next message starts a new one.
-    ModelError { text: String },
+    ModelError {
+        text: String,
+    },
     /// The agent will do nothing more until it is sent another message.
-    RunSettled { aborted: bool },
-    Notice { text: String },
+    RunSettled {
+        aborted: bool,
+    },
+    Notice {
+        text: String,
+    },
+    ProcessTrackingFailed {
+        text: String,
+    },
     /// The engine process ended. Always the last event.
-    Exited { code: Option<i32>, detail: String },
+    Exited {
+        code: Option<i32>,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,8 +155,94 @@ pub enum AgentError {
     Timeout,
     #[error("the agent session has ended")]
     Ended,
+    #[error("invalid provider request: {0}")]
+    ProviderInvalid(String),
+    #[error("provider not found: {0}")]
+    ProviderNotFound(String),
+    #[error("provider administration unavailable: {0}")]
+    ProviderUnavailable(String),
+    #[error("gateway refused the credential: {0}")]
+    ProviderRefused(String),
+    #[error("provider storage failed: {0}")]
+    ProviderStorage(String),
     #[error("{0}")]
     Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatus {
+    pub ok: bool,
+    pub version: Option<String>,
+    pub minimum: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub state: String,
+    pub required_version: String,
+    pub installed_version: Option<String>,
+    pub node: NodeStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineInstallResult {
+    pub status: EngineStatus,
+}
+
+#[async_trait]
+pub trait EngineAdministration: Send + Sync {
+    async fn status(&self) -> Result<EngineStatus, AgentError>;
+    async fn install(&self) -> Result<EngineInstallResult, AgentError>;
+    async fn remove(&self) -> Result<(), AgentError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub signed_in: bool,
+    pub address: Option<String>,
+    pub model_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewaySpec {
+    pub name: String,
+    pub address: String,
+    pub token: String,
+}
+
+#[async_trait]
+pub trait ProviderAdministration: Send + Sync {
+    async fn list(&self) -> Result<Vec<ProviderStatus>, AgentError>;
+    async fn save_token(&self, id: &str, token: &str) -> Result<ProviderStatus, AgentError>;
+    async fn remove_token(&self, id: &str) -> Result<(), AgentError>;
+    async fn create_gateway(&self, spec: GatewaySpec) -> Result<ProviderStatus, AgentError>;
+    async fn update_gateway(
+        &self,
+        id: &str,
+        spec: GatewaySpec,
+    ) -> Result<ProviderStatus, AgentError>;
+    async fn refresh_gateway(&self, id: &str) -> Result<ProviderStatus, AgentError>;
+    async fn remove_gateway(&self, id: &str) -> Result<(), AgentError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineLaunch {
+    pub command: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+pub trait EngineLaunchResolver: Send + Sync {
+    fn resolve_launch(
+        &self,
+        root: &Path,
+        is_local: bool,
+        configured_command: Option<&[String]>,
+    ) -> Result<EngineLaunch, AgentError>;
 }
 
 /// One running agent session.

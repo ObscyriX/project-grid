@@ -1,11 +1,56 @@
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+use aic_agent::{
+    AgentProcessIdentity, AgentProcessLifecycle, AgentProcessOwner, EngineProcess, PreparedProcess,
+    ProcessAttachment,
+};
 use aic_pi::{
     build_command, EventKind, LaunchCommand, PiError, PiSession, SessionEvent, SessionSpec,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
+
+/*
+Prompt session contract fixed by these tests:
+
+#[derive(Debug, Clone)]
+pub struct SessionSpec {
+    pub pi_command: Vec<String>,
+    pub working_dir: PathBuf,
+    pub session_id: String,
+    pub session_dir: PathBuf,
+    pub model: Option<String>,
+    pub tools: Option<Vec<String>>,
+    pub thinking: Option<String>,
+    pub system_prompt_file: Option<PathBuf>,
+    pub skill_dirs: Vec<PathBuf>,
+    pub env: Vec<(String, String)>,
+}
+
+`build_command` emits `--append-system-prompt` for `system_prompt_file`.
+`PiSession` receives the resulting `LaunchCommand`; no session-level replacement
+flag exists.
+
+Running session contract:
+
+pub async fn PiSession::start(
+    cmd: LaunchCommand,
+    process_owner: Option<AgentProcessOwner>,
+    process_lifecycle: Option<Arc<dyn AgentProcessLifecycle>>,
+) -> Result<(PiSession, UnboundedReceiver<SessionEvent>), PiError>;
+
+pub enum EventKind {
+    ...,
+    ProcessTrackingFailed { text: String },
+}
+
+Normal exit calls `engine_ended` once. After grace, stop calls
+`force_stop_tree`; the test lifecycle terminates only the child it attached.
+*/
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -27,6 +72,86 @@ const BASIC_TYPES: [&str; 13] = [
 
 type Events = UnboundedReceiver<SessionEvent>;
 
+#[derive(Debug, Default)]
+struct RecordingLifecycle {
+    prepared: AtomicUsize,
+    attached: AtomicUsize,
+    ended: AtomicUsize,
+    forced: AtomicUsize,
+    fail_attach: bool,
+}
+
+#[async_trait::async_trait]
+impl AgentProcessLifecycle for RecordingLifecycle {
+    fn prepare(&self, _command: &mut tokio::process::Command) -> PreparedProcess {
+        self.prepared.fetch_add(1, Ordering::SeqCst);
+        PreparedProcess(Box::new(()))
+    }
+
+    fn attach(
+        &self,
+        child: &tokio::process::Child,
+        _prepared: PreparedProcess,
+        owner: AgentProcessOwner,
+    ) -> ProcessAttachment {
+        self.attached.fetch_add(1, Ordering::SeqCst);
+        let engine = EngineProcess {
+            identity: AgentProcessIdentity {
+                pid: child.id().expect("child has a pid"),
+                started_ms: 1,
+            },
+            owner,
+            tracking: !self.fail_attach,
+        };
+        ProcessAttachment {
+            engine,
+            tracking_error: self
+                .fail_attach
+                .then(|| "stand-in tracking attach failed".to_string()),
+        }
+    }
+
+    fn engine_ended(&self, _engine: &EngineProcess) {
+        self.ended.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn force_stop_tree(&self, engine: &EngineProcess) -> Result<(), String> {
+        self.forced.fetch_add(1, Ordering::SeqCst);
+        kill_test_pid(engine.identity.pid)
+    }
+}
+
+fn kill_test_pid(pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .status();
+    #[cfg(unix)]
+    let result = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    result
+        .map_err(|error| error.to_string())
+        .and_then(|status| {
+            status
+                .success()
+                .then_some(())
+                .ok_or_else(|| format!("kill exited with {status}"))
+        })
+}
+
+fn process_owner() -> AgentProcessOwner {
+    AgentProcessOwner {
+        project_id: "project-a".into(),
+        card_id: "card-a".into(),
+    }
+}
+
+fn has_standalone_pi(text: &str) -> bool {
+    text.split(|character: char| !character.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("pi"))
+}
+
 fn fake(scenario: &str) -> LaunchCommand {
     let dir = std::env::temp_dir();
     let spec = SessionSpec {
@@ -38,7 +163,6 @@ fn fake(scenario: &str) -> LaunchCommand {
         tools: None,
         thinking: None,
         system_prompt_file: None,
-        replace_system_prompt: false,
         skill_dirs: Vec::new(),
         env: vec![("FAKE_PI_SCENARIO".to_string(), scenario.to_string())],
     };
@@ -46,7 +170,7 @@ fn fake(scenario: &str) -> LaunchCommand {
 }
 
 async fn start(scenario: &str) -> (PiSession, Events) {
-    PiSession::start(fake(scenario))
+    PiSession::start(fake(scenario), None, None)
         .await
         .expect("fake-pi should start")
 }
@@ -194,6 +318,76 @@ async fn unanswered_command_times_out_and_stop_kills_a_stuck_process() {
 }
 
 #[tokio::test]
+async fn process_lifecycle_prepares_attaches_and_notices_an_orderly_end() {
+    let lifecycle = Arc::new(RecordingLifecycle::default());
+    let (session, mut events) = PiSession::start(
+        fake("basic"),
+        Some(process_owner()),
+        Some(lifecycle.clone()),
+    )
+    .await
+    .expect("fake-pi should start");
+
+    session.prompt("Hi").await.expect("prompt accepted");
+    until_settled(&mut events).await;
+    assert_eq!(session.stop(WAIT).await, Ok(Some(0)));
+    assert_eq!(lifecycle.prepared.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.attached.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.forced.load(Ordering::SeqCst), 0);
+    assert_eq!(lifecycle.ended.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn attach_failure_reports_tracking_failed_but_the_session_stays_usable() {
+    let lifecycle = Arc::new(RecordingLifecycle {
+        fail_attach: true,
+        ..RecordingLifecycle::default()
+    });
+    let (session, mut events) =
+        PiSession::start(fake("basic"), Some(process_owner()), Some(lifecycle))
+            .await
+            .expect("attach failure does not fail start");
+
+    let first = next(&mut events).await;
+    assert!(
+        matches!(first.kind, EventKind::ProcessTrackingFailed { ref text } if text.contains("tracking"))
+    );
+    session
+        .prompt("still works")
+        .await
+        .expect("prompt accepted");
+    let run = until_settled(&mut events).await;
+    assert!(run
+        .iter()
+        .any(|event| pi_type(event) == Some("agent_settled")));
+    session.stop(WAIT).await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_after_grace_uses_the_lifecycle_whole_tree_stop() {
+    let lifecycle = Arc::new(RecordingLifecycle::default());
+    let (session, mut events) = PiSession::start(
+        fake("silent"),
+        Some(process_owner()),
+        Some(lifecycle.clone()),
+    )
+    .await
+    .expect("fake-pi should start");
+
+    assert_eq!(
+        session.stop(Duration::from_millis(100)).await,
+        Ok(None),
+        "forced stop reports no exit code"
+    );
+    assert_eq!(lifecycle.forced.load(Ordering::SeqCst), 1);
+    assert_eq!(lifecycle.ended.load(Ordering::SeqCst), 1);
+    assert!(until(&mut events, is_exit)
+        .await
+        .last()
+        .is_some_and(is_exit));
+}
+
+#[tokio::test]
 async fn abort_ends_a_slow_run() {
     let (session, mut events) = start("slow").await;
     session.prompt("Hi").await.unwrap();
@@ -271,7 +465,9 @@ async fn crash_ends_waiting_commands_and_reports_the_exit() {
     match &run.last().unwrap().kind {
         EventKind::Exited { code, stderr_tail } => {
             assert_eq!(*code, Some(3));
-            assert!(stderr_tail.contains("fake-pi: simulated crash"));
+            assert!(stderr_tail.contains("simulated crash"));
+            assert!(stderr_tail.to_ascii_lowercase().contains("engine"));
+            assert!(!has_standalone_pi(stderr_tail));
         }
         other => panic!("expected Exited, got {other:?}"),
     }
@@ -306,7 +502,7 @@ async fn a_program_that_does_not_exist_gives_start_failed() {
         env: Vec::new(),
     };
     assert!(matches!(
-        PiSession::start(cmd).await,
+        PiSession::start(cmd, None, None).await,
         Err(PiError::StartFailed(_))
     ));
 }

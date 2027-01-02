@@ -22,6 +22,10 @@ pub struct PendingApproval {
     pub risk: ApprovalRisk,
     pub preview: Option<String>,
     pub created_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_no: Option<u64>,
 }
 
 struct WaitingApproval {
@@ -76,8 +80,11 @@ impl ApprovalGate {
     /// Lists all pending approvals in creation order.
     pub fn list_pending(&self) -> Vec<PendingApproval> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let mut items: Vec<PendingApproval> =
-            state.pending.values().map(|entry| entry.info.clone()).collect();
+        let mut items: Vec<PendingApproval> = state
+            .pending
+            .values()
+            .map(|entry| entry.info.clone())
+            .collect();
         items.sort_by_key(|item| item.id);
         items
     }
@@ -111,6 +118,8 @@ impl ApprovalGate {
                         risk: req.risk,
                         preview: req.preview,
                         created_ms: now_ms(),
+                        task_id: None,
+                        attempt_no: None,
                     },
                     sender: tx,
                 },
@@ -140,6 +149,52 @@ impl ApprovalGate {
                     risk: req.risk,
                     preview: req.preview,
                     created_ms: now_ms(),
+                    task_id: None,
+                    attempt_no: None,
+                },
+                sender: tx,
+            },
+        );
+        (id, rx)
+    }
+
+    /// Queues a runner request and binds it to one immutable task attempt.
+    pub fn enqueue_runner(
+        &self,
+        req: ApprovalRequest,
+        task_id: String,
+        attempt_no: u64,
+    ) -> (u64, oneshot::Receiver<ApprovalDecision>) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let auto_allow = match state.mode {
+            ApprovalMode::Auto => true,
+            ApprovalMode::Assisted => {
+                req.risk == ApprovalRisk::Low || state.allowed_patterns.contains(&req.pattern)
+            }
+            ApprovalMode::Manual => state.allowed_patterns.contains(&req.pattern),
+        };
+        if auto_allow {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(ApprovalDecision::Allow);
+            return (0, rx);
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.saturating_add(1);
+        let (tx, rx) = oneshot::channel();
+        state.pending.insert(
+            id,
+            WaitingApproval {
+                info: PendingApproval {
+                    id,
+                    project: req.project,
+                    card: req.card,
+                    action: req.action,
+                    pattern: req.pattern,
+                    risk: req.risk,
+                    preview: req.preview,
+                    created_ms: now_ms(),
+                    task_id: Some(task_id),
+                    attempt_no: Some(attempt_no),
                 },
                 sender: tx,
             },

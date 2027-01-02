@@ -20,11 +20,25 @@ const jsonArgs = (args: unknown): { [key: string]: JsonValue } => {
 
 export interface ConvertOptions {
   showThinking?: boolean
+  taskId?: string | null
+}
+
+export function filterChatItemsByTaskId(
+  items: ChatItem[],
+  taskId: string | null,
+): ChatItem[] {
+  return items.filter((item) => {
+    const itemTaskId = (item as ChatItem & { task_id?: string | null }).task_id
+    return taskId === null
+      ? itemTaskId == null
+      : itemTaskId === taskId
+  })
 }
 
 /** Turns a card's chat items into the messages the assistant-ui thread draws. Pure. */
 export function toThreadMessages(items: ChatItem[], options?: ConvertOptions): ThreadMessageLike[] {
   const showThinking = options?.showThinking ?? true
+  const filtered = filterChatItemsByTaskId(items, options?.taskId ?? null)
   const messages: ThreadMessageLike[] = []
   let assistant: Extract<ChatItem, { kind: 'thinking' | 'assistant' | 'tool' }>[] = []
 
@@ -70,7 +84,7 @@ export function toThreadMessages(items: ChatItem[], options?: ConvertOptions): T
     assistant = []
   }
 
-  for (const item of items) {
+  for (const item of filtered) {
     if (item.kind === 'thinking' || item.kind === 'assistant' || item.kind === 'tool') {
       assistant.push(item)
       continue

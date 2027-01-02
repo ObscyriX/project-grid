@@ -15,7 +15,23 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `GET /api/server` | `{"lan": bool, "port": n, "local_url": "...", "lan_urls": ["..."]}`: whether other devices on the network can reach the server, and the addresses to open. The addresses do not carry the token. |
 | `PUT /api/server` | Body `{"lan": bool}`. Switches network access on or off at once and remembers it for the next start. Returns the same shape as `GET`. |
 | `GET /api/limits/recommended` | `{"max_cards", "max_running"}` for this device |
-| `GET /api/system/resources` | Cross-platform (Windows & Linux) snapshot of this machine: `{"cpu_percent", "ram_used_bytes", "ram_total_bytes", "disk_used_bytes", "disk_total_bytes", "net_rx_bytes_per_sec", "net_tx_bytes_per_sec"}`. Uses a persistent `System` + `Networks` sampler on server state so CPU % reflects real delta usage rather than a single cold sample (100%). |
+| `GET /api/system/resources` | Machine totals on Windows and Linux: `{"cpu_percent", "ram_used_bytes", "ram_total_bytes", "disk_used_bytes", "disk_total_bytes", "net_rx_bytes_per_sec", "net_tx_bytes_per_sec"}`. It uses persistent `System` + `Networks` samplers; it is separate from Running's per-process aggregation. |
+| `GET /api/running[?metrics=true]` | Machine-wide `RunningSnapshot` for Shells, Background, Engines and the last 100 finished commands. The default poll is structural; `metrics=true` refreshes per-process CPU and memory only for the open page. Exact shape and bounds are in [running-view](./running-view.md), step 3. |
+| `POST /api/running/processes/{id}/stop` | No body. Rescans one Grid-tracked Background root and its tracked descendants, then stops every still-matching process. Exited members and reused PIDs are skipped. Returns 204; an unknown ID returns 404; inability to end a matching process returns 500 with the remaining count. A raw PID is never accepted. |
+| `GET /api/engine` | `{"state":"missing\|installing\|ready\|outdated\|failed","required_version":"...","installed_version":"...|null","node":{"ok":bool,"version":"...|null","minimum":"22.19.0","error":"...|null"},"error":"...|null"}`. No install is started. See [engine-install](./engine-install.md). |
+| `POST /api/engine/install` | No body. Starts one explicit portable-engine install and returns the same status with 202. 409 while an install or removal is already running. |
+| `DELETE /api/engine` | No body. Removes the portable runtime but keeps its isolated agent folder and saved provider sign-ins. 204. 409 while an install is running or any local card's agent is running. |
+| `GET /api/providers` | `[{"kind":"builtin\|gateway","id":"opaque id","name":"display name","address":"http(s)://..."|null,"signed_in":bool,"model_count":n|null}, ...]`. No token or credential detail is returned. See [provider-login](./provider-login.md). |
+| `GET /api/prompts` | The global prompt catalog. See [prompts](./prompts.md), step 6. |
+| `PUT /api/prompts/{key}`, `DELETE /api/prompts/{key}` | Save or reset one global editable section. |
+| `GET /api/projects/{p}/prompts` | The prompt catalog resolved for project `p`. |
+| `PUT /api/projects/{p}/prompts/{key}`, `DELETE /api/projects/{p}/prompts/{key}` | Save or reset one project editable section. |
+| `PUT /api/providers/{id}/credential` | Body `{"token":"..."}`. Saves or replaces that provider's token. Returns `{"id","name","signed_in":true}`. 400 for an empty token, 404 for an unknown provider and 409 when the portable engine is not installed. |
+| `DELETE /api/providers/{id}/credential` | No body. Removes one provider token and returns 204. 404 for an unknown provider. A missing credential is already removed. |
+| `POST /api/providers/gateways` | Body `{"name":"display name","address":"http(s)://host/v1","token":"..."}`. Fetches one model list, creates one gateway and returns `201 {"kind":"gateway","id":"opaque id","name","address","signed_in":true,"model_count":n}`. |
+| `PUT /api/providers/gateways/{id}` | Body `{"name":"display name","address":"http(s)://host/v1","token":"..."}`. Edits the name/address/credential, refetches models and returns the same gateway shape. 404 for an unknown gateway. |
+| `POST /api/providers/gateways/{id}/refresh` | No body. Re-fetches models with the stored token and returns the gateway shape. 404 for an unknown gateway; 409 when no stored credential exists. |
+| `DELETE /api/providers/gateways/{id}` | No body. Removes the custom provider from `models.json` and its auth entry. 204. 404 for an unknown gateway. |
 | `GET /api/fs?path=` | `{"path", "parent", "dirs": [names]}`; the home folder when no path is given |
 | `GET /api/projects` | `[{"id","name","group","running","cards":[{"id","name","parent","model","state"}]}]` |
 | `POST /api/projects` | Body `{"name","group"?,"working_dir"?,"git"?,"remote"?}`. Creates a project; `git` (default true) runs `git init`; `remote` sets the address. Returns the project. |
@@ -25,10 +41,14 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `PUT /api/projects/{p}/devices/{d}` | Body `{"host", "os", "engine_command"?}`. Adds the device `d`, or replaces it. `os` is `linux` or `windows`. Returns the project. 400 for an ID that is empty, is `local`, or has characters other than letters, digits, `-` and `_`; for a host that is empty or starts with `-`; or for an unknown `os`. |
 | `DELETE /api/projects/{p}/devices/{d}` | Removes the device. 204. 409 while a card is set to it. |
 | `POST /api/projects/{p}/devices/{d}/check` | Checks that the engine answers on the device; `d` may be `local`. Returns `{"ok", "engine", "error"}`. |
-| `POST /api/projects/{p}/cards` | Body `{"name","model"?,"tools"?,"parent"?,"device"?,"thinking"?}`. Returns the card. The device follows the same rule as in `PATCH`. `thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (anything else is 400); omitted or null is the engine's default. |
-| `PATCH /api/projects/{p}/cards/{c}` | Any of `name`, `model`, `tools`, `parent`, `working_dir`, `device`, `replace_system_prompt`. Returns the card. A `device` must be `local` or one of the project's devices (404 otherwise). Changing the device stops the card's agent first; it starts on the new device with the next message. |
+| `POST /api/projects/{p}/cards` | Body `{"name","kind":"ai"\|"runner","model"?,"tools"?,"parent"?,"device"?,"thinking"?}`. Omitted `kind` is `ai`. Returns the card; runner rejects model/tools/thinking. |
+| `PATCH /api/projects/{p}/cards/{c}` | Any of `name`, `model`, `tools`, `parent`, `working_dir`, `device`. Returns the card. A `device` must be `local` or one of the project's devices (404 otherwise). Changing the device stops the card's agent first; it starts on the new device with the next message. For compatibility, a legacy `replace_system_prompt` field is accepted and ignored. |
 | `PUT .../cards/{c}/thinking` | Body `{"thinking": "off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|null}`. Sets the card's reasoning effort; null returns to the engine's default. Unknown words are 400. Returns `{"ok": true}`. |
-| `DELETE /api/projects/{p}/cards/{c}` | Stops the card and removes it. 204. Refused with 409 for the project's only card and for a card that has workers. |
+| `DELETE /api/projects/{p}/cards/{c}` | Stops the card and removes it. 204. Refused with 409 for the only card, a parent, unfinished targeted tasks, or a waiting task's required session. |
+| `GET\|POST /api/projects/{p}/task-groups` and `GET /api/projects/{p}/task-groups/{g}` | Task group shapes, listing, archive and restore from [task queue](./task-queue.md). |
+| `GET\|POST /api/projects/{p}/tasks`, `GET\|PATCH /api/projects/{p}/tasks/{t}` | Exact task create/edit shapes, `source:"page"\|"cli"\|"ai"`, and stable task JSON from [task queue](./task-queue.md). |
+| `POST /api/projects/{p}/tasks/{t}/{cancel,done,retry,skip}` | Applies transitions. Done on running work is 409. Stop/cancel gives failed with `stopped by you`. |
+| `GET /api/projects/{p}/questions`, `GET /api/projects/{p}/questions/{q}`, `POST /api/projects/{p}/questions/{q}/answer` | Durable question and answer shapes from [question cards](./question-cards.md). |
 | `POST .../cards/{c}/start`, `/stop`, `/abort`, `/new-session` | Returns the card's status. `/new-session` clears the chat session while keeping notes, plan and scripts on disk. |
 | `POST /api/projects/{p}/reset-status` | Clears stopped/failed/aborted task status (`detail`, `last_error`, `last_reply`, `action`) on non-running cards and clears stale open assignments without touching chat history or files. Returns `{"ok": true, "cards": [ids]}`. |
 | `POST /api/projects/{p}/reset-chats` | Resets every card's chat session in the project (`new_session`), keeping notes, plan and scripts on disk. Returns `{"ok": true, "cards": [ids]}`. |
@@ -52,7 +72,7 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `PUT /api/projects/{p}/cards/{c}/position` | Body `{"x": number, "y": number}`. Persists canvas coordinates for free/auto-arranged layout. |
 | `GET .../cards/{c}/files/{name}` | `{"text"}` for `prompt`, `notes`, `notes-detail` or `plan` |
 | `PUT .../cards/{c}/files/prompt` | Body `{"text"}`. Only the prompt can be written. |
-| `GET .../cards/{c}/system-prompt` | `{"text"}`: the whole prompt the agent is given |
+| `GET .../cards/{c}/system-prompt` | `{"text"}`: the whole Grid-owned prompt appended to the engine's own prompt; the engine's own text cannot be shown |
 | `GET .../cards/{c}/plan` | `{"text", "items"}` |
 | `GET .../cards/{c}/scripts` | The card's scripts, read from the card's device |
 | `GET .../cards/{c}/models` | The models the card's engine reports |
@@ -71,7 +91,15 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
    - Fails: an error text when the address cannot be used.
 
 2. **Check the token and answer** — `core/server/src/http.rs` (`router`, the route handlers)
-   - Does: refuses `/api` calls without the right token, then carries out the route in the table through the runtime, the store or git. A route that needs no input (`start`, `stop`, `abort`, and the git routes other than `commit`) accepts a request with no body and no content type. The thinking route checks the level and goes through the [card runtime](./card-runtime.md) step 7, so a running agent switches at once. Store and runtime errors map to the statuses above: not found to 404; a taken name, a reached limit or a card in use to 409; invalid input to 400.
+   - In: one authenticated API request.
+   - Does: refuses `/api` calls without the right token, then carries out the route in the table through the runtime, the store or git. A route that needs no input (`start`, `stop`, `abort`, engine install/remove and the git routes other than `commit`) accepts a request with no body and no content type.
+   - The prompt routes validate through [prompts](./prompts.md), step 6. The thinking route checks its level through the [card runtime](./card-runtime.md), step 7. Store and runtime errors keep the normal JSON error shape and statuses.
+   - Running snapshot and opaque stop routes call [running-view](./running-view.md). Shell updates use the existing WebSocket; there is no second running stream.
+   - Task routes call the task runtime. `source` is stored metadata, not an authentication claim: page, CLI and AI callers all hold the same token. The server resolves card names to IDs before the store sees a task.
+   - Not found is 404; a taken name, reached limit or card in use is 409; bad input is 400. The provider save handler never logs or returns the body.
+   - Gateway bodies are accepted only for their named routes. Their `address` is trimmed and validated as HTTP or HTTPS without embedded credentials; only name, address and model count are returned. Gateway 401/403 is 400 with the gateway's refusal text after token redaction.
+   - Out: the route's JSON, stream or empty answer.
+   - Fails: authentication, validation, store, runtime and gateway errors use `{"error":"..."}` at the status in the table.
 
 3. **Git routes** — `core/server/src/http.rs` (`git_*`)
    - Does: acts on the project's own folder through [project-git](./project-git.md). Before a commit it brings home the notes and plans of cards on other devices (`Runtime::sync_remote_files`); when a device cannot be reached the commit still goes ahead and the answer carries a `warnings` list saying which files may be out of date. Setting `remote` on a project that is a repo also sets git's `origin`. `pull` is refused with 409 while any card of the project has an agent running. `NothingToCommit`, `NoRemote` and `NotARepo` are 409; other git failures are 400 with git's message.
@@ -90,13 +118,16 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 6. **Live events** — `core/server/src/http.rs` (`ws`)
    - Does: sends each event from `Runtime::subscribe` as one JSON text message. A page that reconnects reads what it missed with the `events?since=` route.
 
-7. **The program** — `core/server/src/main.rs` (`main`)
-   - In: `aic-server [--port N] [--root DIR] [--ui DIR] [--lan | --no-lan] [--debug-dir DIR] [--engine-command CMD...]`, or `aic-server check ...`.
+7. **The program** — `core/server/src/main.rs` (`main`, `server`, `check`, `print_help`)
+   - In: `aic-server [--port N] [--root DIR] [--ui DIR] [--lan | --no-lan] [--debug-dir DIR] [--engine-command CMD...] [--engine-install-command CMD...]`, or `aic-server check ...`.
    - `--debug-dir DIR` switches debug mode on: a [debug log](./debug-log.md) for this run is started under `DIR`, repeated on the console, and the program says on stderr which folder it writes to.
-   - Does: builds the store (root from `--root`, else the default) and the runtime with the Pi engine, serves on `127.0.0.1`, and also on the device's network addresses when network access is on (port 8790 unless given), writes `server.json` in the root, prints the address with the token, and with network access on also prints each network address and a warning that the connection is not encrypted, and stops every card on Ctrl+C. `--engine-command` replaces `pi`, which is how the fake Pi is used for a demo.
-   - `aic-server check [--engine-command CMD...] [--model M] [--out FILE]` starts the engine directly, sends one short prompt, writes every raw record it receives to the file (`pi-check.jsonl` by default), one per line, and exits 0 when the run settled. It exists so a first run against real Pi can be compared with what the fake Pi sends.
-   - `aic-server --help` (or `-h`) prints every option, the default port and the `check` command, and exits 0. An option it does not know is a message pointing to `--help` and exit code 2.
-   - Fails: a message and exit code 1 when the port is taken or the engine does not start.
+   - Does: builds the store (root from `--root`, else the default) and the engine-neutral runtime, registers the concrete engine and administration implementation, serves on `127.0.0.1`, and also on the device's network addresses when network access is on (port 8790 unless given), writes `server.json` in the root, prints the address with the token, and with network access on also prints each network address and a warning that the connection is not encrypted, and stops every card on Ctrl+C.
+   - Shutdown asks no question. Each engine gets its normal grace; a timed-out forced stop ends its full tree. Then the server prints surviving tracked Background roots, closes and exits.
+   - Engine command resolution for a local card is: a human `--engine-command`, then an installed portable engine, then the command on PATH. `--engine-install-command` replaces the package command used by the install job, so a test uses a stand-in and no network. Startup reads neither a provider token nor the install network and starts no install.
+   - `aic-server check [--engine-command CMD...] [--model M] [--out FILE]` starts the engine directly, sends one short prompt, writes every raw record it receives to the file (`engine-check.jsonl` by default), one per line, and exits 0 when the run settled. It exists so a first run against real Pi can be compared with what the fake Pi sends.
+   - The check command uses the same local resolution, agent directory and install command wording as normal startup. It is not a command for installing or signing in.
+   - `aic-server --help` (or `-h`) prints every option, the default port, the `check` command and `--out FILE` with `engine-check.jsonl` as its default, and exits 0. User-visible help and messages call it the "engine" or "agent engine". An option it does not know is a message pointing to `--help` and exit code 2.
+   - Fails: a message and exit code 1 when the port is taken or the engine does not start. Server startup still succeeds when no engine is installed, so the page can offer Download engine.
 
 8. **Write the debug log** — `core/server/src/http.rs`; the log is the runtime's (`Runtime::debug`), a [debug log](./debug-log.md)
    - Does: in debug mode, hides the access token in the log before anything else, then writes the entries in the table. With debug mode off it writes nothing. What the cards do is logged by the [card runtime](./card-runtime.md), step 14.
@@ -111,18 +142,27 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
    | `git.action` | info; warn when it failed | A git route ran | `action`, `error` |
 
    - `path` is the address without what follows `?`. When the address names a project, or a project and a card, the entry carries them as `project` and `card`. Calls for the page's own files are not logged.
+   - Process-attachment failure is logged without command output. Running command and output tails are not copied into this log.
 
 9. **Scripts for Windows** — `build.bat`, `run.bat`, `run-debug.bat`, `clean.bat`, in the repo's root
    - `run-debug.bat [demo] [options of aic-server]` is `run.bat` with `--debug-dir` set to the folder `logs` beside the script.
    - `build.bat` builds the core (`cargo build --release`) and the page (`npm install`, `npm run build` in `ui`). It adds Node.js from its usual folder when it is not on the PATH, and refuses while `aic-server` is running, because the program file is then locked.
-   - `run.bat [demo] [check] [options of aic-server]` starts the built program with the built page. It picks the engine command itself: nothing extra when `pi.exe` is on the PATH, `cmd /c pi` when Pi is a `.cmd` file, and the stand-in for Pi with `demo`. `demo` also keeps its projects in `%TEMP%\aic-demo`, so they never mix with real ones. An `--engine-command` or `--root` given by the human wins. `run.bat check --model NAME` runs the first-run check with the same engine command.
+   - `run.bat [demo] [check] [options of aic-server]` starts the built program with the built page. It passes an explicit command only for `demo` or a human `--engine-command`; otherwise the server applies the normal resolution. It no longer refuses to open the page when no PATH engine is present. `demo` keeps its projects in `%TEMP%\aic-demo`, so they never mix with real ones. An `--engine-command`, `--engine-install-command` or `--root` given by the human wins. `run.bat check --model NAME` runs the first-run check with the same command resolution.
    - `clean.bat` removes `target`, `ui\node_modules` and `ui\dist`, which `build.bat` makes again. It refuses while `aic-server` is running.
-   - Fails: each says what is missing (Rust, Node.js, Pi, or the build) and exits 1.
+   - All messages say "engine" or "agent engine"; they do not name the concrete package. Fails: each says what is missing (Rust, Node.js 22.19+, the agent engine, or the build) and exits 1.
    - These were written by the lead agent, not a sub-agent, and have no automated tests; they were run by hand on 2026-12-19.
+
+10. **Use the engine name only inside its package** — `core/pi/src/engine.rs`, `core/pi/src/error.rs`, `core/pi/src/launch.rs`, `core/pi/src/session.rs`, `core/pi/src/translate.rs`, `core/pi/src/bin/fake-pi.rs`, `core/cli/src/main.rs`, `README.md`, `skills/aic/SKILL.md`
+   - Does: keeps provider and model error text word for word, so the page still shows the provider's own explanation. In the engine's own notices and other errors, only the engine's and package's name is replaced by "the engine"; the rest stays unchanged. Engine package names, commands and raw records remain in the debug log.
+   - Does: `README.md` explains the local download, Node.js prerequisite, token sign-in and remote setup without naming the package. `skills/aic/SKILL.md` remains engine-neutral when it describes `aic` output.
+   - Out: no concrete engine name from the page, `aic-server`, `aic`, the Windows scripts or the two user-facing documents.
+   - Fails: a raw internal record is not sent to normal UI or CLI output. Its original text is available in the debug log, while the visible error keeps all useful wording except the engine's own name.
 
 ## Tests
 
-- `core/server/tests/http.rs`: the token; the UI files; projects, cards, chat, thinking levels, files, models, git, import and folder listing over HTTP; live events over WebSocket; `server.json`; switching network access on and off, its addresses, and that it is remembered; the `check` command against the fake Pi; in debug mode, requests logged with their status, failures in the error file, and the token in no file; and the program started with `--debug-dir`.
+- `core/server/tests/http.rs`: the token; UI files; projects, cards and legacy prompt PATCH; prompt catalogs and mutations from [prompts](./prompts.md); chat, thinking levels, files, models, providers and custom gateways (create, edit, refresh and remove through a local stand-in), portable-engine status/install/remove with a stand-in command, git, import and folder listing over HTTP; live events over WebSocket; the exact all-project Running shape, structural versus `metrics=true` sampling, `tracking` and child counts, opaque Background tree stops where exited/reused members are skipped, unknown ID 404 and remaining-member 500; `server.json`; switching network access on and off, its addresses, and that it is remembered; the `check` command against the fake engine; gateway and provider secrets absent from responses, project files and logs; in debug mode, requests logged with their status, failures in the error file, no command output from Running, and the server token in no file; and the program started with `--debug-dir`.
+- `core/server/tests/http.rs`: task/group/question routes, exact source values, manual-done 409 while running, stop as `stopped by you`, question closure without an answer, stale attempts, and card-removal refusal with blocking task IDs.
+- `core/cli/tests/help.rs`: `aic --help` and normal errors use "engine" or "agent engine" and no concrete engine name.
 
 ## Decisions
 
@@ -133,4 +173,16 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 - 2026-12-19 [must] Addresses returned by the API never include the token. The page adds its own token when it shows an address to copy.
 - 2026-12-19 [must] The token comes from the system's random source, never from the time or the process ID. It is the only thing between a local program and the agents' shells.
 - 2026-12-19 [active] The UI is served without a token so the page can load; it reads the token from its address (`?token=`) and uses it for every API call.
-- 2026-12-19 [active] Only the prompt file can be written through the API. Notes and plans belong to the agent, so there is one writer per file.
+- 2026-12-19 [replaced] Only the prompt file can be written through the API. Notes and plans belong to the agent, so there is one writer per file. The wording is replaced below because the new provider-credential route writes an auth entry outside the project; card-file rules are unchanged.
+- 2027-01-01 [active] The prompt is still the only card file writable through the API. The separate provider-credential routes write only to the portable engine's private auth file.
+- 2027-01-01 [active] A local engine command is resolved in this order: human override, installed portable copy, then PATH. Cards on another device are unchanged and never use the core device's portable copy.
+- 2027-01-01 [must] No route read or server start downloads an engine. Downloading starts only when the human calls the explicit install route from the page.
+- 2027-01-01 [must] A provider token is write-only at the API boundary. Responses report sign-in state only, and the route never returns, logs or emits it.
+- 2027-01-01 [must] Package-specific words are absent from the page and from the user-visible output and help of `aic-server`, `aic`, and the Windows scripts.
+- 2027-01-01 [must] Custom-gateway HTTP and the `models.json` shape stay inside `core/pi`. The API exposes only opaque provider state, address and model count, never the gateway token.
+- 2027-01-01 [active] The check command's default output file is `engine-check.jsonl`, renamed from `pi-check.jsonl` because the old name was user-visible. `--out FILE` still overrides it.
+- 2027-01-01 [must] Prompt routes own prompt catalog and override writes. A legacy `replace_system_prompt` PATCH member is accepted but ignored.
+- 2027-01-01 [must] Running is snapshot plus existing WebSocket events. Process stop accepts only an opaque registry ID and never a caller-supplied PID.
+- 2027-01-01 [replaced] A reused tracked process identity made Background stop fail with 409.
+- 2027-01-01 [must] Background stop skips gone and reused members, stops all still-matching members, and returns 500 only when matching members remain after the stop.
+- 2027-01-01 [must] Task routes are the only task writer. `source` is diagnostic provenance, not a security boundary, because every caller holds the same token.

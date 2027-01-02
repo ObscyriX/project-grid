@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import type { PropsWithChildren } from 'react'
-import { AlertCircle, RefreshCw, Square, TriangleAlert } from 'lucide-react'
+import { AlertCircle, RefreshCw, TriangleAlert } from 'lucide-react'
 import {
   useAuiState,
 } from '@assistant-ui/react'
@@ -115,8 +115,8 @@ export function ChatSystemMessage() {
   }
   if (kind === 'notice' && custom?.level === 'warning') {
     return (
-      <Alert className="border-amber-500/50 text-amber-300">
-        <TriangleAlert className="text-amber-400" />
+      <Alert className="border-chart-3/50 text-chart-3">
+        <TriangleAlert className="text-chart-3" />
         <AlertDescription>
           {text}
         </AlertDescription>
@@ -132,11 +132,11 @@ export function ChatSystemMessage() {
 
 export function WaitingForModel() {
   const rows = useContext(ChatRowsContext)
-  const [now, setNow] = useState(Date.now())
+  const [now, setNow] = useState(0)
 
   useEffect(() => {
     if (!rows?.waiting) return
-    setNow(Date.now())
+    queueMicrotask(() => setNow(Date.now()))
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [rows?.waiting])
@@ -151,18 +151,9 @@ export function WaitingForModel() {
         <span className="text-muted-foreground">
           Waiting for the model… {formatElapsed(elapsed)}
         </span>
-        <Button
-          size="xs"
-          variant="ghost"
-          className="ml-auto"
-          onClick={() => void rows.stop()}
-        >
-          <Square />
-          Stop
-        </Button>
       </div>
       {elapsed >= WAIT_WARNING_MS && (
-        <p className="mt-1 text-xs text-amber-300">
+        <p className="mt-1 text-xs text-chart-3">
           Still waiting. The model may be slow or stuck.
         </p>
       )}

@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -24,6 +25,8 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import {
@@ -43,6 +46,9 @@ import { ActivityPanel } from './ActivityPanel'
 import { ContextPanel } from './ContextPanel'
 import { PlanPanel } from './PlanPanel'
 import { ScriptsPanel } from './ScriptsPanel'
+import { RunnerCard } from './RunnerCard'
+import { openQuestionsForCard } from '../state/questions'
+import { QuestionCard } from './QuestionCard'
 
 type Props = {
   card: CardData
@@ -61,7 +67,27 @@ type Props = {
   onRemove: () => void
 }
 
-export function CardModal({
+export function CardModal(props: Props) {
+  const kind = (props.card as CardData & { kind?: 'ai' | 'runner' }).kind
+  if (kind === 'runner') {
+    return (
+      <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+        <DialogContent
+          className="max-h-[90vh] w-[calc(100vw-2rem)] max-w-[720px] overflow-y-auto"
+        >
+          <DialogHeader>
+            <DialogTitle>{props.card.name}</DialogTitle>
+            <DialogDescription>Runner command status and output.</DialogDescription>
+          </DialogHeader>
+          <RunnerCard card={props.card} />
+        </DialogContent>
+      </Dialog>
+    )
+  }
+  return <AiCardModal {...props} />
+}
+
+function AiCardModal({
   card,
   open,
   onOpenChange,
@@ -70,7 +96,6 @@ export function CardModal({
   lastError,
   busy,
   onStart,
-  onAbort,
   onPrompt,
   onModel,
   onSettings,
@@ -80,7 +105,12 @@ export function CardModal({
   const canStart = state === 'stopped' || state === 'failed'
   const api = useApp((state) => state.api)
   const detail = useApp((state) => state.detail)
+  const questionView = useApp((state) => state.questions)
   const projectId = detail?.project.id
+  const openQuestions = openQuestionsForCard(questionView, card.id)
+  const stateLabel = `${state.charAt(0).toUpperCase()}${state.slice(1)}`
+  const deviceLabel = card.device === 'local' ? 'This machine' : card.device
+  const failureDetail = lastError ?? status?.detail ?? null
   const [confirmNew, setConfirmNew] = useState(false)
   const [sessionBusy, setSessionBusy] = useState(false)
   const [deviceBusy, setDeviceBusy] = useState(false)
@@ -130,8 +160,7 @@ export function CardModal({
   }
 
   const askNewSession = () => {
-    if (state === 'running') setConfirmNew(true)
-    else void startNewSession()
+    setConfirmNew(true)
   }
 
   return (
@@ -155,11 +184,11 @@ export function CardModal({
                     : 'outline'
               }
             >
-              {state}
+              {stateLabel}
             </Badge>
             {state === 'idle' && lastError && (
               <Badge variant="destructive">
-                model error
+                Model error
               </Badge>
             )}
             <DropdownMenu>
@@ -170,7 +199,7 @@ export function CardModal({
                   className="inline-flex h-5 items-center rounded-md border border-border bg-secondary px-1.5 text-[11px] font-medium text-secondary-foreground transition-colors hover:bg-accent disabled:opacity-50"
                   title="Switch device"
                 >
-                  {card.device}
+                  {deviceLabel}
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="start">
@@ -178,7 +207,7 @@ export function CardModal({
                   disabled={card.device === 'local'}
                   onSelect={() => void switchDevice('local')}
                 >
-                  local (This machine)
+                  This machine
                 </DropdownMenuItem>
                 {(detail?.project.devices ?? []).map((item) => (
                   <DropdownMenuItem
@@ -244,27 +273,19 @@ export function CardModal({
                   Start
                 </Button>
               )}
-              {state === 'running' && (
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={onAbort}
-                >
-                  <Square />
-                  Stop run
-                </Button>
-              )}
               <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button size="icon-xs" variant="ghost">
-                    <Cpu />
-                    <span className="sr-only">
-                      Card actions
-                    </span>
-                  </Button>
-                </DropdownMenuTrigger>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <DropdownMenuTrigger asChild>
+                      <Button size="icon-xs" variant="ghost" aria-label="Actions">
+                        <Cpu />
+                      </Button>
+                    </DropdownMenuTrigger>
+                  </TooltipTrigger>
+                  <TooltipContent>Actions</TooltipContent>
+                </Tooltip>
                 <DropdownMenuContent align="end">
+                  <DropdownMenuLabel>Actions</DropdownMenuLabel>
                   <DropdownMenuItem onSelect={onPrompt}>
                     <FileText />
                     System prompt
@@ -277,37 +298,48 @@ export function CardModal({
                     <Settings />
                     Settings
                   </DropdownMenuItem>
+                  <DropdownMenuSeparator />
                   {(state === 'idle' || state === 'running') && (
-                    <DropdownMenuItem onSelect={onStopAgent}>
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onSelect={onStopAgent}
+                    >
                       <Square />
                       Stop agent
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem variant="destructive" onSelect={onRemove}>
                     <Trash2 />
-                    Remove
+                    Remove card
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
           </div>
         </DialogHeader>
-        <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto lg:grid-cols-[minmax(0,1fr)_340px] lg:overflow-hidden">
-          <div className="h-[48vh] min-h-0 overflow-hidden rounded-lg border lg:h-auto">
-            <CardChat cardId={card.id} onChangeModel={onModel} />
+        <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto xl:grid-cols-[minmax(0,1fr)_340px] xl:overflow-hidden">
+          <div className="flex h-[48vh] min-h-0 flex-col overflow-hidden rounded-lg border xl:h-auto">
+            {state === 'failed' && failureDetail && (
+              <Alert variant="destructive" className="shrink-0 rounded-none border-x-0 border-t-0">
+                <AlertDescription className="whitespace-pre-wrap break-words">
+                  {failureDetail}
+                </AlertDescription>
+              </Alert>
+            )}
+            {openQuestions.map((question) => (
+              <div key={question.id} className="shrink-0 border-b p-2">
+                <QuestionCard question={question} />
+              </div>
+            ))}
+            <div className="min-h-0 flex-1">
+              <CardChat cardId={card.id} onChangeModel={onModel} />
+            </div>
           </div>
-          <aside className="space-y-3 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
+          <aside className="space-y-3 xl:min-h-0 xl:overflow-y-auto xl:pr-1">
             <PlanPanel cardId={card.id} />
             <ActivityPanel cardId={card.id} />
             <ScriptsPanel cardId={card.id} />
-            <div className="rounded-lg border p-3">
-              <div className="mb-2 text-xs font-medium text-muted-foreground">
-                Context &amp; Shared Memory
-              </div>
-              <div className="h-64">
-                <ContextPanel cardId={card.id} />
-              </div>
-            </div>
+            <ContextPanel cardId={card.id} />
           </aside>
         </div>
         <Dialog
@@ -319,7 +351,7 @@ export function CardModal({
           <DialogContent>
             <DialogHeader>
               <DialogTitle>
-                Start a new session?
+                Start a new session for "{card.name}"?
               </DialogTitle>
               <DialogDescription>
                 {state === 'running'
@@ -336,6 +368,7 @@ export function CardModal({
                 Cancel
               </Button>
               <Button
+                variant="destructive"
                 disabled={sessionBusy}
                 onClick={() => void startNewSession()}
               >

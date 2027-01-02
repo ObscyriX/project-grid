@@ -47,8 +47,12 @@ struct Out {
 
 impl Out {
     fn json(&self) -> Value {
-        serde_json::from_str(&self.stdout)
-            .unwrap_or_else(|_| panic!("stdout is not JSON: {:?} (stderr {:?})", self.stdout, self.stderr))
+        serde_json::from_str(&self.stdout).unwrap_or_else(|_| {
+            panic!(
+                "stdout is not JSON: {:?} (stderr {:?})",
+                self.stdout, self.stderr
+            )
+        })
     }
 }
 
@@ -58,14 +62,23 @@ async fn ctx() -> Ctx {
     let home = dir.path().join("home");
     let store = Arc::new(Store::new(&home));
     let mut project = store
-        .create_project(NewProject { name: "Demo".into(), group: Some("tests".into()), ..NewProject::default() })
+        .create_project(NewProject {
+            name: "Demo".into(),
+            group: Some("tests".into()),
+            ..NewProject::default()
+        })
         .unwrap();
     project.cards[0].model = Some("scenario:echo".into());
     store.save_project(&project).unwrap();
     store
         .add_card(
             "demo",
-            NewCard { name: "Slow".into(), model: Some("scenario:slow".into()), created_by: "human".into(), ..NewCard::default() },
+            NewCard {
+                name: "Slow".into(),
+                model: Some("scenario:slow".into()),
+                created_by: "human".into(),
+                ..NewCard::default()
+            },
         )
         .unwrap();
 
@@ -83,14 +96,23 @@ async fn ctx() -> Ctx {
     )
     .await
     .expect("server starts");
-    Ctx { _dir: dir, home, url: format!("http://{}", handle.addr), store, _handle: handle }
+    Ctx {
+        _dir: dir,
+        home,
+        url: format!("http://{}", handle.addr),
+        store,
+        _handle: handle,
+    }
 }
 
 async fn run(env: Vec<(&'static str, String)>, args: &[&str]) -> Out {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_aic"));
-        cmd.args(&args).env_remove("AIC_SERVER").env_remove("AIC_TOKEN").env_remove("AIC_HOME");
+        cmd.args(&args)
+            .env_remove("AIC_SERVER")
+            .env_remove("AIC_TOKEN")
+            .env_remove("AIC_HOME");
         for (key, value) in env {
             cmd.env(key, value);
         }
@@ -107,7 +129,14 @@ async fn run(env: Vec<(&'static str, String)>, args: &[&str]) -> Out {
 
 impl Ctx {
     async fn aic(&self, args: &[&str]) -> Out {
-        run(vec![("AIC_SERVER", self.url.clone()), ("AIC_TOKEN", "secret".to_string())], args).await
+        run(
+            vec![
+                ("AIC_SERVER", self.url.clone()),
+                ("AIC_TOKEN", "secret".to_string()),
+            ],
+            args,
+        )
+        .await
     }
 
     async fn until(&self, what: &str, args: &[&str], done: impl Fn(&Value) -> bool) -> Value {
@@ -117,7 +146,10 @@ impl Ctx {
             if done(&value) {
                 return value;
             }
-            assert!(Instant::now() < deadline, "timed out waiting for: {what}; last: {value}");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for: {what}; last: {value}"
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -130,78 +162,171 @@ async fn projects_and_cards_are_listed() {
     let json = c.aic(&["projects", "--json"]).await;
     assert_eq!(json.code, 0);
     let list = json.json();
-    assert_eq!((list[0]["id"].as_str(), list[0]["group"].as_str()), (Some("demo"), Some("tests")));
+    assert_eq!(
+        (list[0]["id"].as_str(), list[0]["group"].as_str()),
+        (Some("demo"), Some("tests"))
+    );
     assert_eq!(list[0]["cards"].as_array().unwrap().len(), 2);
 
     let text = c.aic(&["projects"]).await;
     assert_eq!(text.code, 0);
     let mut lines = text.stdout.lines();
     let header = lines.next().unwrap();
-    assert!(header.contains("ID") && header.contains("NAME") && header.contains("GROUP") && header.contains("CARDS") && header.contains("RUNNING"), "header: {header}");
+    assert!(
+        header.contains("ID")
+            && header.contains("NAME")
+            && header.contains("GROUP")
+            && header.contains("CARDS")
+            && header.contains("RUNNING"),
+        "header: {header}"
+    );
     let line = lines.next().unwrap();
-    assert!(line.contains("demo") && line.contains("Demo") && line.contains("tests") && line.contains('2') && line.contains("idle"), "project line: {line}");
+    assert!(
+        line.contains("demo")
+            && line.contains("Demo")
+            && line.contains("tests")
+            && line.contains('2')
+            && line.contains("idle"),
+        "project line: {line}"
+    );
 
     let cards = c.aic(&["cards", "demo", "--json"]).await.json();
-    assert_eq!(cards[0], json!({"id": "main", "name": cards[0]["name"], "parent": null,
-                                 "model": "scenario:echo", "state": "stopped", "action": null}));
+    assert_eq!(
+        cards[0],
+        json!({"id": "main", "name": cards[0]["name"], "parent": null,
+                                 "model": "scenario:echo", "state": "stopped", "action": null})
+    );
     let text = c.aic(&["cards", "demo"]).await;
     assert_eq!(text.stdout.lines().count(), 2);
-    assert!(text.stdout.contains("main") && text.stdout.contains("stopped") && text.stdout.contains("slow"));
+    assert!(
+        text.stdout.contains("main")
+            && text.stdout.contains("stopped")
+            && text.stdout.contains("slow")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_and_wait_gives_the_reply() {
     let c = ctx().await;
 
-    let waited = c.aic(&["send", "demo", "main", "hello from a script", "--wait", "--json"]).await;
+    let waited = c
+        .aic(&[
+            "send",
+            "demo",
+            "main",
+            "hello from a script",
+            "--wait",
+            "--json",
+        ])
+        .await;
     assert_eq!(waited.code, 0, "stderr: {}", waited.stderr);
     let result = waited.json();
-    assert_eq!((result["reply"].as_str(), result["state"].as_str()), (Some("hello from a script"), Some("idle")));
+    assert_eq!(
+        (result["reply"].as_str(), result["state"].as_str()),
+        (Some("hello from a script"), Some("idle"))
+    );
     assert!(result["seq"].as_u64().unwrap() > 0);
 
-    let text = c.aic(&["send", "demo", "main", "second one", "--wait"]).await;
+    let text = c
+        .aic(&["send", "demo", "main", "second one", "--wait"])
+        .await;
     assert_eq!((text.code, text.stdout.trim()), (0, "second one"));
 
     let fire = c.aic(&["send", "demo", "main", "third", "--json"]).await;
     assert_eq!((fire.code, fire.json()), (0, json!({"ok": true})));
-    c.until("the third reply", &["read", "demo", "main", "--json"], |v| v["reply"] == "third").await;
+    c.until(
+        "the third reply",
+        &["read", "demo", "main", "--json"],
+        |v| v["reply"] == "third",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_and_read() {
     let c = ctx().await;
-    c.store.write_card_file("demo", "main", CardFile::Plan, "- [x] one\n- [ ] two\n").unwrap();
+    c.store
+        .write_card_file("demo", "main", CardFile::Plan, "- [x] one\n- [ ] two\n")
+        .unwrap();
     c.aic(&["send", "demo", "main", "hi", "--wait"]).await;
 
     let status = c.aic(&["status", "demo", "main", "--json"]).await.json();
     assert_eq!(status["state"], "idle");
     assert_eq!(status["last_reply"], "hi");
     assert_eq!(status["input_tokens"], 100);
-    assert_eq!(status["plan"], json!([{"text": "one", "state": "done"}, {"text": "two", "state": "todo"}]));
+    assert_eq!(
+        status["plan"],
+        json!([{"text": "one", "state": "done"}, {"text": "two", "state": "todo"}])
+    );
     let text = c.aic(&["status", "demo", "main"]).await;
-    assert!(text.stdout.contains("idle") && text.stdout.contains("one") && text.stdout.contains("two"));
-    assert!(text.stdout.contains("running_tools=-"), "status text: {}", text.stdout);
+    assert!(
+        text.stdout.contains("idle") && text.stdout.contains("one") && text.stdout.contains("two")
+    );
+    assert!(
+        text.stdout.contains("running_tools=-"),
+        "status text: {}",
+        text.stdout
+    );
 
-    assert_eq!(c.aic(&["read", "demo", "main", "--json"]).await.json(), json!({"reply": "hi"}));
+    assert_eq!(
+        c.aic(&["read", "demo", "main", "--json"]).await.json(),
+        json!({"reply": "hi"})
+    );
     assert_eq!(c.aic(&["read", "demo", "main"]).await.stdout.trim(), "hi");
-    assert_eq!(c.aic(&["read", "demo", "slow"]).await.stdout.trim(), "(no reply)");
+    assert_eq!(
+        c.aic(&["read", "demo", "slow"]).await.stdout.trim(),
+        "(no reply)"
+    );
 
-    let events = c.aic(&["read", "demo", "main", "--since", "0", "--json"]).await.json();
+    let events = c
+        .aic(&["read", "demo", "main", "--since", "0", "--json"])
+        .await
+        .json();
     let events = events.as_array().unwrap();
-    assert!(events.iter().any(|e| e["event"]["type"] == "assistant_message"));
-    assert!(!events.iter().any(|e| matches!(e["event"]["type"].as_str(), Some("thinking_delta" | "text_delta"))));
-    let with_deltas = c.aic(&["read", "demo", "main", "--since", "0", "--include-deltas", "--json"]).await.json();
+    assert!(events
+        .iter()
+        .any(|e| e["event"]["type"] == "assistant_message"));
+    assert!(!events.iter().any(|e| matches!(
+        e["event"]["type"].as_str(),
+        Some("thinking_delta" | "text_delta")
+    )));
+    let with_deltas = c
+        .aic(&[
+            "read",
+            "demo",
+            "main",
+            "--since",
+            "0",
+            "--include-deltas",
+            "--json",
+        ])
+        .await
+        .json();
     let with_deltas = with_deltas.as_array().unwrap();
-    assert!(with_deltas.iter().any(|e| e["event"]["type"] == "text_delta"));
+    assert!(with_deltas
+        .iter()
+        .any(|e| e["event"]["type"] == "text_delta"));
     assert!(with_deltas.len() > events.len());
     let last = events.last().unwrap()["seq"].as_u64().unwrap();
-    let none = c.aic(&["read", "demo", "main", "--since", &last.to_string(), "--json"]).await.json();
+    let none = c
+        .aic(&[
+            "read",
+            "demo",
+            "main",
+            "--since",
+            &last.to_string(),
+            "--json",
+        ])
+        .await
+        .json();
     assert_eq!(none, json!([]));
     let lines = c.aic(&["read", "demo", "main", "--since", "0"]).await;
     assert_eq!(lines.stdout.lines().count(), events.len());
     assert!(!lines.stdout.contains("text_delta"));
     assert!(lines.stdout.contains("assistant_message"));
-    let lines = c.aic(&["read", "demo", "main", "--since", "0", "--include-deltas"]).await;
+    let lines = c
+        .aic(&["read", "demo", "main", "--since", "0", "--include-deltas"])
+        .await;
     assert!(lines.stdout.contains("text_delta"));
 }
 
@@ -209,22 +334,55 @@ async fn status_and_read() {
 async fn stop_ends_a_run_in_progress() {
     let c = ctx().await;
     assert_eq!(c.aic(&["send", "demo", "slow", "go"]).await.code, 0);
-    c.until("the run to start", &["status", "demo", "slow", "--json"], |v| v["state"] == "running").await;
+    c.until(
+        "the run to start",
+        &["status", "demo", "slow", "--json"],
+        |v| v["state"] == "running",
+    )
+    .await;
 
     let stopped = c.aic(&["stop", "demo", "slow", "--json"]).await;
     assert_eq!(stopped.code, 0);
-    assert_eq!(stopped.json()["state"], "idle", "stop waits for the run to settle");
-    c.until("the card to be idle", &["status", "demo", "slow", "--json"], |v| v["state"] == "idle").await;
-    let events = c.aic(&["read", "demo", "slow", "--since", "0", "--json"]).await.json();
-    assert!(events.as_array().unwrap().iter().any(|e| e["event"] == json!({"type": "run_settled", "aborted": true})));
+    assert_eq!(
+        stopped.json()["state"],
+        "idle",
+        "stop waits for the run to settle"
+    );
+    c.until(
+        "the card to be idle",
+        &["status", "demo", "slow", "--json"],
+        |v| v["state"] == "idle",
+    )
+    .await;
+    let events = c
+        .aic(&["read", "demo", "slow", "--since", "0", "--json"])
+        .await
+        .json();
+    assert!(events
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["event"] == json!({"type": "run_settled", "aborted": true})));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wait_can_run_out_of_time() {
     let c = ctx().await;
-    let out = c.aic(&["send", "demo", "slow", "go", "--wait", "--timeout", "1", "--json"]).await;
+    let out = c
+        .aic(&[
+            "send",
+            "demo",
+            "slow",
+            "go",
+            "--wait",
+            "--timeout",
+            "1",
+            "--json",
+        ])
+        .await;
     assert_eq!(out.code, 4);
-    let err: Value = serde_json::from_str(out.stderr.trim()).unwrap_or_else(|_| panic!("stderr is JSON: {:?}", out.stderr));
+    let err: Value = serde_json::from_str(out.stderr.trim())
+        .unwrap_or_else(|_| panic!("stderr is JSON: {:?}", out.stderr));
     assert!(err["error"].as_str().unwrap().contains("timed out"));
     c.aic(&["stop", "demo", "slow"]).await;
 }
@@ -245,7 +403,13 @@ async fn mistakes_have_their_own_exit_codes() {
         .unwrap_or_else(|_| panic!("stderr is JSON: {:?}", unknown_json.stderr));
     assert!(err["error"].as_str().unwrap().contains("no-such-project") || err["error"].is_string());
 
-    for args in [&[][..], &["frobnicate"], &["cards"], &["send", "demo", "main"], &["read", "demo"]] {
+    for args in [
+        &[][..],
+        &["frobnicate"],
+        &["cards"],
+        &["send", "demo", "main"],
+        &["read", "demo"],
+    ] {
         let out = c.aic(args).await;
         assert_eq!(out.code, 2, "{args:?}");
         assert!(out.stderr.to_lowercase().contains("usage"), "{args:?}");
@@ -254,16 +418,49 @@ async fn mistakes_have_their_own_exit_codes() {
     for flag in ["--help", "-h"] {
         let help = run(vec![], &[flag]).await;
         assert_eq!(help.code, 0, "{flag} needs no server");
-        for needle in ["projects", "cards", "send", "status", "read", "stop", "--wait", "--timeout", "--since", "--include-deltas", "--json", "--server", "--token", "AIC_SERVER", "AIC_TOKEN", "AIC_HOME"] {
-            assert!(help.stdout.contains(needle), "{flag} output should mention {needle}");
+        for needle in [
+            "projects",
+            "cards",
+            "send",
+            "status",
+            "read",
+            "stop",
+            "--wait",
+            "--timeout",
+            "--since",
+            "--include-deltas",
+            "--json",
+            "--server",
+            "--token",
+            "AIC_SERVER",
+            "AIC_TOKEN",
+            "AIC_HOME",
+        ] {
+            assert!(
+                help.stdout.contains(needle),
+                "{flag} output should mention {needle}"
+            );
         }
     }
 
-    let wrong_token = run(vec![("AIC_SERVER", c.url.clone()), ("AIC_TOKEN", "nope".to_string())], &["projects"]).await;
+    let wrong_token = run(
+        vec![
+            ("AIC_SERVER", c.url.clone()),
+            ("AIC_TOKEN", "nope".to_string()),
+        ],
+        &["projects"],
+    )
+    .await;
     assert_eq!(wrong_token.code, 1);
 
-    let unreachable =
-        run(vec![("AIC_SERVER", "http://127.0.0.1:9".to_string()), ("AIC_TOKEN", "x".to_string())], &["projects"]).await;
+    let unreachable = run(
+        vec![
+            ("AIC_SERVER", "http://127.0.0.1:9".to_string()),
+            ("AIC_TOKEN", "x".to_string()),
+        ],
+        &["projects"],
+    )
+    .await;
     assert_eq!(unreachable.code, 3);
 }
 
@@ -271,29 +468,53 @@ async fn mistakes_have_their_own_exit_codes() {
 async fn the_server_is_found_three_ways() {
     let c = ctx().await;
 
-    let by_flags = run(vec![], &["projects", "--json", "--server", &c.url, "--token", "secret"]).await;
+    let by_flags = run(
+        vec![],
+        &[
+            "projects", "--json", "--server", &c.url, "--token", "secret",
+        ],
+    )
+    .await;
     assert_eq!(by_flags.code, 0, "stderr: {}", by_flags.stderr);
 
-    let by_file = run(vec![("AIC_HOME", c.home.to_string_lossy().into_owned())], &["projects", "--json"]).await;
+    let by_file = run(
+        vec![("AIC_HOME", c.home.to_string_lossy().into_owned())],
+        &["projects", "--json"],
+    )
+    .await;
     assert_eq!(by_file.code, 0, "stderr: {}", by_file.stderr);
     assert_eq!(by_file.json()[0]["id"], "demo");
 
     let empty = TempDir::new().unwrap();
-    let nowhere = run(vec![("AIC_HOME", empty.path().to_string_lossy().into_owned())], &["projects"]).await;
+    let nowhere = run(
+        vec![("AIC_HOME", empty.path().to_string_lossy().into_owned())],
+        &["projects"],
+    )
+    .await;
     assert_eq!(nowhere.code, 3, "missing server.json exits 3");
     assert!(!nowhere.stderr.trim().is_empty());
-    let nowhere_json = run(vec![("AIC_HOME", empty.path().to_string_lossy().into_owned())], &["projects", "--json"]).await;
+    let nowhere_json = run(
+        vec![("AIC_HOME", empty.path().to_string_lossy().into_owned())],
+        &["projects", "--json"],
+    )
+    .await;
     assert_eq!(nowhere_json.code, 3);
     let err: Value = serde_json::from_str(nowhere_json.stderr.trim())
         .unwrap_or_else(|_| panic!("stderr is JSON: {:?}", nowhere_json.stderr));
     assert_eq!(err["error"], "no server was found");
 
     let flags_win = run(
-        vec![("AIC_SERVER", "http://127.0.0.1:9".to_string()), ("AIC_TOKEN", "nope".to_string())],
+        vec![
+            ("AIC_SERVER", "http://127.0.0.1:9".to_string()),
+            ("AIC_TOKEN", "nope".to_string()),
+        ],
         &["--server", &c.url, "--token", "secret", "projects"],
     )
     .await;
-    assert_eq!(flags_win.code, 0, "flags may come before or after the command");
+    assert_eq!(
+        flags_win.code, 0,
+        "flags may come before or after the command"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -302,18 +523,33 @@ async fn a_failed_model_call_ends_a_wait_with_its_own_exit_code() {
     c.store
         .add_card(
             "demo",
-            NewCard { name: "Broken".into(), model: Some("scenario:error".into()), created_by: "human".into(), ..NewCard::default() },
+            NewCard {
+                name: "Broken".into(),
+                model: Some("scenario:error".into()),
+                created_by: "human".into(),
+                ..NewCard::default()
+            },
         )
         .unwrap();
 
-    let waited = c.aic(&["send", "demo", "broken", "hi", "--wait", "--json"]).await;
-    assert_eq!(waited.code, 5, "stdout: {} stderr: {}", waited.stdout, waited.stderr);
+    let waited = c
+        .aic(&["send", "demo", "broken", "hi", "--wait", "--json"])
+        .await;
+    assert_eq!(
+        waited.code, 5,
+        "stdout: {} stderr: {}",
+        waited.stdout, waited.stderr
+    );
     let result = waited.json();
     assert_eq!(result["reply"], Value::Null);
     assert!(result["error"].as_str().unwrap().starts_with("404"));
     assert_eq!(result["state"], "idle");
     assert!(result["seq"].is_u64());
-    assert!(waited.stderr.contains("the model call failed") && waited.stderr.contains("404"), "stderr: {}", waited.stderr);
+    assert!(
+        waited.stderr.contains("the model call failed") && waited.stderr.contains("404"),
+        "stderr: {}",
+        waited.stderr
+    );
 
     let text = c.aic(&["send", "demo", "broken", "hi", "--wait"]).await;
     assert_eq!(text.code, 5);
@@ -322,12 +558,61 @@ async fn a_failed_model_call_ends_a_wait_with_its_own_exit_code() {
     let status = c.aic(&["status", "demo", "broken", "--json"]).await.json();
     assert!(status["last_error"].as_str().unwrap().starts_with("404"));
     let status = c.aic(&["status", "demo", "broken"]).await;
-    assert!(status.stdout.contains("404"), "the status text shows the failure: {}", status.stdout);
+    assert!(
+        status.stdout.contains("404"),
+        "the status text shows the failure: {}",
+        status.stdout
+    );
 
-    let fine = c.aic(&["send", "demo", "main", "hello", "--wait", "--json"]).await;
+    let fine = c
+        .aic(&["send", "demo", "main", "hello", "--wait", "--json"])
+        .await;
     assert_eq!(fine.code, 0);
     assert_eq!(fine.json()["error"], Value::Null);
-    assert!(c.aic(&["--help"]).await.stdout.contains('5'), "help lists the exit code");
+    assert!(
+        c.aic(&["--help"]).await.stdout.contains('5'),
+        "help lists the exit code"
+    );
+}
+
+/*
+Project-chat CLI contract for m6-03 (fixed by this test):
+- `aic chat send` sends the normal {"text": ...} route body.
+- A failed server turn still prints the saved assistant result and its `failed`
+  outcome, while retaining the normal non-zero server-refusal exit behaviour.
+*/
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_send_prints_the_saved_failure_result() {
+    let c = ctx().await;
+    let chat = c
+        .store
+        .create_project_chat("demo", Some("Broken model"))
+        .unwrap();
+    c.store
+        .set_project_chat_model("demo", &chat.id, Some("scenario:error".into()))
+        .unwrap();
+
+    let sent = c
+        .aic(&["chat", "send", "demo", &chat.id, "please fail"])
+        .await;
+    assert_eq!(
+        sent.code, 1,
+        "stdout: {} stderr: {}",
+        sent.stdout, sent.stderr
+    );
+    assert!(
+        sent.stdout.to_ascii_lowercase().contains("failed"),
+        "the saved outcome is visible: stdout {:?}, stderr {:?}",
+        sent.stdout,
+        sent.stderr
+    );
+
+    let saved = c.store.load_project_chat("demo", &chat.id).unwrap();
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(
+        serde_json::to_value(saved.messages.last().unwrap()).unwrap()["outcome"],
+        "failed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -349,13 +634,16 @@ async fn media_command_sets_dir_and_lists_files() {
         .await;
     assert_eq!(set_res.code, 0, "stderr: {}", set_res.stderr);
     let json = set_res.json();
-    assert_eq!(json["items"].as_array().unwrap().len(), 1);
-    assert_eq!(json["items"][0]["name"], "shot.png");
+    assert_eq!(json["items"].as_array().unwrap().len(), 2);
+    assert_eq!(json["items"][0]["name"], "notes.txt");
+    assert_eq!(json["items"][1]["name"], "shot.png");
 
     // Subsequent call without --set reads the persisted folder.
     let get_res = c.aic(&["media", "demo", "--json"]).await;
     assert_eq!(get_res.code, 0);
-    assert_eq!(get_res.json()["items"][0]["name"], "shot.png");
+    let listed = get_res.json();
+    assert_eq!(listed["items"][0]["name"], "notes.txt");
+    assert_eq!(listed["items"][1]["name"], "shot.png");
 
     // `aic wait` settles immediately when no card is running.
     let wait_res = c.aic(&["wait", "demo", "--timeout", "10", "--json"]).await;

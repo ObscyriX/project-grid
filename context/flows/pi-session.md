@@ -15,13 +15,16 @@ The protocol is Pi's RPC mode: [overview](https://docs.pi.dev/latest/rpc), [comm
 
 1. **Build the command** — `core/pi/src/launch.rs` (`build_command`)
    - In: a `SessionSpec`: the Pi command, working folder, session ID, session folder, and optionally a model, a tool list, a reasoning-effort thinking level, a system-prompt file, skill folders and environment variables.
-   - Does: produces the program and its arguments: `--mode rpc --session-id <id> --session-dir <dir>`, then `--model`, `--tools` (joined with commas), `--thinking <level>`, `--append-system-prompt <file>` (or `--system-prompt <file>` when the spec says the file replaces Pi's own prompt) and one `--skill <dir>` per folder, each only when given. Only names and paths go on the command line, never free text.
+   - Does: produces the program and its arguments: `--mode rpc --session-id <id> --session-dir <dir>`, then `--model`, `--tools` (joined with commas), `--thinking <level>`, `--append-system-prompt <file>` and one `--skill <dir>` per folder, each only when given. `SessionSpec` has no replacement flag.
+   - The engine's own prompt therefore stays first. Only names and paths go on the command line, never free text.
    - Out: a `LaunchCommand`: program, arguments, working folder, environment.
    - Fails: `InvalidSpec` when the Pi command is empty, or the session ID is empty, has a character other than letters, digits, `.`, `_` and `-`, or does not start and end with a letter or digit. All errors in this flow are cases of `PiError`, in `core/pi/src/error.rs`.
 
 2. **Start the process** — `core/pi/src/session.rs` (`PiSession::start`), exported through `core/pi/src/lib.rs`, which only declares the modules and re-exports their public names
-   - In: a `LaunchCommand`.
+   - In: a `LaunchCommand` and optional engine-neutral `AgentProcessOwner` plus `AgentProcessLifecycle`.
    - Does: starts the program in the working folder with stdin, stdout and stderr as pipes, and with the command's environment variables added to the core's own. Begins reading stdout (step 3) and stderr at once, and never stops reading either, because Pi stalls when its output is not read.
+   - Does: prepares the command through the lifecycle, spawns it, and immediately hands the child handle to `attach`. `core/pi` receives only an opaque engine handle and sees no OS process API.
+   - Does: an attach error emits `ProcessTrackingFailed` before normal session events. The engine continues without process tracking.
    - Out: a `PiSession` handle and the receiving end of its event stream.
    - Fails: `StartFailed` with the system's error text when the program cannot be started.
 
@@ -51,7 +54,8 @@ The protocol is Pi's RPC mode: [overview](https://docs.pi.dev/latest/rpc), [comm
 
 7. **Stop** — `core/pi/src/session.rs` (`PiSession::stop`)
    - In: a grace period.
-   - Does: closes stdin, which asks Pi to shut down in an orderly way, and waits. If the process is still running when the grace period ends, kills it together with the processes it started.
+   - Does: closes stdin, asks the engine to shut down in an orderly way, and waits. This path can leave classified Background processes alive.
+   - Does: after grace, asks the opaque lifecycle to force-stop the engine tree. The host uses the Job Object or process group so a `cmd` wrapper cannot leave the real engine running.
    - Out: the exit code, or none if it was killed. Step 6 still sends `Exited`.
    - Fails: nothing; stopping a session that has already ended returns its exit code.
 
@@ -65,6 +69,7 @@ The protocol is Pi's RPC mode: [overview](https://docs.pi.dev/latest/rpc), [comm
   - two commands waiting at once each get their own response;
   - a rejected command gives `CommandRejected`; on the `silent` scenario, which answers nothing, a command gives `Timeout`;
   - `stop` on `silent`, which ignores its stdin closing, kills it after the grace period and returns no exit code;
+  - the lifecycle receives prepare, attach and force-tree-stop calls without exposing an OS handle to the package; an attach failure still gives a working session and `ProcessTrackingFailed`;
   - `abort` during `slow` ends the run with `agent_settled` and `aborted: true`;
   - `garbage` gives one `BadRecord` event and loses no good record;
   - `big` arrives whole;
@@ -78,3 +83,5 @@ The protocol is Pi's RPC mode: [overview](https://docs.pi.dev/latest/rpc), [comm
 - 2026-12-19 [must] Only names and file paths go on Pi's command line, never free text, because quoting differs between Linux, `cmd` and PowerShell and this command will later be run over SSH.
 - 2026-12-19 [active] Event numbers belong to one running process and start again at 1 after a restart. Numbering that lasts across restarts is the event log's job, in a later flow.
 - 2026-12-19 [active] Requests that Pi extensions send for a dialog are passed on as ordinary events and not answered in version 1. No extensions are loaded by the tool.
+- 2027-01-01 [must] A supplied prompt is always passed with `--append-system-prompt`; no public session spec can remove the engine's own prompt.
+- 2027-01-01 [must] Process attachment is advisory. Session start continues on attach failure, while forced stop always uses the host lifecycle's whole-tree operation after grace.

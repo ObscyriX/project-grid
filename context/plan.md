@@ -14,6 +14,12 @@ Written 2026-12-19. Status at 16:00 that day: every phase is built, plus network
 - **A device test over working SSH.** The Test button ran real `ssh` once, against a host name that does not exist, and showed SSH's error. It has not been run against a host that answers.
 - **Restart after a drop, bringing remote files home, and remote scripts** were tested against a stand-in device that runs here, not over SSH.
 - **How a real model follows the rules** for notes, plans, scripts and hand-off blocks. The fake Pi only repeats what it is sent.
+- **Portable engine download.** The flow has been checked only with a stand-in install command. The tool has never downloaded the package from a real package registry.
+- **GitHub Copilot token sign-in.** It is not known whether a token saved as an API-key entry is accepted for this provider. The engine docs list `COPILOT_GITHUB_TOKEN`, but the kind of GitHub token it accepts is not known.
+- **Credential refresh.** It is not known when a running engine process re-reads its `auth.json` file.
+- **Custom-provider credentials.** It is not verified that the engine takes a custom gateway's key from `auth.json`. If it does not, the fallback would be a literal `apiKey` in `models.json`; this is not chosen yet and would make that file a second secret file.
+- **System certificates.** It is not verified that every Node.js release from 22.19 up knows `--use-system-ca`.
+- **Linux.** None of the portable download, provider sign-in or system-certificate work has run on Linux.
 
 ## Goal
 
@@ -23,11 +29,12 @@ Cards may be used for coding or for other kinds of task, so the core assumes not
 
 ## What the human sets up
 
-The tool assumes all of this is already done and does none of it:
+The human provides:
 
-- Pi is installed on every device where agents run, and `pi` starts from a shell.
-- Pi is configured for the custom gateway (OpenAI-compatible), so `pi --model <name>` works.
-- SSH access to each remote device works without a password prompt (key or agent).
+- Node.js 22.19 or newer on the core's device.
+- Either the portable engine downloaded from the page, or an engine already installed on the core's device.
+- A built-in provider token or a custom gateway address and token entered in the page, or an engine already configured with a provider.
+- On every remote device where an agent runs, the engine installed and SSH access that works without a password prompt (key or agent). The tool still never sets up either one.
 
 The Devices dialog has a Test button that runs `pi --version` on a device and shows what came back. The tool does not try to fix a device that fails.
 
@@ -58,6 +65,8 @@ Left out:
 - One screen showing several backends at once.
 - An MCP server. The command line comes first; see "Use by other tools".
 - Storing secrets.
+
+As of 2027-01-01 one kind of secret is stored: model-provider tokens in the portable engine's private auth file (see [provider-login](./flows/provider-login.md)). Nothing else is stored.
 
 ## Layout
 
@@ -106,6 +115,7 @@ Found on 2026-12-19 by reading this plan against the code. The plan's text below
 
 - **Checking each device at startup** was planned and is now a Test button in the Devices dialog instead, so starting the core never waits on a machine that is switched off. A card whose engine cannot start still shows as failed with the reason when it is first used.
 - **Holding a model change until a run ends.** "Model picker" says a change made during a run is applied when the run settles. The change is sent to the engine at once; what Pi does with it in the middle of a run is not known.
+- **2027-01-01 — Provider and gateway sign-in server.** The `/api/providers` routes, `core/pi/src/auth.rs` and `core/pi/src/gateway.rs` are being added for API token-paste sign-in. The GitHub Copilot/Microsoft credential is accepted only as a pasted API token; no OAuth or terminal/browser login is started.
 
 ## Look and UI libraries
 
@@ -123,6 +133,8 @@ Found on 2026-12-19 by reading this plan against the code. The plan's text below
 | Border | `#242526` |
 | Input border | `#333536` |
 | Focus ring | `#3994bcb3` |
+
+On 2027-01-01 the human chose a light theme and a Light / Dark / System switch; the existing palette stays as the Dark theme (see [ui](./flows/ui.md)).
 
 **What is copied.** The look and arrangement of the Copilot agent window: the left sidebar list, the chat thread, tool calls folded to one line, the input box, the model picker. The card canvas is our own and copies nothing. The Copilot name, logo and source code are not used; the UI is rebuilt to look alike.
 
@@ -434,6 +446,8 @@ Per [AGENTS.md](../AGENTS.md), each part gets a flow file in [flows/](./flows/),
 | `debug-log.md` | In debug mode, the files of one run and the shape of each line | `card-runtime`, `server-api` |
 | `card-runtime.md` | Start and stop cards, log and send their events, keep status, refresh plans, carry out hand-offs | `server-api` |
 | `server-api.md` | The HTTP and WebSocket API, import, and the `aic-server` program | UI, command line |
+| `engine-install.md` | Human-requested portable engine download, status, removal and command resolution | UI, `server-api`, `pi-engine` |
+| `provider-login.md` | List token-based providers, save or remove a token, and keep credentials private | UI, `server-api`, `pi-engine` |
 | `project-git.md` | Commit, push, fetch and pull a project's context files; clone for an import | UI |
 | `cli.md` | The command-line client: list, send, status, read, stop | Other tools and agents |
 | `ui.md` | The page: sidebar, cards, chat, sub-cards, popups, git panel | The human |
@@ -549,7 +563,15 @@ Windows as an SSH target still needs a second Windows device, or an SSH server o
 - 2026-12-19 [active] Use Pi as the agent and build only the UI and the connection layer. A Rust agent loop is reconsidered only if Pi's RPC, licence or Node.js requirement blocks us.
 - 2026-12-19 [must] UI code and core code stay separate and meet only at the HTTP and WebSocket API, because a desktop app may wrap them later.
 - 2026-12-19 [must] The backend can be on the same device or a different one. Both remote setups (A and B) and both systems (Windows and Linux) are supported.
-- 2026-12-19 [must] The tool does not install or configure Pi, the gateway or SSH. The human does that; the tool assumes it and reports clearly when something is missing.
+- 2026-12-19 [replaced] The tool does not install or configure Pi, the gateway or SSH. The human does that; the tool assumes it and reports clearly when something is missing.
+- 2027-01-01 [must] The tool downloads a portable engine only when the human presses the button. It still never sets up SSH. The human chose a local, explicit download rather than a startup requirement or a remote install.
+- 2027-01-01 [must] The tool stores model-provider tokens only in owner-only files in the portable engine's private agent folder. A token is never returned by an API, logged, put in an event, `project.json` or git, or passed on a command line.
+- 2027-01-01 [active] The page signs in to a custom OpenAI-compatible gateway by taking its address and token, then listing its models. The human chose this because their main model source is their own gateway with several hundred models.
+- 2027-01-01 [active] The page has Light, Dark and System theme choices, with the existing "Dark 2026" palette as Dark. The human chose a light option and the operating-system choice on 2027-01-01.
+- 2027-01-01 [active] User Chat is read-only apart from creating a worker card through the one server-owned action. The human chose this boundary because a text prompt cannot safely promise actions that the server does not carry out.
+- 2027-01-01 [active] Card and lead system prompts say only what the tool actually does, and nothing more, following [assign-and-report](./flows/assign-and-report.md) steps 3a to 3c. The human chose truthful, bounded prompts to remove unsupported promises.
+- 2027-01-01 [must] The engine's product name is not shown in the page, in the output and help of `aic-server` and `aic`, in Windows scripts' messages, in README.md or in skills/aic/SKILL.md. Crate, file, binary and code names keep it, because internal names are not user-facing.
+- 2027-01-01 [active] For this batch, sub-agents write the flow files and tests, and the lead agent only orchestrates and checks them. The human asked for that on 2027-01-01; this differs from the AGENTS.md model rule that says the lead writes them.
 - 2026-12-19 [active] The gateway is OpenAI-compatible.
 - 2026-12-19 [active] Keep the flow-file rules in [AGENTS.md](../AGENTS.md): each part stops for approval before code is written.
 - 2026-12-19 [active] Assignments are a marked block in the lead's reply, not a CLI, so nothing is installed on the agent's device.
@@ -593,3 +615,11 @@ Windows as an SSH target still needs a second Windows device, or an SSH server o
 - 2026-12-19 [active] A card shows its model at the bottom right as route and model name, so two accounts with the same model do not look alike. Asked for by the human.
 - 2026-12-19 [active] A project can be created new, from a local folder, or from a git address. A folder holding a `project.json` is imported as a project; any other folder becomes the working folder of a new project.
 - 2026-12-19 [active] Reuse before building: Beads for tasks and git worktrees for parallel work, when version 1 shows they are needed.
+- 2027-01-01 [active] Node.js 22.19 or newer must already be present on the core's device. Grid checks and reports it; downloading a portable Node.js is not built.
+- 2027-01-01 [active] Local engine resolution is the human's `--engine-command`, then the installed portable copy, then the command on PATH. Existing PATH and remote-device setups keep working.
+- 2027-01-01 [active] The portable copy uses `<root>/engine/agent` as its agent directory. It does not read a gateway from the user's ordinary agent directory; the page configures custom gateways in the isolated folder instead.
+- 2027-01-01 [active] Cards on another device use that device's installed engine and credentials. Grid does not copy or install the portable engine there.
+- 2027-01-01 [active] Portable-engine download and provider sign-in are available through the page and HTTP API only. The `aic` client gets no install or sign-in commands.
+- 2027-01-01 [must] Everything that knows the package name, package command, auth file, provider IDs, environment variables or credential shape stays in `core/pi`.
+- 2027-01-01 [active] A separate git worktree for a task is optional and chosen per task, never required. Tasks are not always coding tasks, and a working folder is not always a git repository. This fits the "Parallel work" section, which already says a worktree per worker suits code only. Nothing in the tool creates a worktree today.
+- 2027-01-01 [active] Provider and custom-gateway sign-in uses API token paste and is built on the server. The human chose GitHub Copilot/Microsoft credentials and custom gateways as opaque tokens; no OAuth or terminal login is started. The provider dialog saves credentials in the portable engine's private agent folder and reports only non-secret status.

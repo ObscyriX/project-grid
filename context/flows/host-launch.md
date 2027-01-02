@@ -5,7 +5,7 @@
 **Ends with:** A command to start locally (`ssh ...` for a remote card), or a file read or written on the card's device.
 **Model:** mai-code-2
 
-All code is `core/host/src/lib.rs`. It is the only package that knows how to quote for a remote shell. The human sets up SSH so that it logs in without asking anything; the tool passes `-o BatchMode=yes`, so a login that would ask fails instead of hanging.
+All command, device and operating-system process knowledge is in `core/host/src/lib.rs` and `core/host/src/process.rs`. This is the only package that knows how to quote for a remote shell or use a Job Object/process group. The human sets up SSH so that it logs in without asking anything; the tool passes `-o BatchMode=yes`, so a login that would ask fails instead of hanging.
 
 ## Steps
 
@@ -41,11 +41,33 @@ All code is `core/host/src/lib.rs`. It is the only package that knows how to quo
 6. **Find the home folder and join paths** — (`ssh_home_command`, `Host::home`, `Host::join`)
    - Does: `home` returns the user's home folder on the card's device, trimmed. `join` joins with `/` for Linux and `\` for Windows; `LocalHost` joins the way this system does.
 
+7. **Prepare and attach a local engine** — `Cargo.lock`, `core/host/Cargo.toml`, `core/pi/Cargo.toml`, `core/host/src/process.rs`, `core/host/src/lib.rs` (`AgentProcessLifecycle` implementation, `SystemProcessTracker`)
+   - In: an engine command, a spawned child handle and `AgentProcessOwner`.
+   - Does: `core/host/Cargo.toml` adds `aic-agent` only for the engine-neutral lifecycle trait. `core/agent/Cargo.toml` enables tokio's process types for that trait.
+   - Does: on Windows, creates a Job Object and immediately assigns the spawned root; it does not use `CREATE_SUSPENDED`. `core/host/Cargo.toml` adds the already-locked `windows-sys 0.61.2` Foundation, JobObjects and Threading features. On Linux it sets a new process group.
+   - Does: returns only an opaque engine handle to `core/pi`. Attach errors are included in the handle and are non-fatal; the card continues with `tracking:false`.
+   - Out: a tracked engine identity or a same-shaped untracked identity.
+   - Fails: spawn remains the engine package's failure. A host attachment error is returned to the runtime as visible diagnostic data.
+
+8. **Classify and stop Grid-owned processes** — `core/host/src/process.rs` (`ProcessRegistry`, `SystemProcessTracker`)
+   - In: shell `command_started`/`command_finished` times, process identities and an opaque Background stop ID.
+   - Does: a process is Background when it started inside a shell window or has a tracked Background ancestor. One top-most row owns its descendants; other job/group members are engine-owned.
+   - Does: stop rescans the row. Exited members count as stopped and a PID with a different start time is skipped as not ours; every still-matching process is stopped.
+   - Does: orderly engine stop may leave Background. Force stop uses the whole Windows job or Linux group, retaining wrapper-safe behaviour.
+   - Out: aggregate process snapshots and stop results. No arbitrary PID can enter the registry.
+   - Fails: 500 only when matching processes remain after the stop. An escaped or already-exited process is not rediscovered from PID or parent walks.
+
 ## Tests
 
 - `core/host/tests/host.rs`: the exact command for Linux and Windows targets; every refused value; local file read and write; local folder creation and the command built for a remote one; listing folders locally and the command built for a remote one; an unreachable host failing without hanging.
+- `core/host/tests/process.rs`: Windows Job attachment without suspension, attach failure as non-fatal, shell-window and later-ancestor classification, engine-owned helpers outside the window, child-count and aggregate metrics, stop after an already-exited descendant, PID-reuse pure classification, unknown IDs, and ordinary versus forced stop.
 
 ## Decisions
 
 - 2026-12-19 [must] Only names and paths are passed on a remote command line. Free text, such as a system prompt, goes in a file.
 - 2026-12-19 [active] Nothing in this flow has been run against a real SSH server. The tests check the commands that are built, not that a remote shell accepts them. The Windows forms are the least certain.
+- 2027-01-01 [must] `core/host` owns all operating-system process knowledge. Other packages use only the small engine-lifecycle and registry interfaces.
+- 2027-01-01 [must] Windows uses the already-locked `windows-sys 0.61.2` Job Object APIs and does not use `CREATE_SUSPENDED`.
+- 2027-01-01 [must] The existing target-Unix `libc 0.2.191` dependency moves from `core/pi` to `core/host`; Linux process knowledge no longer lives in the engine package.
+- 2027-01-01 [replaced] Background stop required every represented process to retain its identity or the whole stop failed.
+- 2027-01-01 [must] Background stop rescans, skips gone/reused identities, and stops every matching member. Force engine stop uses the complete tracked job or process group.

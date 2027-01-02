@@ -1,9 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { BookOpen, Copy, GitBranch, LayoutGrid, Loader2, Maximize2, MessageSquareOff, Plus, RefreshCw, RotateCcw, FolderOpen } from 'lucide-react'
+import { BookOpen, Copy, ChevronDown, FileText, FolderOpen, GitBranch, LayoutGrid, Loader2, Maximize2, MessageSquareOff, MonitorCog, MoreHorizontal, Plus, RefreshCw, RotateCcw, Settings } from 'lucide-react'
 import { toast } from 'sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import {
   Dialog,
   DialogContent,
@@ -15,6 +23,11 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import {
   Select,
   SelectContent,
@@ -28,6 +41,9 @@ import { fitView, panBy, resetView, zoomAt, type Viewport } from '../state/viewp
 import { clearViewport, loadViewport, saveViewport } from '../state/viewportStore'
 import { Card } from './Card'
 import { MediaViewerCard } from './MediaViewerCard'
+import { DevicesDialog } from '../shell/DevicesDialog'
+import { SettingsDialog } from '../shell/SettingsDialog'
+import { PromptsDialog } from '../dialogs/PromptsDialog'
 
 type Props = {
   onNewProject: () => void
@@ -39,6 +55,9 @@ export function Board({ onNewProject, onGit }: Props) {
   const detail = useApp((state) => state.detail)
   const projectId = detail?.project.id ?? null
   const [addOpen, setAddOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [promptsOpen, setPromptsOpen] = useState(false)
+  const [devicesOpen, setDevicesOpen] = useState(false)
   const [cloneOpen, setCloneOpen] = useState(false)
   const [cloneName, setCloneName] = useState('')
   const [cloneBusy, setCloneBusy] = useState(false)
@@ -90,14 +109,6 @@ export function Board({ onNewProject, onGit }: Props) {
   const hasCanvas = detail !== null
 
   useEffect(() => {
-    if (viewState.project === projectId) return
-    setViewState({
-      project: projectId,
-      view: projectId ? loadViewport(projectId) : resetView(),
-    })
-  }, [projectId, viewState.project])
-
-  useEffect(() => {
     const element = canvasRef.current
     if (!element) return
     const onWheel = (event: WheelEvent) => {
@@ -123,7 +134,7 @@ export function Board({ onNewProject, onGit }: Props) {
       <div className="grid flex-1 place-items-center p-8">
         <div className="text-center">
           <h1 className="font-heading mb-2 text-xl">
-            Welcome to aic
+            Welcome to Grid
           </h1>
           <p className="mb-4 text-sm text-muted-foreground">
             Create a project to start an agent card.
@@ -226,48 +237,98 @@ export function Board({ onNewProject, onGit }: Props) {
 
   return (
     <section className="flex min-h-0 min-w-0 max-w-full flex-1 flex-col overflow-hidden">
-      <div className="flex h-12 shrink-0 items-center justify-between border-b px-4">
+      <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5">
         <div className="min-w-0">
           <h1 className="truncate font-heading font-medium">
             {detail.project.name}
           </h1>
         </div>
-        <div className="flex gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={async () => {
-              setMemoryOpen(true)
-              if (api && projectId) {
-                setMemoryBusy(true)
-                try {
-                  setMemoryText(await api.projectMemory(projectId))
-                } catch {
-                  setMemoryText('')
-                } finally {
-                  setMemoryBusy(false)
-                }
-              }
-            }}
-          >
-            <BookOpen />
-            Memory
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              setCloneName(`${detail.project.name} Copy`)
-              setCloneError('')
-              setCloneOpen(true)
-            }}
-          >
-            <Copy />
-            Clone
-          </Button>
+        <div className="flex min-w-0 items-center gap-2">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" size="sm">
+                Project
+                <ChevronDown />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuLabel>Project actions</DropdownMenuLabel>
+              <DropdownMenuItem
+                onSelect={async () => {
+                  setMemoryOpen(true)
+                  if (api && projectId) {
+                    setMemoryBusy(true)
+                    try {
+                      setMemoryText(await api.projectMemory(projectId))
+                    } catch {
+                      setMemoryText('')
+                    } finally {
+                      setMemoryBusy(false)
+                    }
+                  }
+                }}
+              >
+                <BookOpen />
+                Memory
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setPromptsOpen(true)}>
+                <FileText />
+                Project prompts
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => {
+                  setCloneName(`${detail.project.name} Copy`)
+                  setCloneError('')
+                  setCloneOpen(true)
+                }}
+              >
+                <Copy />
+                Clone
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setSettingsOpen(true)}>
+                <Settings />
+                Project settings
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setDevicesOpen(true)}>
+                <MonitorCog />
+                Project devices
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>Reset</DropdownMenuLabel>
+              <DropdownMenuItem
+                disabled={resetBusy}
+                onSelect={() => {
+                  if (!api || !projectId) return
+                  setResetBusy(true)
+                  void api
+                    .resetProjectStatus(projectId)
+                    .then(async (res) => {
+                      await useApp.getState().refreshDetail()
+                      toast.success(`Reset status on ${res.cards.length} card${res.cards.length === 1 ? '' : 's'}`)
+                    })
+                    .catch((caught) => {
+                      toast.error(caught instanceof Error ? caught.message : 'Could not reset status')
+                    })
+                    .finally(() => setResetBusy(false))
+                }}
+              >
+                <RotateCcw />
+                Reset status
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                variant="destructive"
+                disabled={resetBusy}
+                onSelect={() => setResetChatsOpen(true)}
+              >
+                <MessageSquareOff />
+                Reset chats
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button
             variant={showMedia ? 'secondary' : 'outline'}
             size="sm"
+            className="max-[1100px]:hidden"
             onClick={toggleMedia}
           >
             <FolderOpen />
@@ -276,6 +337,7 @@ export function Board({ onNewProject, onGit }: Props) {
           <Button
             variant="outline"
             size="sm"
+            className="max-[1100px]:hidden"
             disabled={refreshBusy}
             onClick={() => {
               setRefreshBusy(true)
@@ -296,44 +358,136 @@ export function Board({ onNewProject, onGit }: Props) {
           <Button
             variant="outline"
             size="sm"
-            disabled={resetBusy}
-            onClick={() => {
-              if (!api || !projectId) return
-              setResetBusy(true)
-              void api
-                .resetProjectStatus(projectId)
-                .then(async (res) => {
-                  await useApp.getState().refreshDetail()
-                  toast.success(`Reset status on ${res.cards.length} card${res.cards.length === 1 ? '' : 's'}`)
-                })
-                .catch((caught) => {
-                  toast.error(caught instanceof Error ? caught.message : 'Could not reset status')
-                })
-                .finally(() => setResetBusy(false))
-            }}
+            className="max-[1100px]:hidden"
+            onClick={onGit}
           >
-            <RotateCcw />
-            Reset status
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={resetBusy}
-            onClick={() => setResetChatsOpen(true)}
-          >
-            <MessageSquareOff />
-            Reset chats
-          </Button>
-          <Button variant="outline" size="sm" onClick={onGit}>
             <GitBranch />
             Git
           </Button>
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    className="hidden max-[1100px]:inline-flex"
+                    aria-label="More project actions"
+                  >
+                    <MoreHorizontal />
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent>More project actions</TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuLabel>More project actions</DropdownMenuLabel>
+              <DropdownMenuItem onSelect={toggleMedia}>
+                <FolderOpen />
+                Media
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={refreshBusy}
+                onSelect={() => {
+                  setRefreshBusy(true)
+                  void Promise.all([
+                    useApp.getState().refreshProjects(),
+                    useApp.getState().refreshDetail(),
+                  ])
+                    .catch((caught) => {
+                      toast.error(caught instanceof Error ? caught.message : 'Could not refresh cards')
+                    })
+                    .finally(() => setRefreshBusy(false))
+                }}
+              >
+                <RefreshCw className={refreshBusy ? 'animate-spin' : undefined} />
+                Refresh
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={onGit}>
+                <GitBranch />
+                Git
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <Button size="sm" onClick={() => setAddOpen(true)}>
             <Plus />
             Add card
           </Button>
         </div>
       </div>
+      {cards.length > 0 && (
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-b bg-card/40 px-3 py-1.5">
+          <span
+            className="rounded-md border bg-background px-2 py-1 text-xs tabular-nums text-muted-foreground"
+            aria-label={`Zoom ${Math.round(view.scale * 100)} percent`}
+          >
+            {Math.round(view.scale * 100)}%
+          </span>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="outline"
+                size="sm"
+                className="max-[1100px]:hidden"
+                onClick={fitCards}
+              >
+                <LayoutGrid />
+                Auto-arrange
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              Cards are arranged automatically. This fits them in view.
+            </TooltipContent>
+          </Tooltip>
+          <Button
+            variant="outline"
+            size="sm"
+            className="max-[1100px]:hidden"
+            onClick={fitCards}
+          >
+            <Maximize2 />
+            Fit cards
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="max-[1100px]:hidden"
+            onClick={() => changeView(() => resetView(), false)}
+          >
+            <RotateCcw />
+            Reset view
+          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="outline"
+                size="sm"
+                className="hidden max-[1100px]:inline-flex"
+              >
+                Canvas controls
+                <ChevronDown />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuItem
+                title="Cards are arranged automatically. This fits them in view."
+                onSelect={fitCards}
+              >
+                <LayoutGrid />
+                Auto-arrange
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={fitCards}>
+                <Maximize2 />
+                Fit cards
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => changeView(() => resetView(), false)}>
+                <RotateCcw />
+                Reset view
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      )}
       <div
         ref={canvasRef}
         className={`relative min-h-0 min-w-0 max-w-full flex-1 touch-none overflow-hidden ${
@@ -407,33 +561,16 @@ export function Board({ onNewProject, onGit }: Props) {
                 </div>
               )}
             </div>
-            <div
-              className="absolute right-3 top-3 z-10 flex items-center gap-2"
-              onPointerDown={(event) => event.stopPropagation()}
-            >
-              <span className="rounded-md border bg-background/80 px-2 py-1 text-xs tabular-nums text-muted-foreground">
-                {Math.round(view.scale * 100)}%
-              </span>
-              <Button variant="outline" size="sm" onClick={fitCards}>
-                <LayoutGrid />
-                Auto-arrange
-              </Button>
-              <Button variant="outline" size="sm" onClick={fitCards}>
-                <Maximize2 />
-                Fit cards
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => changeView(() => resetView(), false)}
-              >
-                <RotateCcw />
-                Reset view
-              </Button>
-            </div>
           </>
         )}
       </div>
+      <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
+      <PromptsDialog
+        open={promptsOpen}
+        onOpenChange={setPromptsOpen}
+        project={projectId ?? undefined}
+      />
+      <DevicesDialog open={devicesOpen} onOpenChange={setDevicesOpen} />
       <Dialog open={resetChatsOpen} onOpenChange={setResetChatsOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>

@@ -7,10 +7,14 @@
 
 `<root>` is `AIC_HOME` when set, otherwise `.aic` in the user's home folder. All code is `core/store/src/lib.rs`.
 
+The store owns the layout but not the contents of `tasks.db`; that database is owned only by [task queue](./task-queue.md)'s `core/tasks`.
+
 ```
 <root>/projects/<project>/
   project.json        the Project, as indented JSON
-  .gitignore          chats/, work/ and cards/*/system-prompt.md
+  prompts.json        optional sparse project prompt overrides
+  .gitignore          chats/, work/, cards/*/system-prompt.md and private task database files
+  tasks.db            task queue owned by core/tasks
   cards/<card>/       prompt.md, notes.md, notes-detail.md, plan.md, scripts/<name>/SKILL.md
   chats/<card>/       events.jsonl (the event log); the engine's own session files
   scripts/<name>/     scripts shared by every card
@@ -29,9 +33,13 @@
    - Does: lists every folder holding a readable `project.json`, sorted by name without regard to case; folders without one are skipped. Saving writes the whole file.
    - Fails: `NotFound` for an unknown project.
 
-3. **Cards** — (`add_card`, `update_card`, `remove_card`, `is_thinking_level`)
+3. **Cards** — (`add_card`, `update_card`, `remove_card`, `is_thinking_level`, `Card`)
+   - In: a `NewCard` or existing card.
    - Does: a new card's ID is the slug of its name; it gets engine `pi`, device `local`, `thinking: null` (the engine's default) and its folder. Updating replaces the card with the same ID. Removing takes the card out of the project and leaves its folders on disk, so a card added later under the same name picks up the old chat and notes. `thinking` is one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or null, and `is_thinking_level` says whether a word is one of them.
-   - Fails: `Invalid` for an empty ID; `NameTaken` for an ID in use; `NotFound` for an unknown parent or card; `LimitReached` when the project already has `max_cards` cards; `InUse` when removing the project's only card, or a card that other cards have as their parent.
+   - `Card.kind` is `ai` or `runner`, defaulting to `ai` when absent. Runner cards have no model or AI prompt. `replace_system_prompt` is ignored for old files.
+   - Out: a saved `Card`, or a removed ID.
+   - Fails: `Invalid` for an empty ID; `NameTaken` for an ID in use; `NotFound` for an unknown parent or card; `LimitReached` for the card cap; `InUse` for the only card or a parent.
+   - The server checks [task queue](./task-queue.md) first and may refuse removal with 409 for an unfinished target or a waiting task session.
 
 4. **Card files** — (`read_card_file`, `write_card_file`, `card_file_path`)
    - Does: reads or writes one of the four card files. A file that does not exist yet reads as empty text.
@@ -50,14 +58,23 @@
 7. **Plan text** — (`parse_plan`)
    - Does: reads checklist lines, at any indent, starting `- ` or `* `: `[ ]` is todo, `[~]` is doing, `[x]` or `[X]` is done. Other lines are ignored.
 
-8. **Import** — (`import_project`)
+8. **Import and clone-template** — (`import_project`, `clone_project_template`)
    - In: a folder.
    - Does: when it holds a `project.json`, copies the folder into the projects folder under the project's ID, leaving out `chats/`, `work/` and `.git`, then makes empty `chats/` and `work/`.
+   - A project's optional `prompts.json` is copied by import and by clone-template because it is part of the versioned project behaviour. Clone-template still leaves chat, notes and plan history out.
+   - `tasks.db`, `tasks.db-wal`, and `tasks.db-shm` are never imported or cloned. Existing-project loads add them to `.gitignore` without replacing custom lines.
+   - Out: an imported or cloned `Project`.
    - Fails: `NotAProject` without a `project.json`; `NameTaken` when that ID exists.
+
+9. **Prompt overrides** — (`load_global_prompts`, `load_project_prompts`, `save_global_prompts`, `save_project_prompts`)
+   - In: `<root>/prompts.json`, or a known project's `<project>/prompts.json`.
+   - Does: owns all reads and atomic replacements of sparse key-to-text prompt objects. A missing file is an empty map. See [prompts](./prompts.md), step 3.
+   - Out: a `PromptOverrides` map, or a saved file.
+   - Fails: broken JSON, unreadable files and failed replacements are store errors visible to the caller; they never become an empty fallback.
 
 ## Tests
 
-- `core/store/tests/store.rs`: every step above, including numbering after a restart, limits, skipped folders, the thinking field round-tripping, and what import leaves out.
+- `core/store/tests/store.rs`: every step above, including numbering, limits, `Card.kind` compatibility, task-file `.gitignore` updates on new and existing projects, old prompt compatibility, prompt JSON, and what import or clone-template leaves out.
 
 ## Decisions
 
@@ -66,3 +83,7 @@
 - 2026-12-19 [active] `cards/*/system-prompt.md` is ignored by git. The runtime writes it for the engine from the card's own prompt plus the tool's rules, and it holds paths that differ from one device to the next.
 - 2026-12-19 [active] Removing a card keeps its files, so a mistake can be undone by hand.
 - 2026-12-19 [active] Import leaves `.git` behind; a project brought in by `git clone` keeps it because the clone is made in place (see [project-git](./project-git.md)).
+- 2027-01-01 [must] `prompts.json` files are owned and atomically replaced only by the store. A broken prompt file is an error, never silent fallback.
+- 2027-01-01 [active] Project prompt overrides stay in git, and are copied by project import and clone-template.
+- 2027-01-01 [must] Task SQLite files are private to one project copy. They are ignored for new and existing projects and omitted by import and clone.
+- 2027-01-01 [must] Card removal cannot orphan an unfinished targeted task or a waiting task's required session.

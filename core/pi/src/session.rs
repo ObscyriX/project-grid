@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aic_agent::{AgentProcessLifecycle, AgentProcessOwner, EngineProcess};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
@@ -25,6 +26,9 @@ pub struct SessionEvent {
 pub enum EventKind {
     Pi(serde_json::Value),
     BadRecord(String),
+    ProcessTrackingFailed {
+        text: String,
+    },
     Exited {
         code: Option<i32>,
         stderr_tail: String,
@@ -40,6 +44,8 @@ pub struct PiSession {
 impl PiSession {
     pub async fn start(
         cmd: LaunchCommand,
+        process_owner: Option<AgentProcessOwner>,
+        process_lifecycle: Option<Arc<dyn AgentProcessLifecycle>>,
     ) -> Result<(PiSession, UnboundedReceiver<SessionEvent>), PiError> {
         let mut command = tokio::process::Command::new(cmd.program);
         command
@@ -52,11 +58,9 @@ impl PiSession {
         for (key, value) in cmd.env {
             command.env(key, value);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.as_std_mut().process_group(0);
-        }
+        let prepared = process_lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.prepare(&mut command));
 
         let mut child = command
             .spawn()
@@ -64,16 +68,26 @@ impl PiSession {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| PiError::StartFailed("Pi stdin was not piped".to_string()))?;
+            .ok_or_else(|| PiError::StartFailed("engine stdin was not piped".to_string()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| PiError::StartFailed("Pi stdout was not piped".to_string()))?;
+            .ok_or_else(|| PiError::StartFailed("engine stdout was not piped".to_string()))?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| PiError::StartFailed("Pi stderr was not piped".to_string()))?;
-        let pid = child.id();
+            .ok_or_else(|| PiError::StartFailed("engine stderr was not piped".to_string()))?;
+        let (engine_process, tracking_error) =
+            match (process_lifecycle.clone(), process_owner, prepared) {
+                (Some(lifecycle), Some(owner), Some(prepared)) => {
+                    let attachment = lifecycle.attach(&child, prepared, owner);
+                    (
+                        Some((lifecycle, attachment.engine)),
+                        attachment.tracking_error,
+                    )
+                }
+                _ => (None, None),
+            };
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -84,12 +98,18 @@ impl PiSession {
             next_id: AtomicU64::new(1),
             next_seq: AtomicU64::new(1),
         });
+        if let Some(text) = tracking_error {
+            send_event(
+                &shared,
+                &events_tx,
+                EventKind::ProcessTrackingFailed { text },
+            );
+        }
 
         let stdout_task = tokio::spawn(read_stdout(stdout, shared.clone(), events_tx.clone()));
         let stderr_task = tokio::spawn(read_stderr(stderr, shared.clone()));
         tokio::spawn(run_session(
             child,
-            pid,
             stdin,
             control_rx,
             shared.clone(),
@@ -97,6 +117,7 @@ impl PiSession {
             state_tx,
             stdout_task,
             stderr_task,
+            engine_process,
         ));
 
         Ok((
@@ -120,13 +141,13 @@ impl PiSession {
 
         let object = command
             .as_object_mut()
-            .ok_or_else(|| PiError::Io("a Pi command must be a JSON object".to_string()))?;
+            .ok_or_else(|| PiError::Io("an engine command must be a JSON object".to_string()))?;
         let id_number = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("aic-{id_number}");
         object.insert("id".to_string(), Value::String(id.clone()));
 
         let mut line = serde_json::to_vec(&command)
-            .map_err(|error| PiError::Io(format!("could not encode Pi command: {error}")))?;
+            .map_err(|error| PiError::Io(format!("could not encode engine command: {error}")))?;
         line.push(b'\n');
 
         let (waiter_tx, waiter_rx) = oneshot::channel();
@@ -330,7 +351,6 @@ async fn read_stderr(mut stderr: tokio::process::ChildStderr, shared: Arc<Shared
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     mut child: Child,
-    pid: Option<u32>,
     stdin: ChildStdin,
     mut control: UnboundedReceiver<Control>,
     shared: Arc<Shared>,
@@ -338,6 +358,7 @@ async fn run_session(
     state: watch::Sender<SessionState>,
     stdout_task: JoinHandle<()>,
     stderr_task: JoinHandle<()>,
+    engine_process: Option<(Arc<dyn AgentProcessLifecycle>, EngineProcess)>,
 ) {
     let mut stdin = Some(stdin);
     let mut controls_open = true;
@@ -345,6 +366,9 @@ async fn run_session(
         tokio::select! {
             status = child.wait() => {
                 let code = status.ok().and_then(|status| status.code());
+                if let Some((lifecycle, engine)) = &engine_process {
+                    lifecycle.engine_ended(engine);
+                }
                 finish_session(code, shared, events, state, stdout_task, stderr_task).await;
                 return;
             }
@@ -369,11 +393,18 @@ async fn run_session(
                         let (code, forced) = match timeout(grace, child.wait()).await {
                             Ok(status) => (status.ok().and_then(|status| status.code()), false),
                             Err(_) => {
-                                kill_process_tree(&mut child, pid).await;
+                                if let Some((lifecycle, engine)) = &engine_process {
+                                    let _ = lifecycle.force_stop_tree(engine).await;
+                                } else {
+                                    let _ = child.start_kill();
+                                }
                                 let code = child.wait().await.ok().and_then(|status| status.code());
                                 (code, true)
                             }
                         };
+                        if let Some((lifecycle, engine)) = &engine_process {
+                            lifecycle.engine_ended(engine);
+                        }
                         finish_session(code, shared, events, state, stdout_task, stderr_task).await;
                         let _ = reply.send(if forced { None } else { code });
                         return;
@@ -422,34 +453,6 @@ async fn finish_session(
         .collect::<Vec<_>>()
         .join("\n");
     send_event(&shared, &events, EventKind::Exited { code, stderr_tail });
-}
-
-async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
-    #[cfg(unix)]
-    {
-        if let Some(pid) = pid {
-            let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            if result == 0 {
-                return;
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Some(pid) = pid {
-            let result = tokio::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID"])
-                .arg(pid.to_string())
-                .status()
-                .await;
-            if matches!(result, Ok(status) if status.success()) {
-                return;
-            }
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = pid;
-    let _ = child.start_kill();
 }
 
 async fn wait_for_exit(state: &mut watch::Receiver<SessionState>) -> Result<Option<i32>, PiError> {

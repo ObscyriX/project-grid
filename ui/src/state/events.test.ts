@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AgentEvent, StoredEvent } from '../api/types'
-import { applyEvent, applyEvents, emptyCardView, lastUserText, streamTokensPerSec, type CardView, type ChatItem } from './events'
+import { applyEvent, applyEvents, emptyCardView, lastUserText, streamTokensPerSec, taskEventMatchesCard, taskEventTaskId, type CardView, type ChatItem } from './events'
 
 /** Numbers events after the view's last one, 10 ms apart. */
 function fold(events: AgentEvent[], from: CardView = emptyCardView()): CardView {
@@ -44,6 +44,19 @@ describe('emptyCardView', () => {
       stream_chars: 0,
       assignments: [],
     })
+  })
+})
+
+describe('task live event filtering', () => {
+  it('matches task and question events by exact task id and ignores task events in card chat', () => {
+    const taskEvent: AgentEvent = { type: 'tasks_changed', task_id: 't2', tasks: [] }
+    const questionEvent: AgentEvent = { type: 'question_changed', task_id: 't2', question: {} }
+    expect(taskEventTaskId(taskEvent)).toBe('t2')
+    expect(taskEventMatchesCard(taskEvent, 't2')).toBe(true)
+    expect(taskEventMatchesCard(taskEvent, 't1')).toBe(false)
+    expect(taskEventMatchesCard(questionEvent, 't2')).toBe(true)
+    const view = emptyCardView()
+    expect(applyEvent(view, { seq: 99, at_ms: 1, event: taskEvent })).toBe(view)
   })
 })
 
@@ -336,7 +349,7 @@ describe('waiting for the model', () => {
   })
 
   it('is not ended by a notice, so a retry still shows as waiting', () => {
-    const view = fold([{ type: 'run_started' }, { type: 'user_message', text: 'hi' }, { type: 'notice', text: 'Pi is retrying in 4s (try 1 of 3): 429' }])
+    const view = fold([{ type: 'run_started' }, { type: 'user_message', text: 'hi' }, { type: 'notice', text: 'The engine is retrying in 4s (try 2 of 3): 429' }])
     expect(view.waiting).toBe(true)
   })
 
@@ -365,13 +378,19 @@ describe('notices', () => {
   it('from the engine are warnings; an aborted run is only information', () => {
     const view = fold([
       { type: 'run_started' },
-      { type: 'notice', text: 'Pi is retrying in 4s (try 1 of 3): 429' },
+      { type: 'notice', text: 'The engine is retrying in 4s (try 2 of 3): 429' },
       { type: 'run_settled', aborted: true },
     ])
     expect(view.items).toMatchObject([
-      { kind: 'notice', level: 'warning', text: 'Pi is retrying in 4s (try 1 of 3): 429' },
+      { kind: 'notice', level: 'warning', text: 'The engine is retrying in 4s (try 2 of 3): 429' },
       { kind: 'notice', level: 'info', text: 'Run aborted' },
     ])
+  })
+
+  it('passes a notice text through unchanged', () => {
+    const text = 'The engine is retrying in 4s (try 2 of 3): <message>'
+    const view = fold([{ type: 'notice', text }])
+    expect(view.items[0]).toMatchObject({ kind: 'notice', text })
   })
 })
 

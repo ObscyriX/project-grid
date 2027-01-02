@@ -28,7 +28,9 @@ import {
   ChatSystemMessage,
   WaitingForModel,
 } from './ChatRows'
-import { toThreadMessages } from './convert'
+import { filterChatItemsByTaskId, toThreadMessages } from './convert'
+import { openQuestionsForCard } from '../state/questions'
+import { QuestionCard } from '../cards/QuestionCard'
 
 type Props = {
   cardId: string
@@ -118,15 +120,6 @@ function polishMessages(messages: ThreadMessageLike[]): ThreadMessageLike[] {
   })
 }
 
-/** The waiting row without its own stop button; the chat has one clear Stop control. */
-function WaitingWithoutStop() {
-  return (
-    <div className="[&_button]:hidden">
-      <WaitingForModel />
-    </div>
-  )
-}
-
 const SHOW_THINKING_KEY = 'aic.showThinking'
 
 function loadShowThinking(): boolean {
@@ -145,7 +138,18 @@ export function CardChat({ cardId, onChangeModel }: Props) {
   const card = useApp((state) =>
     state.detail?.project.cards.find((item) => item.id === cardId) ?? null,
   )
+  const questionView = useApp((state) => state.questions)
+  const chatTaskId = useApp((state) => state.chatTaskId)
+  const taskGroups = useApp((state) => state.tasks.groups)
   const isWorker = card?.parent != null
+  const openQuestions = openQuestionsForCard(questionView, cardId)
+  const recentTasks = useMemo(() =>
+    taskGroups
+      .flatMap((group) => group.tasks)
+      .filter((task) => task.card_id === cardId)
+      .sort((a, b) => (b.updated_at_ms - a.updated_at_ms) || a.title.localeCompare(b.title))
+      .slice(0, 8),
+  [cardId, taskGroups])
   const savedThinking = card?.thinking ?? null
   const [directChat, setDirectChat] = useState(false)
   const [stopping, setStopping] = useState(false)
@@ -169,8 +173,10 @@ export function CardChat({ cardId, onChangeModel }: Props) {
   }, [showThinking])
   // A worker card starts locked again whenever another card is shown.
   useEffect(() => {
-    setDirectChat(false)
-    setAttachments([])
+    queueMicrotask(() => {
+      setDirectChat(false)
+      setAttachments([])
+    })
   }, [cardId])
 
   const changeThinking = async (level: string | null) => {
@@ -214,8 +220,11 @@ export function CardChat({ cardId, onChangeModel }: Props) {
   }
   const locked = isWorker && !directChat
   const messages = useMemo(
-    () => polishMessages(toThreadMessages(view.items, { showThinking })),
-    [showThinking, view.items],
+    () => polishMessages(toThreadMessages(
+      filterChatItemsByTaskId(view.items, chatTaskId),
+      { showThinking, taskId: chatTaskId },
+    )),
+    [chatTaskId, showThinking, view.items],
   )
   const retryText = lastUserText(view)
   const retry = useCallback(async () => {
@@ -288,7 +297,7 @@ export function CardChat({ cardId, onChangeModel }: Props) {
         throw caught
       }
     },
-  }), [api, attachments, cardId, messages, projectId, view?.running])
+  }), [api, attachments, cardId, messages, projectId, view.running])
   const runtime = useExternalStoreRuntime(adapter)
 
   return (
@@ -308,6 +317,9 @@ export function CardChat({ cardId, onChangeModel }: Props) {
             // The chat shows one Stop control above the thread, not one in the
             // composer and another in the waiting row.
             '[&_.aui-composer-cancel]:hidden',
+            // The app-owned Attach file control below is the only attachment
+            // entry point in card chat.
+            '[&_.aui-composer-add-attachment]:hidden',
             // A locked worker card keeps its composer out of reach.
             locked && '[&_[data-slot=aui\\_composer-shell]]:hidden',
           ]
@@ -327,15 +339,45 @@ export function CardChat({ cardId, onChangeModel }: Props) {
                 onClick={() => void stopFromControl()}
               >
                 <Square />
-                Stop
+                Stop run
               </Button>
             </div>
           )}
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1.5">
+            <label htmlFor={`chat-task-${cardId}`} className="text-[11px] font-medium text-muted-foreground">
+              Chat
+            </label>
+            <select
+              id={`chat-task-${cardId}`}
+              value={chatTaskId ?? 'direct'}
+              onChange={(event) => {
+                useApp.getState().selectChatTask(
+                  event.target.value === 'direct' ? null : event.target.value,
+                )
+              }}
+              className="h-7 max-w-64 rounded-md border bg-background px-2 text-xs"
+            >
+              <option value="direct">Direct chat</option>
+              {recentTasks.map((task) => (
+                <option key={task.id} value={task.id}>{task.title}</option>
+              ))}
+            </select>
+          </div>
+          {openQuestions.length > 0 && (
+            <div className="shrink-0 space-y-2 border-b p-3">
+              {openQuestions.map((question) => (
+                <QuestionCard key={question.id} question={question} />
+              ))}
+            </div>
+          )}
+          <p className="shrink-0 border-b px-3 py-1 text-[11px] text-muted-foreground">
+            A plain chat message goes to the card&apos;s direct chat and does not answer this question.
+          </p>
           <Thread
             autoFocus={false}
             components={{
               SystemMessage: ChatSystemMessage,
-              BeforeComposer: WaitingWithoutStop,
+              BeforeComposer: WaitingForModel,
             }}
           />
           {!locked && (
@@ -356,14 +398,24 @@ export function CardChat({ cardId, onChangeModel }: Props) {
                 {uploading ? <Loader2 className="size-3 animate-spin" /> : <Paperclip className="size-3" />}
                 Attach file
               </Button>
-              <div className="ml-auto flex flex-wrap items-center gap-2">
-                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+              <div
+                className="ml-auto flex flex-wrap items-center gap-2"
+                role="group"
+                aria-labelledby={`reasoning-group-${cardId}`}
+              >
+                <span
+                  id={`reasoning-group-${cardId}`}
+                  className="flex items-center gap-1 text-[11px] font-medium text-foreground"
+                >
                   <Brain className="size-3.5" />
-                  <span>Thinking</span>
+                  Reasoning
+                </span>
+                <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <span>Enable</span>
                   <Switch
                     checked={savedThinking !== 'off'}
                     disabled={savingThinking}
-                    aria-label="Enable thinking"
+                    aria-label="Enable reasoning"
                     onCheckedChange={(checked) => {
                       void changeThinking(
                         checked ? lastActiveThinkingRef.current : 'off',
@@ -379,7 +431,7 @@ export function CardChat({ cardId, onChangeModel }: Props) {
                   }}
                 >
                   <SelectTrigger
-                    aria-label="Thinking level"
+                    aria-label="Reasoning level"
                     className="h-6 w-28 text-[11px]"
                   >
                     <SelectValue />
@@ -399,16 +451,16 @@ export function CardChat({ cardId, onChangeModel }: Props) {
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
-                      size="icon-xs"
+                      size="xs"
                       variant={showThinking ? 'secondary' : 'ghost'}
-                      aria-label={showThinking ? 'Hide thinking in chat' : 'Show thinking in chat'}
                       onClick={() => setShowThinking((current) => !current)}
                     >
                       {showThinking ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                      {showThinking ? 'Hide reasoning' : 'Show reasoning'}
                     </Button>
                   </TooltipTrigger>
                   <TooltipContent>
-                    {showThinking ? 'Hide thinking in chat' : 'Show thinking in chat'}
+                    {showThinking ? 'Hide reasoning in chat' : 'Show reasoning in chat'}
                   </TooltipContent>
                 </Tooltip>
               </div>
@@ -418,16 +470,21 @@ export function CardChat({ cardId, onChangeModel }: Props) {
                   className="inline-flex items-center gap-1 rounded border bg-background px-1.5 py-0.5 text-[11px]"
                 >
                   <span className="max-w-36 truncate">{file.name}</span>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${file.name}`}
-                    onClick={() =>
-                      setAttachments((current) => current.filter((_, i) => i !== idx))
-                    }
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    <X className="size-3" />
-                  </button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${file.name}`}
+                        onClick={() =>
+                          setAttachments((current) => current.filter((_, i) => i !== idx))
+                        }
+                        className="text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent>Remove {file.name}</TooltipContent>
+                  </Tooltip>
                 </span>
               ))}
             </div>

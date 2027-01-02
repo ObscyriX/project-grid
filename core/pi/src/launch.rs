@@ -12,7 +12,6 @@ pub struct SessionSpec {
     pub tools: Option<Vec<String>>,
     pub thinking: Option<String>,
     pub system_prompt_file: Option<PathBuf>,
-    pub replace_system_prompt: bool,
     pub skill_dirs: Vec<PathBuf>,
     pub env: Vec<(String, String)>,
 }
@@ -28,7 +27,7 @@ pub struct LaunchCommand {
 pub fn build_command(spec: &SessionSpec) -> Result<LaunchCommand, PiError> {
     if spec.pi_command.is_empty() {
         return Err(PiError::InvalidSpec(
-            "the Pi command must not be empty".to_string(),
+            "the engine command must not be empty".to_string(),
         ));
     }
 
@@ -59,19 +58,18 @@ pub fn build_command(spec: &SessionSpec) -> Result<LaunchCommand, PiError> {
         args.extend(["--model".to_string(), model.clone()]);
     }
     if let Some(tools) = &spec.tools {
-        args.extend(["--tools".to_string(), tools.join(",")]);
+        if tools.is_empty() {
+            args.push("--no-tools".to_string());
+        } else {
+            args.extend(["--tools".to_string(), tools.join(",")]);
+        }
     }
     if let Some(thinking) = &spec.thinking {
         args.extend(["--thinking".to_string(), thinking.clone()]);
     }
     if let Some(path) = &spec.system_prompt_file {
         args.extend([
-            if spec.replace_system_prompt {
-                "--system-prompt"
-            } else {
-                "--append-system-prompt"
-            }
-            .to_string(),
+            "--append-system-prompt".to_string(),
             path.to_string_lossy().into_owned(),
         ]);
     }
