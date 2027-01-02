@@ -679,3 +679,39 @@ async fn workflow_commands_create_configure_and_reset_card() {
     assert_eq!(reset.code, 0, "stderr: {}", reset.stderr);
     assert_eq!(reset.json()["state"], "idle");
 }
+
+/*
+Project-delete CLI contract fixed by this test:
+
+aic project-delete <project> — deletes the whole project through the server, which
+stops its cards first. Text mode prints "deleted" like `aic chat delete`;
+--json prints {"ok": true}. An unknown project keeps the server's error and exit 1.
+Missing argument is usage, exit 2.
+*/
+#[tokio::test]
+async fn project_delete_removes_the_project() {
+    let c = ctx().await;
+
+    let out = c.aic(&["project-delete", "demo"]).await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.trim(), "deleted");
+    let out = c.aic(&["projects", "--json"]).await;
+    assert!(!out.json().as_array().unwrap().iter().any(|p| p["id"] == "demo"));
+
+    c.store
+        .create_project(NewProject {
+            name: "Second".into(),
+            ..NewProject::default()
+        })
+        .unwrap();
+    let out = c.aic(&["project-delete", "second", "--json"]).await;
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.json(), json!({ "ok": true }));
+
+    let out = c.aic(&["project-delete", "ghost"]).await;
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("ghost"), "stderr: {}", out.stderr);
+
+    let out = c.aic(&["project-delete"]).await;
+    assert_eq!(out.code, 2);
+}

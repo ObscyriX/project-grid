@@ -72,9 +72,15 @@ The store owns the layout but not the contents of `tasks.db`; that database is o
    - Out: a `PromptOverrides` map, or a saved file.
    - Fails: broken JSON, unreadable files and failed replacements are store errors visible to the caller; they never become an empty fallback.
 
+10. **Delete a project** — (`Store::delete_project`)
+    - In: a project ID.
+    - Does: under the projects lock, checks the project exists, then removes the whole `<root>/projects/<project>/` folder: `project.json`, `prompts.json`, `.gitignore`, every card folder with its prompt, notes, plan and scripts, every chat folder, shared scripts, `work/`, `tasks.db` with its `-wal` and `-shm` files, and `.git` when the folder is a repo. The working folder is never touched, wherever it is, including an imported code repo or an external media folder, and nothing outside the project folder is touched.
+    - Out: nothing; the folder is gone, so the project no longer lists.
+    - Fails: `NotFound` for an unknown project; `Io` when the folder cannot be removed. There is no undo: unlike card removal, which keeps files on disk, this is the one destructive store action. A caller that can race a live engine or chat turn waits for it first; see [server-api](./server-api.md), step 11.
+
 ## Tests
 
-- `core/store/tests/store.rs`: every step above, including numbering, limits, `Card.kind` compatibility, task-file `.gitignore` updates on new and existing projects, old prompt compatibility, prompt JSON, and what import or clone-template leaves out.
+- `core/store/tests/store.rs`: every step above, including numbering, limits, `Card.kind` compatibility, task-file `.gitignore` updates on new and existing projects, old prompt compatibility, prompt JSON, what import or clone-template leaves out, and that project delete removes the whole folder including chats, work, tasks.db and `.git`, leaves an external working folder and files outside it untouched, and returns `NotFound` for an unknown project.
 
 ## Decisions
 
@@ -87,3 +93,5 @@ The store owns the layout but not the contents of `tasks.db`; that database is o
 - 2027-01-01 [active] Project prompt overrides stay in git, and are copied by project import and clone-template.
 - 2027-01-01 [must] Task SQLite files are private to one project copy. They are ignored for new and existing projects and omitted by import and clone.
 - 2027-01-01 [must] Card removal cannot orphan an unfinished targeted task or a waiting task's required session.
+- 2027-01-02 [active] Project delete removes the whole project folder and has no undo, unlike card removal which keeps files. Only the project folder goes: the working folder, an external media folder, a git remote and card folders on remote devices stay, so a deleted project's real work is still recoverable from its remote or working folder. The task database goes with the folder, so no task check stands in the way.
+- 2027-01-02 [active] The human directed that the lead agent write the project-delete steps of this flow itself, because the MAI Code models named in this file's header are not configured on this machine. This applies to the project-delete steps only.

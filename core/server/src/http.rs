@@ -351,7 +351,9 @@ pub async fn serve(runtime: Arc<Runtime>, options: ServeOptions) -> Result<Serve
         .route("/api/projects/import", post(import_project))
         .route(
             "/api/projects/{p}",
-            get(project_detail).patch(update_project),
+            get(project_detail)
+                .patch(update_project)
+                .delete(delete_project),
         )
         .route(
             "/api/projects/{p}/devices/{d}",
@@ -1527,6 +1529,41 @@ async fn update_project(
         .save_project(&project)
         .map_err(map_store)?;
     Ok(Json(project))
+}
+
+/// Deletes a whole project. Loading first keeps an unknown project a 404 before
+/// anything is touched. A User Chat turn can be between starting and registering,
+/// so the route aborts registered turns and waits for every in-flight turn
+/// handler to finish, then stops every card and the store removes the project
+/// folder. The working folder, wherever it is, is never touched. This is
+/// irreversible; the page confirms with the project ID typed out.
+async fn delete_project(
+    State(state): State<AppState>,
+    AxumPath(project): AxumPath<String>,
+) -> Result<StatusCode, Response> {
+    state
+        .runtime
+        .store()
+        .load_project(&project)
+        .map_err(map_store)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state.runtime.chat_turns_in_flight(&project) > 0 {
+        state.runtime.abort_project_chats(&project);
+        if Instant::now() >= deadline {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "the project has a User Chat turn that will not stop",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    state.runtime.stop_project(&project).await;
+    state
+        .runtime
+        .store()
+        .delete_project(&project)
+        .map_err(map_store)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize, Default)]
@@ -3778,6 +3815,9 @@ async fn send_project_chat_message(
     body: Result<Json<ProjectChatMessageBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, Response> {
     let Json(body) = body.map_err(bad_json)?;
+    // The guard counts this turn as in flight until the handler has saved its
+    // result, so project delete waits for it instead of deleting underneath it.
+    let _turn = state.runtime.begin_chat_turn(&project_id);
     let (chosen_model, chosen_thinking, system_prompt, conversation) =
         prepare_project_chat_turn(&state, &project_id, &chat_id, &body.text, body.retry).await?;
 
@@ -3815,6 +3855,9 @@ async fn send_project_chat_message_stream(
     body: Result<Json<ProjectChatMessageBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, Response> {
     let Json(body) = body.map_err(bad_json)?;
+    // The guard travels into the streaming task, so the turn counts as in flight
+    // until its result is saved; project delete waits for it.
+    let turn = state.runtime.begin_chat_turn(&project_id);
     let (chosen_model, chosen_thinking, system_prompt, conversation) =
         prepare_project_chat_turn(&state, &project_id, &chat_id, &body.text, body.retry).await?;
 
@@ -3842,6 +3885,7 @@ async fn send_project_chat_message_stream(
     let task_project = project_id.clone();
     let task_chat = chat_id.clone();
     tokio::spawn(async move {
+        let _turn = turn;
         let outcome = task_state
             .runtime
             .ask_once_streaming(

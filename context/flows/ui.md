@@ -66,6 +66,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
    - Model: mai-code-2
    - Does: the project toolbar keeps the title visible at 1024 px. **Add card** is the only primary action. Git, Refresh and Media use the same secondary style. Memory, Clone, Project settings, Project prompts and Project devices live in one labelled **Project** menu or an overflow menu when space is short. Memory opens and adds to shared project memory. Clone creates a named copy without chat logs or old notes.
    - Does: **Reset status** and **Reset chats** live under a separated **Reset** group in the Project menu. Reset status uses a neutral style and clears stopped, failed or aborted state and stale task state only. Reset chats uses destructive styling and stops agents and starts fresh sessions after confirmation, while notes, plans and scripts stay on disk. Refresh reloads project and card data without reloading the page.
+   - Does: **Delete project** is a destructive entry at the bottom of the Project menu, under its own separator after Reset. It opens a confirmation dialog naming the scope: every card, chat, note, plan, script and the whole task history of the project are deleted and running cards are stopped; the working folder, code repository and anything outside the project folder are kept. The destructive button stays disabled until the human types the project ID. On confirm it calls a new `api.deleteProject` (one function per route, step 2), then `refreshProjects`, which already closes an open project that leaves the list (step 4), and a toast confirms; a server error stays in the dialog.
    - Does: draws the open project's cards on the canvas (step 19) in a fixed layout: cards without a parent in the top row and workers beneath them. Clicking a card opens the big view (step 18). The header keeps a labelled device picker; changing a running card's device stops the agent.
    - Does: a compact card keeps its name, state, device, model, reasoning effort, activity, tokens and speed in a stable order. Running cards show an animated working indicator, elapsed time and a concise live tool or command summary. A worker connector animates while its assignment is active. A failed card shows a readable summary; the full error is available in the big view. Plan progress and worker counts stay compact below the summary.
    - Does: visible card actions stay to Start, Stop run and Open. System prompt, Model, Settings, Stop agent and Remove remain reachable in a labelled Actions menu. The menu separates Remove and Stop agent from ordinary actions. Add card asks for a name, optional parent and device.
@@ -192,7 +193,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 24. **Dialog states and destructive actions** — `ui/src/shell/ProjectDialog.tsx`, `ui/src/shell/GitPanel.tsx`, `ui/src/cards/Board.tsx`, `ui/src/cards/CardModal.tsx`
     - Model: mai-code-2
     - Does: project forms and the Git panel show clear loading, empty and failure text in place. Disabled actions give the reason in visible help or a tooltip and keep the last good value where safe.
-    - Does: destructive actions use a confirmation that names the scope and says what stays. This includes Reset chats, New session and card removal.
+    - Does: destructive actions use a confirmation that names the scope and says what stays. This includes Reset chats, New session, card removal and project delete, the last of which additionally requires typing the project ID because it is the only irreversible delete.
     - Does: the Git panel gives each unavailable action its own reason. Chat reset and new-session confirmations keep notes, plans and scripts on disk.
     - Does: pointer-only canvas and modal controls have keyboard equivalents. Dialog focus returns to the control that opened it.
 
@@ -213,7 +214,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
     - In: machine Settings or the open project's Project menu.
     - Does: the application strip has a labelled **Settings** menu for machine settings: **Appearance**, **Agent prompts**, **Agent engine**, **Provider sign-in** and **Network access**. **Agent prompts** opens the all-projects scope of the dialog in [prompts](./prompts.md).
     - Appearance offers Light, Dark and System and is described in step 28. Agent engine and Provider sign-in open their own flows; this flow describes only the entry points.
-    - The Project menu contains project settings, **Project prompts**, Project devices, Memory, Clone and the separated Reset group. **Project prompts** opens the dialog for this project only.
+    - The Project menu contains project settings, **Project prompts**, Project devices, Memory, Clone, the separated Reset group and the destructive **Delete project**. **Project prompts** opens the dialog for this project only.
     - Git remains the visible secondary toolbar action. Project prompts and devices belong in Project because their data is project-scoped.
     - Does: neither machine Settings nor the Project menu duplicates chat or task controls. At narrow widths, long entries become a labelled overflow menu without hiding an action.
     - Out: the matching existing settings dialog or the prompt dialog at global/project scope.
@@ -251,7 +252,7 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 - `ui/src/state/viewportStore.test.ts`: loading, saving and clearing a project's viewport, and a broken stored value.
 - `ui/src/state/thinking.test.ts`: the reasoning-effort levels and their display words.
 - `ui/src/state/theme.test.ts`: each stored choice with light and dark system preferences; live resolved values; the missing, invalid and unreadable stored cases; and safe successful and failed saves.
-- `ui/src/api/client.test.ts`: addresses, the token header, bodies, network access, devices, thinking and errors, with a stand-in for `fetch`.
+- `ui/src/api/client.test.ts`: addresses, the token header, bodies, network access, devices, thinking, project delete and errors, with a stand-in for `fetch`.
 - `ui/src/state/running.test.ts`: immutable snapshot and event folding, stale events, timestamp-based elapsed values, output bounds, the 100-row recent list, AI/runner stop scope, tracking false, child counts and all-project grouping.
 - `ui/src/api/client.test.ts`: `GET /api/running`, `metrics=true`, opaque background stop IDs, token headers and errors.
 - `ui/src/state/prompts.test.ts` and `ui/src/api/client.test.ts`: prompt section badges, reset labels, unsaved edits, exact global/project routes and visible errors. Full cases are in [prompts](./prompts.md).
@@ -269,6 +270,8 @@ Files that are set up or generated, not written by hand, and so appear in no ste
 - 2026-12-19 [active] The wait is counted from the server's time stamp of the run's start, so a reloaded page shows the true wait. If the two clocks disagree the number is off by that much, and never below zero.
 - 2027-01-01 [must] The page exposes one prompt-section editor at machine and project scope. Card Prompt no longer offers replacement of the engine's own prompt.
 - 2027-01-01 [must] Running is machine-wide, view-and-stop only, and its per-process polling starts only while the page is open.
+- 2027-01-02 [active] Project delete is confirmed by typing the project ID, the heaviest confirmation in the page, because it is the only one that irreversibly destroys data: the whole project folder, with every chat, note, plan and task history, goes. The confirmation names the scope and says the working folder is kept. After a successful delete the page relies on `refreshProjects` to close the deleted project; no separate close action is added.
+- 2027-01-02 [active] The human directed that the lead agent write the project-delete parts of this flow itself, because the MAI Code models named in this file's header are not configured on this machine. This applies to those parts only.
 
 - 2026-12-19 [active] React, TypeScript and Vite, with shadcn/ui for common parts and assistant-ui for the chat, as the human asked once Node.js was installed. This replaces the short-lived plan for a UI with no build step.
 - 2026-12-19 [must] Only `api/` talks to the server, only `state/` holds data, and only `chat/` imports assistant-ui.

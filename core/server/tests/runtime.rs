@@ -866,6 +866,57 @@ async fn stopping_user_chat_settles_once_and_reports_a_stopped_result() {
     assert!(!env.rt.abort_project_chat("p", "chat-stop"));
 }
 
+/*
+Project-delete contract fixed by this test:
+
+pub fn abort_project_chats(&self, project: &str) -> usize;
+
+Signals every active User Chat turn of one project to abort and returns how many
+turns were active. Used by the project-delete route before the project folder is
+removed. A second call with no active turns returns 0.
+*/
+#[tokio::test]
+async fn aborting_every_chat_of_a_project_settles_their_turns() {
+    let (engine, aborts, settlements, stops) = recording_engine(RecordingFinish::WaitForAbort);
+    let selected = engine.clone();
+    let env = env_with(move |options| {
+        options
+            .engines
+            .insert("pi".into(), selected as Arc<dyn Engine>);
+    });
+    env.project("echo");
+    let first = tokio::spawn({
+        let runtime = env.rt.clone();
+        async move {
+            runtime
+                .ask_once("p", "chat-a", None, None, "read only", "wait")
+                .await
+        }
+    });
+    let second = tokio::spawn({
+        let runtime = env.rt.clone();
+        async move {
+            runtime
+                .ask_once("p", "chat-b", None, None, "read only", "wait")
+                .await
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut aborted = 0;
+    while aborted < 2 {
+        aborted = env.rt.abort_project_chats("p");
+        assert!(Instant::now() < deadline, "chat turns never became active");
+        tokio::task::yield_now().await;
+    }
+    assert!(first.await.unwrap().unwrap().aborted);
+    assert!(second.await.unwrap().unwrap().aborted);
+    assert_eq!(aborts.load(Ordering::SeqCst), 2);
+    assert_eq!(settlements.load(Ordering::SeqCst), 2);
+    assert_eq!(stops.load(Ordering::SeqCst), 2);
+    assert_eq!(env.rt.abort_project_chats("p"), 0);
+}
+
 const TWO_TASKS: &str = "Splitting the work.\n\n```aic-assign\nto: worker-a\ntask: task one\n```\n\n```aic-assign\nto: Worker B\ntask: task two\n```\n";
 
 fn three_task_blocks() -> String {

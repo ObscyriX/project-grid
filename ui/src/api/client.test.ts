@@ -59,6 +59,15 @@ describe('createApi', () => {
     expect(calls[0].headers['content-type']).toContain('application/json')
   })
 
+  it('deletes a project with no body', async () => {
+    const { api: client, calls } = api([{ status: 204 }])
+    await client.deleteProject('my proj')
+    expect(calls.map((c) => [c.method, c.url, c.body])).toEqual([
+      ['DELETE', 'http://core:8787/api/projects/my%20proj', undefined],
+    ])
+    expect(calls[0].headers.authorization).toBe('Bearer tok')
+  })
+
   it('builds card addresses and encodes names', async () => {
     const { api: client, calls } = api([{ body: [] }, { status: 202, text: '' }, { status: 204 }, { body: { state: 'idle' } }, { body: { state: 'idle' } }])
     await client.events('my proj', 'a/b', 5)

@@ -45,6 +45,7 @@ Add `--json` when another agent or script will read the answer. Except for `aic 
 | `aic model-set <project> <card> <provider/id>` | Sets a card model | `{"ok":true}` |
 | `aic reset <project> <card>` | Starts a fresh session while keeping notes, plan and scripts | The card status |
 | `aic stop <project> <card>` | Aborts the active run, waits briefly for it to settle and leaves the agent available | The card status |
+| `aic project-delete <project>` | Deletes the whole project; the server stops its cards first. The working folder is untouched. Irreversible | `{"ok":true}` |
 | `aic chat list <project>` | Lists User Chat threads, newest updated first | The thread summaries |
 | `aic chat new <project> [title]` | Creates a User Chat thread | The new thread |
 | `aic chat read <project> <chat> [--limit N] [--no-thinking]` | Reads one thread; `--limit` returns its tail and `--no-thinking` omits saved thinking | The thread |
@@ -171,6 +172,7 @@ With `--json`, normal command errors are written to stderr as `{"error":"<text>"
 
 - A card has shell and file permissions from the user's environment. Send only work the user authorised.
 - `card-add`, prompt/model changes, reset, stop, deletion and media changes are mutating actions. Use them only for the requested work.
+- `project-delete` permanently removes the project's folder with every chat, note, plan, script and task history, and cannot be undone. Use it only when the user explicitly asked to delete that project, and confirm the project ID first.
 - `reset` clears a card's chat session but keeps notes, plan and scripts. `stop` aborts a card run but keeps its agent available.
 - Avoid duplicate tasks and fast polling. Work may use tokens or paid model calls, and a slow answer is not a reason to send it twice.
 - Do not stop a card that another task is using unless the user asks or the plan requires it.

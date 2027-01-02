@@ -449,6 +449,23 @@ impl Store {
         write_project_json(&file, project)
     }
 
+    /// Removes the whole project folder: config, prompts, cards, chats, scripts,
+    /// work, the task database and any git history inside it. The working folder
+    /// is never touched, wherever it is. There is no undo.
+    pub fn delete_project(&self, project: &str) -> Result<(), StoreError> {
+        let _guard = self
+            .projects_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        // Loading first gives the NotFound for an unknown project before anything is removed.
+        self.load_project(project)?;
+        // Callers that can race a live engine or chat turn (the delete route) wait
+        // for those first; a sharing violation here is a real failure to report.
+        fs::remove_dir_all(self.project_dir(project))
+            .map_err(|error| StoreError::Io(error.to_string()))
+    }
+
     /// Saves the project's Media Viewer folder path in `project.json`.
     pub fn set_media_dir(
         &self,

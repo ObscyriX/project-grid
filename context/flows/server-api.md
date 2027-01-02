@@ -38,6 +38,7 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 | `POST /api/projects/import` | Body `{"path"}` or `{"url","dest"?}`. See step 4. Returns the project. |
 | `GET /api/projects/{p}` | `{"project", "status": {card: CardStatus}, "assignments": [...]}` |
 | `PATCH /api/projects/{p}` | Any of `name`, `group`, `working_dir`, `remote`, `lead_can_add_cards`, `limits`. Returns the project. |
+| `DELETE /api/projects/{p}` | Aborts the project's active User Chat turns and waits for in-flight turn handlers, stops every card, then deletes the whole project folder through the store. Irreversible; the working folder is untouched. No body. 204; 404 for an unknown project; 409 when a User Chat turn will not stop within 20 s; 500 when the folder cannot be removed. See step 11. |
 | `PUT /api/projects/{p}/devices/{d}` | Body `{"host", "os", "engine_command"?}`. Adds the device `d`, or replaces it. `os` is `linux` or `windows`. Returns the project. 400 for an ID that is empty, is `local`, or has characters other than letters, digits, `-` and `_`; for a host that is empty or starts with `-`; or for an unknown `os`. |
 | `DELETE /api/projects/{p}/devices/{d}` | Removes the device. 204. 409 while a card is set to it. |
 | `POST /api/projects/{p}/devices/{d}/check` | Checks that the engine answers on the device; `d` may be `local`. Returns `{"ok", "engine", "error"}`. |
@@ -158,11 +159,19 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
    - Out: no concrete engine name from the page, `aic-server`, `aic`, the Windows scripts or the two user-facing documents.
    - Fails: a raw internal record is not sent to normal UI or CLI output. Its original text is available in the debug log, while the visible error keeps all useful wording except the engine's own name.
 
+11. **Delete a project** — `core/server/src/http.rs` (`delete_project`), `core/server/src/runtime.rs` (`abort_project_chats`, `begin_chat_turn`, `chat_turns_in_flight`, `ChatTurnGuard`)
+    - In: `DELETE /api/projects/{p}`, no body.
+    - Does: loads the project so an unknown ID is 404 before anything is touched. A User Chat turn handler begins with a `ChatTurnGuard` from `begin_chat_turn` — both message routes take one, the streaming route moves it into its task — and holds it until the turn's result is saved, so a turn counts as in flight from before its engine starts. The route then aborts registered turns with `abort_project_chats`, which scans `active_chats` by project because the map is private, and loops until `chat_turns_in_flight` reaches zero, aborting again on every pass so a turn that registers after the first abort is caught. It stops every card with the runtime's existing `stop_project`, then removes the whole project folder through [project-store](./project-store.md), step 10. Nothing else on disk is touched: the working folder, an external media folder, git remotes and card folders on remote devices stay.
+    - Out: 204.
+    - Fails: 404 for an unknown project; 409 when a turn handler is still in flight after 20 s; 500 when the folder cannot be removed — a sharing violation then means something outside the tracked turns holds a file. The route takes no confirmation body: the access token guards it and the confirmation is the page's (see [ui](./ui.md), step 6). An aborted turn's later write to the deleted folder fails and the turn reports its error. A turn that starts after the last in-flight check can still touch the folder; the page closes the project before the human can send there, so this race is not reachable from the page.
+
 ## Tests
 
 - `core/server/tests/http.rs`: the token; UI files; projects, cards and legacy prompt PATCH; prompt catalogs and mutations from [prompts](./prompts.md); chat, thinking levels, files, models, providers and custom gateways (create, edit, refresh and remove through a local stand-in), portable-engine status/install/remove with a stand-in command, git, import and folder listing over HTTP; live events over WebSocket; the exact all-project Running shape, structural versus `metrics=true` sampling, `tracking` and child counts, opaque Background tree stops where exited/reused members are skipped, unknown ID 404 and remaining-member 500; `server.json`; switching network access on and off, its addresses, and that it is remembered; the `check` command against the fake engine; gateway and provider secrets absent from responses, project files and logs; in debug mode, requests logged with their status, failures in the error file, no command output from Running, and the server token in no file; and the program started with `--debug-dir`.
 - `core/server/tests/http.rs`: task/group/question routes, exact source values, manual-done 409 while running, stop as `stopped by you`, question closure without an answer, stale attempts, and card-removal refusal with blocking task IDs.
 - `core/cli/tests/help.rs`: `aic --help` and normal errors use "engine" or "agent engine" and no concrete engine name.
+- `core/server/tests/http.rs`: project delete stops a running card and aborts an active User Chat turn before removal, returns 204, removes the project folder, 404s an unknown project, and leaves the working folder and files outside it untouched.
+- `core/server/tests/runtime.rs`: `abort_project_chats` settles every active turn of a project, returns how many were active, and returns 0 when none are.
 
 ## Decisions
 
@@ -186,3 +195,5 @@ Every route under `/api` needs the access token, as `Authorization: Bearer <toke
 - 2027-01-01 [replaced] A reused tracked process identity made Background stop fail with 409.
 - 2027-01-01 [must] Background stop skips gone and reused members, stops all still-matching members, and returns 500 only when matching members remain after the stop.
 - 2027-01-01 [must] Task routes are the only task writer. `source` is diagnostic provenance, not a security boundary, because every caller holds the same token.
+- 2027-01-02 [active] Project delete stops running cards and aborts active User Chat turns before removing the folder, like card delete stops its card. The route takes no confirmation body: the access token already guards it, and the typed confirmation belongs to the page.
+- 2027-01-02 [active] The human directed that the lead agent write the project-delete steps of this flow itself, because the MAI Code models named in this file's header are not configured on this machine. This applies to the project-delete steps only.

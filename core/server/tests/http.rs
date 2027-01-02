@@ -3910,3 +3910,118 @@ async fn project_chat_bad_retry_states_save_nothing() {
     let (_, saved) = s.get(&format!("/api/projects/demo/chats/{done_id}")).await;
     assert_eq!(saved["messages"], completed["messages"]);
 }
+
+/*
+Project-delete HTTP contract fixed by these tests:
+
+DELETE /api/projects/{p} — no body. Loads the project first so an unknown ID is
+404 before anything is touched. Aborts the project's active User Chat turns, stops
+every card, then removes the whole project folder through the store. 204 on
+success; 500 when the folder cannot be removed. The working folder, wherever it
+is, and every file outside the project folder are untouched.
+*/
+#[tokio::test]
+async fn project_delete_stops_a_running_card_and_removes_the_folder() {
+    let s = srv().await;
+    // A working folder outside the store root must survive the deletion.
+    let work = s.dir.path().join("outside-work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("keep.txt"), "code").unwrap();
+    let (status, _) = s
+        .post(
+            "/api/projects",
+            json!({"name": "Demo", "git": false, "working_dir": work.to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    // Start a slow run so the card is running at the moment of deletion.
+    let card = "/api/projects/demo/cards/main";
+    assert_eq!(s.patch(card, json!({"model": "scenario:slow"})).await.0, 200);
+    assert_eq!(
+        s.post(&format!("{card}/message"), json!({"text": "go"})).await.0,
+        202
+    );
+    s.until("the run to start", &format!("{card}/status"), |v| {
+        v["state"] == "running"
+    })
+    .await;
+    let (_, listed_before) = s.get("/api/projects").await;
+    assert_eq!(listed_before[0]["running"], true);
+
+    let (status, _) = s.delete("/api/projects/demo").await;
+    assert_eq!(status, 204);
+
+    // The project folder is gone; the working folder and its files are not.
+    assert!(!s.store.project_dir("demo").exists());
+    assert_eq!(std::fs::read_to_string(work.join("keep.txt")).unwrap(), "code");
+    assert_eq!(s.get("/api/projects/demo").await.0, 404);
+    let (_, listed) = s.get("/api/projects").await;
+    assert_eq!(listed, json!([]));
+    assert_eq!(s.get(&format!("{card}/status")).await.0, 404);
+
+    // The running card's agent was stopped: no engine of this project is left running.
+    let (_, running) = s.get("/api/running").await;
+    assert!(
+        !running["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|engine| engine["project_id"] == "demo" && engine["state"] == "running"),
+        "the deleted project still has a running engine: {running}"
+    );
+}
+
+#[tokio::test]
+async fn project_delete_settles_an_active_user_chat_turn() {
+    let s = srv().await;
+    s.demo(false).await;
+    let (status, chat) = s.post("/api/projects/demo/chats", json!({})).await;
+    assert_eq!(status, 200);
+    let chat_id = chat["id"].as_str().unwrap().to_string();
+    // The slow scenario keeps the turn active long enough to delete underneath it.
+    assert_eq!(
+        s.patch(
+            &format!("/api/projects/demo/chats/{chat_id}"),
+            json!({"model": "scenario:slow"})
+        )
+        .await
+        .0,
+        200
+    );
+
+    let base = s.base.clone();
+    let send_chat_id = chat_id.clone();
+    let send = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("{base}/api/projects/demo/chats/{send_chat_id}/messages"))
+            .bearer_auth("secret")
+            .json(&json!({"text": "hello"}))
+            .send()
+            .await
+            .map(|response| response.status().as_u16())
+    });
+
+    // Wait until the thread holds the human message and the turn is still running.
+    s.until(
+        "the chat turn to start",
+        &format!("/api/projects/demo/chats/{chat_id}"),
+        |v| {
+            v["messages"]
+                .as_array()
+                .map(|messages| messages.len() == 1)
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    let (status, body) = s.delete("/api/projects/demo").await;
+    assert_eq!(status, 204, "delete failed: {body}");
+    assert!(!s.store.project_dir("demo").exists());
+
+    // The aborted turn settles instead of hanging on the deleted folder.
+    let outcome = tokio::time::timeout(Duration::from_secs(20), send)
+        .await
+        .expect("the aborted chat turn never settled");
+    assert!(outcome.is_ok(), "the chat turn task failed: {outcome:?}");
+}

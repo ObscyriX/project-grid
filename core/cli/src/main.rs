@@ -110,6 +110,7 @@ Commands:\n\
   aic reset <project> <card>         Start a fresh session (keeps notes, plan, scripts)\n\
   aic wait <project> [--timeout S]   Wait until no card in the project is running\n\
   aic stop <project> <card>            Abort the card's run and keep the agent running\n\
+  aic project-delete <project>       Delete the whole project (stops its cards first)\n\
   aic chat list <project>              List User Chat threads\n\
   aic chat new <project> [title]       Create a User Chat thread\n\
   aic chat read <project> <chat>       Read messages and thinking from a User Chat thread\n\
@@ -549,6 +550,11 @@ fn parse_args(raw: &[String]) -> Result<Parsed, AppError> {
             }
             if wait || since.is_some() || include_deltas || timeout != 600 {
                 return Err(AppError::usage("aic stop <project> <card>"));
+            }
+        }
+        "project-delete" => {
+            if args.len() != 2 {
+                return Err(AppError::usage("aic project-delete <project>"));
             }
         }
         "chat" => {
@@ -1486,6 +1492,23 @@ fn command_card_add(
     Ok(())
 }
 
+fn command_project_delete(
+    url: &str,
+    token: &str,
+    parsed: &Parsed,
+) -> Result<(), AppError> {
+    let encoded = url_path_component(&parsed.args[1]);
+    let endpoint = format!("{}/api/projects/{}", url.trim_end_matches('/'), encoded);
+    let _ = http_json("DELETE", &endpoint, token, None)?;
+    if parsed.json {
+        print_json(&json!({ "ok": true }));
+        println!();
+    } else {
+        println!("deleted");
+    }
+    Ok(())
+}
+
 fn command_prompt_set(
     url: &str,
     token: &str,
@@ -1641,6 +1664,7 @@ fn run(parsed: Parsed) -> Result<(), AppError> {
         "reset" => command_reset(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
         "wait" => command_wait(&url, &token, &parsed, &parsed.args[1]),
         "stop" => command_stop(&url, &token, &parsed, &parsed.args[1], &parsed.args[2]),
+        "project-delete" => command_project_delete(&url, &token, &parsed),
         "chat" => command_chat(&url, &token, &parsed),
         "task" => command_task(&url, &token, &parsed),
         _ => Err(AppError::usage(

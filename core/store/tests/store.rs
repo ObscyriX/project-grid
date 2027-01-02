@@ -1129,3 +1129,58 @@ fn project_chat_tail_keeps_the_newest_messages_in_order() {
         ["three", "four"]
     );
 }
+
+/*
+Project-delete contract fixed by this test:
+
+pub fn delete_project(&self, project: &str) -> Result<(), StoreError>;
+
+Removes the whole <root>/projects/<project>/ folder: project.json, prompts.json,
+cards, chats, scripts, work/, tasks.db and its -wal/-shm files, and .git when the
+folder is a repo. The working folder is never touched, wherever it is, and nothing
+outside the project folder is touched. NotFound for an unknown project; Io when the
+folder cannot be removed. There is no undo. A caller that can race a live engine or
+chat turn (the delete route) waits for it first.
+*/
+#[test]
+fn delete_project_removes_the_whole_folder_and_keeps_other_files() {
+    let (dir, store) = store();
+    // A working folder outside the project folder must survive the deletion.
+    let work = dir.path().join("outside-work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("keep.txt"), "code").unwrap();
+
+    store
+        .create_project(NewProject {
+            name: "Demo".into(),
+            working_dir: Some(work.clone()),
+            ..NewProject::default()
+        })
+        .unwrap();
+
+    // Fill the project folder with what a live project holds.
+    store
+        .write_card_file("demo", "main", CardFile::Prompt, "Be brief.")
+        .unwrap();
+    store.create_project_chat("demo", Some("chat")).unwrap();
+    let helper = store.project_dir("demo").join("scripts").join("helper");
+    fs::create_dir_all(&helper).unwrap();
+    fs::write(helper.join("SKILL.md"), "---\nname: helper\n---\n").unwrap();
+    fs::write(store.project_dir("demo").join("tasks.db"), b"sqlite").unwrap();
+    fs::create_dir_all(store.project_dir("demo").join(".git")).unwrap();
+
+    let project_dir = store.project_dir("demo");
+    assert!(project_dir.is_dir());
+
+    store.delete_project("demo").unwrap();
+
+    // The whole project folder is gone and nothing outside it was touched.
+    assert!(!project_dir.exists());
+    assert_eq!(fs::read_to_string(work.join("keep.txt")).unwrap(), "code");
+    assert!(store.list_projects().unwrap().is_empty());
+
+    match store.delete_project("demo") {
+        Err(StoreError::NotFound(_)) => {}
+        other => panic!("expected NotFound, got {other:?}"),
+    }
+}

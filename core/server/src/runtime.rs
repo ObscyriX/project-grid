@@ -695,6 +695,7 @@ struct RuntimeInner {
     approvals: Arc<ApprovalGate>,
     next_chat_run: AtomicU64,
     active_chats: Mutex<HashMap<(String, String), ActiveProjectChat>>,
+    chat_turns: Arc<Mutex<HashMap<String, u64>>>,
     engine_operation: Arc<Mutex<Option<&'static str>>>,
     prompt_mutations: AsyncMutex<()>,
     running: Mutex<RunningState>,
@@ -704,6 +705,29 @@ struct RuntimeInner {
 struct ActiveProjectChat {
     run_id: u64,
     abort: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Ends one in-flight User Chat turn when dropped. Handed out by
+/// `Runtime::begin_chat_turn`; it can be moved into another task, so the turn is
+/// counted from before the engine starts until the handler has saved its result.
+pub struct ChatTurnGuard {
+    turns: Arc<Mutex<HashMap<String, u64>>>,
+    project: String,
+}
+
+impl Drop for ChatTurnGuard {
+    fn drop(&mut self) {
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(count) = turns.get_mut(&self.project) {
+            *count -= 1;
+            if *count == 0 {
+                turns.remove(&self.project);
+            }
+        }
+    }
 }
 
 struct ActivePromptSnapshot {
@@ -957,6 +981,7 @@ impl Runtime {
                 approvals: Arc::new(ApprovalGate::new(ApprovalMode::Auto)),
                 next_chat_run: AtomicU64::new(1),
                 active_chats: Mutex::new(HashMap::new()),
+                chat_turns: Arc::new(Mutex::new(HashMap::new())),
                 engine_operation: Arc::new(Mutex::new(None)),
                 prompt_mutations: AsyncMutex::new(()),
                 running: Mutex::new(RunningState::default()),
@@ -1194,6 +1219,60 @@ impl Runtime {
         } else {
             false
         }
+    }
+
+    /// Counts the User Chat turn handlers of a project that are still running,
+    /// from before the turn's engine starts until the handler has saved its
+    /// result. Project delete waits for this to reach zero, so it never deletes
+    /// underneath a turn.
+    pub fn chat_turns_in_flight(&self, project: &str) -> u64 {
+        self.inner
+            .chat_turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(project)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Marks that one User Chat turn handler of this project has started. The
+    /// returned guard ends the turn when dropped.
+    pub fn begin_chat_turn(&self, project: &str) -> ChatTurnGuard {
+        *self
+            .inner
+            .chat_turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .entry(project.to_string())
+            .or_default() += 1;
+        ChatTurnGuard {
+            turns: self.inner.chat_turns.clone(),
+            project: project.to_string(),
+        }
+    }
+
+    /// Signals every active project chat turn of one project to abort its engine
+    /// run immediately, and returns how many turns were active. Used before a
+    /// project is removed, so no engine keeps writing into the deleted folder.
+    pub fn abort_project_chats(&self, project: &str) -> usize {
+        let mut chats = self
+            .inner
+            .active_chats
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let keys: Vec<(String, String)> = chats
+            .keys()
+            .filter(|(key, _)| key == project)
+            .cloned()
+            .collect();
+        let mut aborted = 0;
+        for key in keys {
+            if let Some(chat) = chats.remove(&key) {
+                let _ = chat.abort.send(());
+                aborted += 1;
+            }
+        }
+        aborted
     }
 
     /// Runs a single conversational turn on the configured engine without creating

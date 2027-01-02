@@ -35,6 +35,7 @@ Exit codes: 0 done; 1 the server refused (its error text goes to stderr); 2 wron
    | `aic model-set <project> <card> <provider/id>` | Sets a card's model | `{"ok": true}` |
    | `aic reset <project> <card>` | Starts a fresh session (keeps notes, plan, scripts) | The card's status |
    | `aic stop <project> <card>` | Ends the run in progress; waits briefly for `run_settled` (up to 5 s) so the returned state is settled; the agent stays running | The card's status |
+   | `aic project-delete <project>` | Deletes the whole project; the server stops its cards first. Irreversible; the working folder is untouched | `{"ok": true}` |
    | `aic chat list <project>` | Lists User Chat threads (newest updated first) | The thread summaries |
    | `aic chat new <project> [title]` | Creates a new User Chat thread | The new thread |
    | `aic chat read <project> <chat> [--limit N] [--no-thinking]` | Prints messages (and saved thinking unless `--no-thinking`) in a User Chat thread; `--limit N` returns only the last N messages | The thread |
@@ -58,7 +59,7 @@ The same commands are described for a calling agent in `skills/aic/SKILL.md`. Wh
 
 ## Tests
 
-- `core/cli/tests/cli.rs`: each command, as text and as JSON, against a real server started inside the test with the fake Pi; the three ways of finding the server; each exit code, including a failed model call during a wait.
+- `core/cli/tests/cli.rs`: each command, as text and as JSON, against a real server started inside the test with the fake Pi; the three ways of finding the server; each exit code, including a failed model call during a wait. `project-delete` removes the project through the server, so a later `aic projects` no longer lists it.
 - `core/cli/tests/tasks.rs`: task/group/question/command grammar, exact JSON, `source:"cli"`, approval refusal, and existing exit codes.
 
 ## Decisions
@@ -69,3 +70,4 @@ The same commands are described for a calling agent in `skills/aic/SKILL.md`. Wh
 - 2026-12-19 [active] `aic stop` waits up to 5 seconds for `run_settled` before returning status so callers immediately see `idle` rather than a transient `running`.
 - 2026-12-19 [active] `find_server` must exit with code 3 when `server.json` is not found (currently a bug exits 1).
 - 2027-01-01 [must] The CLI never opens `tasks.db`. It is an HTTP client, and command tasks it creates require the same pre-start approval as AI-created commands.
+- 2027-01-02 [active] The human directed that the lead agent write the `project-delete` command itself, because the MAI Code models named in this file's header are not configured on this machine. This applies to that command only.

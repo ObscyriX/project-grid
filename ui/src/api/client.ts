@@ -155,6 +155,8 @@ export interface Api {
   importProject(body: ImportProject): Promise<Project>
   project(id: string): Promise<ProjectDetail>
   updateProject(id: string, patch: ProjectPatch): Promise<Project>
+  /** Deletes the whole project. Irreversible; the server stops its cards first. */
+  deleteProject(id: string): Promise<void>
   /** Clones a project's cards, prompts, positions and dependencies without chat/notes. */
   cloneTemplate(project: string, name: string): Promise<Project>
   setCardPosition(project: string, card: string, position: CardPosition): Promise<Card>
@@ -564,6 +566,7 @@ export function createApi(_options: ApiOptions): Api {
     importProject: (body) => send<Project>('/api/projects/import', 'POST', body),
     project: (id) => get<ProjectDetail>(`/api/projects/${part(id)}`),
     updateProject: (id, patch) => send<Project>(`/api/projects/${part(id)}`, 'PATCH', patch),
+    deleteProject: (id) => send<void>(`/api/projects/${part(id)}`, 'DELETE'),
     cloneTemplate: (project, name) =>
       send<Project>(`/api/projects/${part(project)}/clone-template`, 'POST', { name }),
     setCardPosition: (project, card, position) =>

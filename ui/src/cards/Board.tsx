@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
-import { BookOpen, Copy, ChevronDown, FileText, FolderOpen, GitBranch, LayoutGrid, Loader2, Maximize2, MessageSquareOff, MonitorCog, MoreHorizontal, Plus, RefreshCw, RotateCcw, Settings } from 'lucide-react'
+import { BookOpen, Copy, ChevronDown, FileText, FolderOpen, GitBranch, LayoutGrid, Loader2, Maximize2, MessageSquareOff, MonitorCog, MoreHorizontal, Plus, RefreshCw, RotateCcw, Settings, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -68,6 +68,10 @@ export function Board({ onNewProject, onGit }: Props) {
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [resetChatsOpen, setResetChatsOpen] = useState(false)
   const [resetBusy, setResetBusy] = useState(false)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deleteConfirm, setDeleteConfirm] = useState('')
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const [refreshBusy, setRefreshBusy] = useState(false)
   const [showMedia, setShowMedia] = useState(() => {
     try {
@@ -322,6 +326,18 @@ export function Board({ onNewProject, onGit }: Props) {
               >
                 <MessageSquareOff />
                 Reset chats
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                onSelect={() => {
+                  setDeleteConfirm('')
+                  setDeleteError('')
+                  setDeleteOpen(true)
+                }}
+              >
+                <Trash2 />
+                Delete project
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -603,6 +619,77 @@ export function Board({ onNewProject, onGit }: Props) {
               }}
             >
               Reset chats
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={deleteOpen}
+        onOpenChange={(open) => {
+          if (!deleteBusy) {
+            setDeleteConfirm('')
+            setDeleteError('')
+            setDeleteOpen(open)
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Delete {detail.project.name}?</DialogTitle>
+            <DialogDescription>
+              This permanently deletes every card, chat, note, plan, script, and the whole task
+              history of {detail.project.name}, and stops its running cards. Your working folder
+              and code repository are kept. This cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="delete-confirm">
+              Type the project ID{' '}
+              <span className="font-mono">{projectId}</span> to confirm
+            </Label>
+            <Input
+              id="delete-confirm"
+              value={deleteConfirm}
+              onChange={(event) => setDeleteConfirm(event.target.value)}
+              placeholder={projectId ?? ''}
+              autoComplete="off"
+            />
+            {deleteError && (
+              <p className="text-xs text-destructive">{deleteError}</p>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={deleteBusy}
+              onClick={() => setDeleteOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={deleteBusy || deleteConfirm !== projectId || !api || !projectId}
+              onClick={async () => {
+                if (!api || !projectId || deleteConfirm !== projectId) return
+                setDeleteBusy(true)
+                setDeleteError('')
+                const projectName = detail.project.name
+                try {
+                  await api.deleteProject(projectId)
+                  setDeleteOpen(false)
+                  await useApp.getState().refreshProjects()
+                  toast.success(`Deleted project ${projectName}`)
+                } catch (caught) {
+                  setDeleteError(
+                    caught instanceof Error ? caught.message : 'Could not delete project',
+                  )
+                } finally {
+                  setDeleteBusy(false)
+                }
+              }}
+            >
+              {deleteBusy && <Loader2 className="animate-spin" />}
+              Delete project
             </Button>
           </DialogFooter>
         </DialogContent>
